@@ -13,7 +13,7 @@ argon2.workspace = true
 base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
-keepass.workspace = true
+keepass = { workspace = true, features = ["save_kdbx4"] }
 parking_lot.workspace = true
 rand.workspace = true
 secrecy.workspace = true
