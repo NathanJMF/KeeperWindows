@@ -1,0 +1,895 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KeeperWindows UI Preview — Cobalt #456de7</title>
+    <style>
+      :root,
+      [data-theme="light"] {
+        --cobalt: #456de7;
+        --cobalt-mark: #3f63d4;
+        --cobalt-hover: #3558c5;
+        --surface: #ffffff;
+        --fg: #1b2230;
+        --canvas: #f8f9fb;
+        --sidebar: #f1f3f7;
+        --line: rgba(27, 34, 48, 0.13);
+        --card-line: rgba(27, 34, 48, 0.21);
+        --muted: #606878;
+        --accent: #3659cf;
+        --selection: rgba(69, 109, 231, 0.20);
+        --success: #22845d;
+        --success-bg: rgba(49, 167, 119, 0.12);
+        --success-border: rgba(49, 167, 119, 0.36);
+        --warning: #976d24;
+        --warning-bg: rgba(179, 132, 54, 0.12);
+        --warning-border: rgba(179, 132, 54, 0.36);
+        --failure: #bc3e4d;
+        --failure-bg: rgba(212, 79, 94, 0.12);
+        --failure-border: rgba(212, 79, 94, 0.38);
+        --sep-green: #007a39;
+        --shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+      }
+
+      [data-theme="dark"] {
+        --cobalt: #456de7;
+        --cobalt-mark: #3f63d4;
+        --cobalt-hover: #3558c5;
+        --surface: #171923;
+        --fg: #edf1f8;
+        --canvas: #1c1f2b;
+        --sidebar: #222634;
+        --line: rgba(237, 241, 248, 0.13);
+        --card-line: rgba(237, 241, 248, 0.21);
+        --muted: #a4adc0;
+        --accent: #7f9ef1;
+        --selection: rgba(69, 109, 231, 0.24);
+        --success: #5cd29f;
+        --success-bg: rgba(49, 167, 119, 0.14);
+        --success-border: rgba(92, 210, 159, 0.35);
+        --warning: #dbad59;
+        --warning-bg: rgba(179, 132, 54, 0.14);
+        --warning-border: rgba(219, 173, 89, 0.36);
+        --failure: #ea7885;
+        --failure-bg: rgba(212, 79, 94, 0.14);
+        --failure-border: rgba(234, 120, 133, 0.40);
+        --sep-green: #45e780;
+        --shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+        font-size: 13.5px;
+        line-height: 1.45;
+        background: var(--canvas);
+        color: var(--fg);
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 9px 14px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--line);
+        gap: 10px;
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .brand-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--cobalt-mark);
+        color: #fff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+      }
+
+      .brand-title {
+        font-size: 15.5px;
+        font-weight: 800;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 30px;
+        padding: 5px 11px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--fg);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .btn:hover {
+        filter: brightness(1.06);
+      }
+
+      .btn-primary {
+        background: var(--cobalt-mark);
+        border-color: var(--cobalt-mark);
+        color: #fff;
+        font-weight: 700;
+      }
+
+      .btn-danger {
+        color: var(--failure);
+        border-color: var(--failure-border);
+      }
+
+      .btn-allow {
+        color: var(--failure);
+        background: var(--failure-bg);
+        border-color: var(--failure-border);
+      }
+
+      .btn-review {
+        color: var(--success);
+        background: var(--success-bg);
+        border-color: var(--success-border);
+      }
+
+      .btn-live {
+        color: var(--success);
+        background: var(--success-bg);
+        border-color: var(--success-border);
+      }
+
+      .btn-paused {
+        color: var(--warning);
+        background: var(--warning-bg);
+        border-color: var(--warning-border);
+      }
+
+      .body {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+      }
+
+      .sidebar {
+        width: 236px;
+        background: var(--sidebar);
+        border-right: 1px solid var(--line);
+        padding: 16px 10px;
+        overflow-y: auto;
+      }
+
+      .sidebar-title {
+        font-size: 11.5px;
+        font-weight: 700;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 0 10px 10px;
+      }
+
+      .tree-btn {
+        display: flex;
+        width: 100%;
+        align-items: center;
+        gap: 7px;
+        border: none;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--fg);
+        padding: 7px 9px;
+        font: inherit;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+      }
+
+      .tree-btn:hover {
+        background: rgba(127, 158, 241, 0.12);
+      }
+
+      .tree-btn.active {
+        background: var(--selection);
+        font-weight: 700;
+      }
+
+      .pane {
+        flex: 1;
+        min-width: 0;
+        padding: 22px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        overflow-y: auto;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .section-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        background: rgba(69, 109, 231, 0.14);
+        border: 1px solid rgba(69, 109, 231, 0.28);
+        color: var(--accent);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+      }
+
+      .title {
+        margin: 0;
+        font-size: 24px;
+        font-weight: 800;
+      }
+
+      .muted {
+        color: var(--muted);
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--card-line);
+        border-radius: 11px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .card-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .input {
+        background: var(--canvas);
+        color: var(--fg);
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        padding: 6px 10px;
+        font: inherit;
+        min-width: 220px;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+      }
+
+      th {
+        background: var(--canvas);
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 700;
+        padding: 8px 11px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      td {
+        padding: 9px 11px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      tbody tr:hover {
+        background: rgba(127, 158, 241, 0.08);
+        cursor: pointer;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 700;
+        border: 1px solid var(--line);
+      }
+
+      .badge.success {
+        color: var(--success);
+        background: var(--success-bg);
+        border-color: var(--success-border);
+      }
+
+      .badge.warning {
+        color: var(--warning);
+        background: var(--warning-bg);
+        border-color: var(--warning-border);
+      }
+
+      .badge.failure {
+        color: var(--failure);
+        background: var(--failure-bg);
+        border-color: var(--failure-border);
+      }
+
+      .badge.accent {
+        color: var(--accent);
+        background: rgba(69, 109, 231, 0.13);
+        border-color: rgba(69, 109, 231, 0.35);
+      }
+
+      .notice {
+        padding: 10px 13px;
+        border-radius: 9px;
+        border: 1px solid var(--warning-border);
+        background: var(--warning-bg);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 18px;
+        background: var(--surface);
+        border-top: 1px solid var(--line);
+      }
+
+      .footer-btn {
+        border-color: transparent;
+        color: var(--muted);
+      }
+
+      .footer-btn.current {
+        color: var(--accent);
+        border-color: rgba(69, 109, 231, 0.35);
+        background: rgba(69, 109, 231, 0.12);
+      }
+
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(8, 10, 16, 0.56);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        z-index: 50;
+      }
+
+      .modal-backdrop.open {
+        display: flex;
+      }
+
+      .modal {
+        width: min(630px, 95vw);
+        max-height: 90vh;
+        background: var(--surface);
+        border: 1px solid var(--card-line);
+        border-radius: 14px;
+        box-shadow: var(--shadow);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        outline: none;
+      }
+
+      .modal-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .modal-body {
+        padding: 18px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .modal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 10px;
+        padding: 12px 18px;
+        border-top: 1px solid var(--line);
+      }
+
+      .resource-box {
+        padding: 13px;
+        border-radius: 11px;
+        border: 1px solid var(--line);
+        background: var(--canvas);
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .perm-box {
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: rgba(69, 109, 231, 0.08);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .sep-green {
+        color: var(--sep-green);
+        font-weight: 700;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="header">
+      <div class="row">
+        <span class="brand-mark">K</span>
+        <span class="brand-title">Keeper</span>
+        <button class="btn" id="btn-lock-all" type="button">Lock All Vaults</button>
+      </div>
+      <div class="row">
+        <button class="btn btn-allow" id="btn-auto-approve" type="button">Auto Approve: On</button>
+        <button class="btn btn-live" id="btn-pause" type="button">Pause Agent Access</button>
+        <button class="btn" id="btn-open-review" type="button">Preview Review Modal</button>
+        <button class="btn" id="btn-theme" type="button">Light / Dark</button>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="sidebar">
+        <div class="sidebar-title">Vaults</div>
+        <button class="tree-btn active" data-group="all" type="button">Work Vault</button>
+        <button class="tree-btn" data-group="grp-prod" type="button" style="padding-left: 20px">Production</button>
+        <button class="tree-btn" data-group="grp-ssh" type="button" style="padding-left: 34px">SSH &amp; Bastion</button>
+        <button class="tree-btn" data-group="grp-api" type="button" style="padding-left: 34px">Cloud APIs</button>
+        <button class="tree-btn" data-group="grp-staging" type="button" style="padding-left: 20px">Staging</button>
+        <button class="tree-btn" data-group="locked" type="button">Recovery Archive · Locked</button>
+      </aside>
+
+      <main class="pane">
+        <div id="banner" class="notice hidden">
+          <span id="banner-text"></span>
+          <button class="btn" id="banner-dismiss" type="button">Dismiss</button>
+        </div>
+
+        <!-- Vaults View -->
+        <section id="view-vaults" style="display: flex; flex-direction: column; gap: 16px">
+          <div class="section-head">
+            <div class="row" style="gap: 13px">
+              <div class="section-icon">V</div>
+              <div>
+                <div class="muted" style="font-size: 12px" id="vault-crumb">Work Vault</div>
+                <h1 class="title" id="vault-heading">Work Vault</h1>
+              </div>
+            </div>
+            <span class="badge accent">Zero-Password WebView Boundary</span>
+          </div>
+
+          <div class="card">
+            <div class="card-bar">
+              <input class="input" id="entry-filter" type="search" placeholder="Filter Entries (Ctrl+F)" />
+              <span class="muted" id="entry-count">4 entries</span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Title</th>
+                  <th>Username</th>
+                  <th>URL</th>
+                  <th>Folder</th>
+                  <th>Clipboard</th>
+                </tr>
+              </thead>
+              <tbody id="entries-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Access View -->
+        <section id="view-access" class="hidden" style="flex-direction: column; gap: 16px">
+          <div id="access-paused-banner" class="notice hidden">
+            <div>
+              <strong>Agent access is paused</strong>
+              <div class="muted" style="font-size: 12.5px">All discovery and credential operations are suspended.</div>
+            </div>
+            <button class="btn btn-primary" id="btn-banner-resume" type="button">Resume Agent Access</button>
+          </div>
+
+          <div class="section-head">
+            <div class="row" style="gap: 13px">
+              <div class="section-icon">A</div>
+              <div>
+                <div class="muted" style="font-size: 12px">Tokens &amp; Pending Decisions</div>
+                <h1 class="title">Agent Access</h1>
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-review-next" type="button">Review Next (2)</button>
+          </div>
+
+          <div class="card">
+            <table>
+              <thead>
+                <tr>
+                  <th>Identity</th>
+                  <th>Project</th>
+                  <th>Model</th>
+                  <th>Life Span</th>
+                  <th>Status</th>
+                  <th>Extend</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>antigravity</strong> (reported)</td>
+                  <td class="muted">KeeperWindows</td>
+                  <td class="muted">claude-opus-5-5</td>
+                  <td class="muted">—</td>
+                  <td><span class="badge warning">Pending</span></td>
+                  <td><button class="btn btn-primary" id="btn-inline-review" type="button">Review…</button></td>
+                </tr>
+                <tr>
+                  <td><strong>codex-runner</strong> (reported)</td>
+                  <td class="muted">KeeperWindows</td>
+                  <td class="muted">gpt-6.2-sol</td>
+                  <td class="muted" id="codex-lifespan">2d 18h</td>
+                  <td><span class="badge success">Active</span></td>
+                  <td><button class="btn" id="btn-extend-codex" type="button">Extend</button></td>
+                </tr>
+                <tr>
+                  <td colspan="6" style="padding-left: 28px; background: rgba(69, 109, 231, 0.04)">
+                    <span>Work Vault</span>
+                    <span class="sep-green">&gt;</span>
+                    <span>Production</span>
+                    <span class="sep-green">&gt;</span>
+                    <span>Cloud APIs</span>
+                    <span class="sep-green">&gt;</span>
+                    <strong>GitHub Release Token</strong>
+                    <span class="muted"> · Use Password in HTTPS Requests, Read Selected HTTPS Results (https://api.github.com:443/)</span>
+                  </td>
+                </tr>
+                <tr>
+                  <td><strong>claude-code</strong> (reported)</td>
+                  <td class="muted">Infra-Automation</td>
+                  <td class="muted">claude-sonnet-5-5</td>
+                  <td style="color: var(--warning); font-weight: 700">7h</td>
+                  <td><span class="badge warning">Active · Credential Changed</span></td>
+                  <td><button class="btn" type="button">Re-approve</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Activity View -->
+        <section id="view-activity" class="hidden" style="flex-direction: column; gap: 16px">
+          <div class="section-head">
+            <div class="row" style="gap: 13px">
+              <div class="section-icon">L</div>
+              <div>
+                <div class="muted" style="font-size: 12px">Audit Trail</div>
+                <h1 class="title">Activity</h1>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Action</th>
+                  <th>Identity</th>
+                  <th>Vault</th>
+                  <th>Key</th>
+                  <th>Outcome</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="muted">5m ago</td>
+                  <td><strong>Use password · GitHub Release Token (2)</strong></td>
+                  <td class="muted">codex-runner</td>
+                  <td class="muted">Work Vault</td>
+                  <td class="muted">GitHub Release Token</td>
+                  <td><span class="badge success">Succeeded</span></td>
+                </tr>
+                <tr>
+                  <td class="muted">4h ago</td>
+                  <td><strong>Access token (2)</strong></td>
+                  <td class="muted">codex-runner</td>
+                  <td class="muted">Work Vault</td>
+                  <td class="muted">GitHub Release Token</td>
+                  <td><span class="badge success">Approved</span></td>
+                </tr>
+                <tr>
+                  <td class="muted">8h ago</td>
+                  <td><strong>Run SSH Command</strong></td>
+                  <td class="muted">claude-code</td>
+                  <td class="muted">Work Vault</td>
+                  <td class="muted">Bastion Host (Zeus)</td>
+                  <td><span class="badge failure">Denied</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <footer class="footer">
+      <span class="muted" id="footer-status">4 entries · 2 active tokens</span>
+      <div class="row">
+        <button class="btn footer-btn current" data-tab="vaults" type="button">Vaults</button>
+        <button class="btn footer-btn" data-tab="activity" type="button">Activity</button>
+        <button class="btn footer-btn" data-tab="access" type="button">Access (2)</button>
+      </div>
+    </footer>
+
+    <!-- Mouse-Only Review Modal -->
+    <div class="modal-backdrop" id="review-backdrop">
+      <div class="modal" id="review-dialog" role="dialog" aria-modal="true" tabindex="-1">
+        <div class="modal-head">
+          <div class="row">
+            <div class="section-icon" style="width: 34px; height: 34px; border-radius: 9px">R</div>
+            <strong>Review Access Request</strong>
+          </div>
+          <span class="badge accent">Mouse-Only Decision</span>
+        </div>
+        <div class="modal-body">
+          <div>
+            <div class="muted" style="font-size: 12px">Requested by · agent-reported</div>
+            <div style="font-size: 20px; font-weight: 800">antigravity</div>
+            <div class="muted">KeeperWindows · Model: claude-opus-5-5 · Chat: M1 Desktop UI</div>
+          </div>
+          <div class="resource-box">
+            <strong>Agent Note</strong>
+            <div>Need SSH access to Zeus test VM and release status read on GitHub.</div>
+          </div>
+          <div class="resource-box">
+            <div>
+              <strong>Bastion Host (Zeus)</strong>
+              <div class="muted" style="font-size: 12px">Work Vault › Production › SSH &amp; Bastion</div>
+            </div>
+            <div class="perm-box">
+              <strong>Permissions if Approved</strong>
+              <div>✓ Read Entry Details · Entry ID, title and group path</div>
+              <div>✓ Read Username · keeper-ops</div>
+              <div>✓ Run SSH Commands · ssh://bastion.prod.internal:22</div>
+              <div>✓ Transfer Files Over SSH · ssh://bastion.prod.internal:22</div>
+            </div>
+          </div>
+          <div id="review-msg" class="notice hidden"></div>
+        </div>
+        <div class="modal-foot">
+          <span class="muted" style="margin-right: auto; font-size: 12px">
+            Enter / Space blocked · requires isTrusted &amp;&amp; pointerType
+          </span>
+          <button class="btn btn-danger" id="btn-deny" tabindex="-1" type="button">Deny</button>
+          <button class="btn btn-primary" id="btn-approve" tabindex="-1" type="button">Approve</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        const entries = [
+          { id: "ent-github-pat", group: "grp-api", title: "GitHub Release Token", user: "nathan-release-bot", url: "https://api.github.com", folder: "Production / Cloud APIs", totp: true },
+          { id: "ent-bastion-ssh", group: "grp-ssh", title: "Bastion Host (Zeus)", user: "keeper-ops", url: "ssh://bastion.prod.internal:22", folder: "Production / SSH & Bastion", totp: false },
+          { id: "ent-forgejo-admin", group: "grp-api", title: "Forgejo Mirror API", user: "ci-mirror", url: "https://git.internal.lan", folder: "Production / Cloud APIs", totp: true },
+          { id: "ent-staging-db", group: "grp-staging", title: "Staging Postgres Admin", user: "pg_staging", url: "https://db-admin.staging.internal", folder: "Staging", totp: false }
+        ];
+
+        let currentGroup = "all";
+        let paused = false;
+        let autoApprove = true;
+        let codexDays = 2;
+
+        const tbody = document.getElementById("entries-tbody");
+        const filterInput = document.getElementById("entry-filter");
+        const countLabel = document.getElementById("entry-count");
+        const banner = document.getElementById("banner");
+        const bannerText = document.getElementById("banner-text");
+
+        function showBanner(msg) {
+          bannerText.textContent = msg;
+          banner.classList.remove("hidden");
+        }
+
+        function renderEntries() {
+          while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+          const q = filterInput.value.trim().toLowerCase();
+          const visible = entries.filter(function (e) {
+            if (currentGroup === "locked") return false;
+            if (currentGroup === "grp-prod" && !e.folder.startsWith("Production")) return false;
+            if (currentGroup !== "all" && currentGroup !== "grp-prod" && e.group !== currentGroup) return false;
+            if (!q) return true;
+            return (e.title + " " + e.user + " " + e.url + " " + e.folder).toLowerCase().includes(q);
+          });
+          countLabel.textContent = visible.length + (visible.length === 1 ? " entry" : " entries");
+          visible.forEach(function (e) {
+            const tr = document.createElement("tr");
+            const c1 = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = e.title;
+            c1.appendChild(strong);
+            if (e.totp) {
+              const b = document.createElement("span");
+              b.className = "badge accent";
+              b.style.marginLeft = "6px";
+              b.textContent = "TOTP";
+              c1.appendChild(b);
+            }
+            const c2 = document.createElement("td");
+            c2.className = "muted";
+            c2.textContent = e.user;
+            const c3 = document.createElement("td");
+            c3.className = "muted";
+            c3.textContent = e.url;
+            const c4 = document.createElement("td");
+            c4.className = "muted";
+            c4.textContent = e.folder;
+            const c5 = document.createElement("td");
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn";
+            copyBtn.textContent = "Copy Password";
+            copyBtn.addEventListener("click", function (ev) {
+              ev.stopPropagation();
+              showBanner("Password copied to secure clipboard for " + e.title + " (auto-clears in 30s).");
+            });
+            c5.appendChild(copyBtn);
+            tr.appendChild(c1);
+            tr.appendChild(c2);
+            tr.appendChild(c3);
+            tr.appendChild(c4);
+            tr.appendChild(c5);
+            tbody.appendChild(tr);
+          });
+        }
+
+        function switchTab(tab) {
+          ["vaults", "access", "activity"].forEach(function (name) {
+            const el = document.getElementById("view-" + name);
+            if (name === tab) {
+              el.classList.remove("hidden");
+              el.style.display = "flex";
+            } else {
+              el.classList.add("hidden");
+            }
+          });
+          document.querySelectorAll("[data-tab]").forEach(function (b) {
+            b.classList.toggle("current", b.getAttribute("data-tab") === tab);
+          });
+        }
+
+        document.querySelectorAll("[data-tab]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            switchTab(btn.getAttribute("data-tab"));
+          });
+        });
+
+        document.querySelectorAll("[data-group]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            document.querySelectorAll("[data-group]").forEach(function (b) { b.classList.remove("active"); });
+            btn.classList.add("active");
+            currentGroup = btn.getAttribute("data-group");
+            document.getElementById("vault-heading").textContent = btn.textContent;
+            switchTab("vaults");
+            renderEntries();
+          });
+        });
+
+        filterInput.addEventListener("input", renderEntries);
+        document.getElementById("banner-dismiss").addEventListener("click", function () {
+          banner.classList.add("hidden");
+        });
+
+        document.getElementById("btn-theme").addEventListener("click", function () {
+          const cur = document.documentElement.getAttribute("data-theme");
+          document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+        });
+
+        document.getElementById("btn-auto-approve").addEventListener("click", function (ev) {
+          autoApprove = !autoApprove;
+          ev.currentTarget.textContent = autoApprove ? "Auto Approve: On" : "Auto Approve: Off";
+          ev.currentTarget.className = "btn " + (autoApprove ? "btn-allow" : "btn-review");
+        });
+
+        function syncPause() {
+          const btn = document.getElementById("btn-pause");
+          btn.textContent = paused ? "Resume Agent Access" : "Pause Agent Access";
+          btn.className = "btn " + (paused ? "btn-paused" : "btn-live");
+          document.getElementById("access-paused-banner").classList.toggle("hidden", !paused);
+        }
+
+        document.getElementById("btn-pause").addEventListener("click", function () {
+          paused = !paused;
+          syncPause();
+        });
+
+        document.getElementById("btn-banner-resume").addEventListener("click", function () {
+          paused = false;
+          syncPause();
+        });
+
+        document.getElementById("btn-extend-codex").addEventListener("click", function () {
+          codexDays += 3;
+          document.getElementById("codex-lifespan").textContent = codexDays + "d 18h";
+          showBanner("Extended codex-runner token lifespan to " + codexDays + "d 18h.");
+        });
+
+        const reviewBackdrop = document.getElementById("review-backdrop");
+        const reviewDialog = document.getElementById("review-dialog");
+        const reviewMsg = document.getElementById("review-msg");
+
+        function openReview() {
+          reviewMsg.classList.add("hidden");
+          reviewBackdrop.classList.add("open");
+          reviewDialog.focus();
+        }
+
+        document.getElementById("btn-open-review").addEventListener("click", openReview);
+        document.getElementById("btn-review-next").addEventListener("click", openReview);
+        document.getElementById("btn-inline-review").addEventListener("click", openReview);
+
+        reviewDialog.addEventListener("keydown", function (e) {
+          if (e.key === "Escape") {
+            reviewBackdrop.classList.remove("open");
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            reviewMsg.textContent = "Keyboard activation blocked: use mouse pointer click.";
+            reviewMsg.classList.remove("hidden");
+          }
+        });
+
+        function handleDecision(label, e) {
+          const pType = typeof e.pointerType === "string" ? e.pointerType : "";
+          if (!(e.isTrusted && pType !== "")) {
+            reviewMsg.textContent = "Rejected non-pointer or untrusted event.";
+            reviewMsg.classList.remove("hidden");
+            return;
+          }
+          reviewBackdrop.classList.remove("open");
+          showBanner("Mouse decision recorded: " + label + " (antigravity).");
+        }
+
+        document.getElementById("btn-approve").addEventListener("click", function (e) { handleDecision("Approved", e); });
+        document.getElementById("btn-deny").addEventListener("click", function (e) { handleDecision("Denied", e); });
+
+        renderEntries();
+      })();
+    </script>
+  </body>
+</html>

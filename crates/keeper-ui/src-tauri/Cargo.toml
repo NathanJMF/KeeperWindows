@@ -1,0 +1,21 @@
+[package]
+name = "keeper-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Tauri v2 desktop host for KeeperWindows"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+keeper-ui = { path = ".." }
+muda = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.19"
+zeroize = { version = "1", features = ["derive"] }
