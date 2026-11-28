@@ -1747,3 +1747,581 @@ async fn ipc_server_accepts_unix_local_transport_and_ssh_upload_handshake() {
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn console_view_defaults_image_and_rejects_contradictory_flags() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    let tok = sha256_hex(b"tok-console-default-image-123456");
+    h.enroll_and_approve(
+        &tok,
+        "console-image-agent",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "uses": ["https_results", "https_body"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+
+    let app = h.spawn_auto_approver(true);
+    let opened = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_open",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "request": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": { "path": "/console", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    app.await.unwrap();
+    let console_id = opened["console"].as_str().unwrap().to_owned();
+
+    // Omitting `"image"` (and `"status_only"`) defaults `image` to `true` and returns PNG.
+    let default_view = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_view",
+                "token": tok,
+                "console": console_id
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(default_view["scale"], 2, "default_view: {default_view}");
+    assert!(
+        !default_view["png_base64"].as_str().unwrap().is_empty(),
+        "expected PNG when image omitted"
+    );
+
+    // Passing contradictory `image: true` and `status_only: true` fails with `invalid_request`.
+    let invalid = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_view",
+                "token": tok,
+                "console": console_id,
+                "image": true,
+                "status_only": true
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(invalid["error"], "invalid_request", "invalid: {invalid}");
+}
+
+#[tokio::test]
+async fn ssh_exec_sudo_preserves_password_and_populates_custom_attribute_sudo_password() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    let tok = sha256_hex(b"tok-ssh-sudo-custom-attr-123456");
+    h.enroll_and_approve(
+        &tok,
+        "ssh-sudo-check-agent",
+        json!([
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "uses": ["ssh_exec", "ssh_sudo"],
+                "origins": ["ssh://ssh.example.com:22"]
+            },
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.sudo_entry_id.to_string(),
+                "uses": ["ssh_exec", "ssh_sudo"],
+                "origins": ["ssh://ssh.example.com:22"]
+            }
+        ]),
+    )
+    .await;
+
+    let app = h.spawn_auto_approver(true);
+    let res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_exec",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "command": "id",
+                "sudo": true,
+                "sudo_entry": h.sudo_entry_id.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    app.await.unwrap();
+    assert_eq!(res["outcome"], "succeeded", "ssh_exec resp: {res}");
+    assert!(!res["stdout"].as_str().unwrap().contains(&h.entry_password));
+    assert!(!res["stdout"].as_str().unwrap().contains(&h.sudo_password));
+
+    let recorded = h.transport.ssh_execs.lock().last().unwrap().clone();
+    assert_eq!(recorded.secret.password.as_str(), h.entry_password);
+    assert_eq!(
+        recorded
+            .secret
+            .custom_attributes
+            .get("sudo_password")
+            .map(|z| z.as_str()),
+        Some(h.sudo_password.as_str())
+    );
+}
+
+#[tokio::test]
+async fn custom_attributes_and_all_six_entry_fields_and_bound_saved_actions() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    let attr_secret = "AttrSecret#XYZ789".to_owned();
+    h.vault_provider
+        .with_vault_mut(h.vault_id, |v| {
+            v.set_entry_custom_attribute(h.entry_id, "api_token", &attr_secret, true)?;
+            Ok(())
+        })
+        .unwrap();
+    let refreshed_snap = h
+        .vault_provider
+        .with_vault(h.vault_id, |v| Ok(v.owner_snapshot()))
+        .unwrap();
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_unlocked_session(h.vault_id, convert_owner_snapshot(refreshed_snap));
+        let mut reg = st.workspace.registry.get(h.vault_id).unwrap().clone();
+        reg.bindings.push(Binding {
+            action: SavedAction {
+                id: "bearer_api".to_owned(),
+                name: "Bearer API Call".to_owned(),
+                entry: h.entry_id,
+                url: "https://api.example.com/v1/items".to_owned(),
+                enabled: true,
+                kind: ActionType::Bearer,
+                command: Vec::new(),
+                executable_sha256: String::new(),
+                prompt_variable: String::new(),
+                accepts_input: false,
+                method: "POST".to_owned(),
+                request_json: r#"{"secret":"{{password}}"}"#.to_owned(),
+                browser: None,
+                opaque: false,
+                headers: vec![("X-Env".to_owned(), "prod".to_owned())],
+                query: vec![("page".to_owned(), "2".to_owned())],
+                environment: Vec::new(),
+                prompt_contains: String::new(),
+                result_request: String::new(),
+                certificate_sha256: "c".repeat(64),
+            },
+            revision: Uuid::new_v4(),
+        });
+        reg.bindings.push(Binding {
+            action: SavedAction {
+                id: "results_api".to_owned(),
+                name: "Bound Results Read".to_owned(),
+                entry: h.entry_id,
+                url: "https://api.example.com".to_owned(),
+                enabled: true,
+                kind: ActionType::Results,
+                command: Vec::new(),
+                executable_sha256: String::new(),
+                prompt_variable: String::new(),
+                accepts_input: false,
+                method: "GET".to_owned(),
+                request_json: String::new(),
+                browser: None,
+                opaque: false,
+                headers: Vec::new(),
+                query: Vec::new(),
+                environment: Vec::new(),
+                prompt_contains: String::new(),
+                result_request: json!({
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "certificate_sha256": "d".repeat(64),
+                    "request": { "path": "/bound-results", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                })
+                .to_string(),
+                certificate_sha256: String::new(),
+            },
+            revision: Uuid::new_v4(),
+        });
+        let validated = reg.validated().unwrap();
+        st.workspace.registry.upsert(validated).unwrap();
+    }
+
+    // Parameter leak check catches custom attribute secrets as well.
+    let leaked_attr = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "list_entries",
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "context": { "note": format!("leak-{attr_secret}") }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(leaked_attr["error"], "invalid_request");
+
+    let tok_bearer = sha256_hex(b"tok-bound-bearer-and-fields-123456");
+    h.enroll_and_approve(
+        &tok_bearer,
+        "bound-bearer-agent",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "metadata": true,
+            "username": true,
+            "url": true,
+            "notes": true,
+            "action": "bearer_api",
+            "uses": ["https", "https_body", "https_results"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+
+    let le = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "list_entries",
+                "token": tok_bearer,
+                "fields": ["username", "url", "notes", "has_totp", "custom_attribute_keys", "attachments"]
+            }),
+            h.ctx(),
+        )
+        .await;
+    let row = &le["entries"][0];
+    assert_eq!(row["username"], "deploy", "row: {row}");
+    assert_eq!(row["url"], "https://api.example.com/login");
+    assert_eq!(row["notes"], "Confidential operational note");
+    assert_eq!(row["has_totp"], true);
+    let keys = row["custom_attribute_keys"].as_array().unwrap();
+    assert!(keys.iter().any(|v| v == "api_token"), "keys: {keys:?}");
+    assert_eq!(row["attachments"], json!([]));
+
+    let app_b = h.spawn_auto_approver(true);
+    let bearer_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_bearer,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "action": "bearer_api"
+            }),
+            h.ctx(),
+        )
+        .await;
+    app_b.await.unwrap();
+    assert_eq!(bearer_res["outcome"], "succeeded", "bearer_res: {bearer_res}");
+    let hreq = h.transport.https_actions.lock().last().unwrap().clone();
+    assert_eq!(hreq.usage_type, "https_bearer_get");
+    assert_eq!(hreq.headers.get("X-Env").map(String::as_str), Some("prod"));
+    assert_eq!(hreq.query.get("page").map(String::as_str), Some("2"));
+    assert_eq!(hreq.certificate_sha256.as_deref(), Some("c".repeat(64).as_str()));
+    assert_eq!(
+        hreq.secret.custom_attributes.get("api_token").map(|z| z.as_str()),
+        Some(attr_secret.as_str())
+    );
+
+    let tok_results = sha256_hex(b"tok-bound-results-action-123456");
+    h.enroll_and_approve(
+        &tok_results,
+        "bound-results-agent",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "action": "results_api",
+            "uses": ["https_results"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+    let app_r = h.spawn_auto_approver(true);
+    let results_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_results,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "action": "results_api"
+            }),
+            h.ctx(),
+        )
+        .await;
+    app_r.await.unwrap();
+    assert_eq!(results_res["outcome"], "succeeded", "results_res: {results_res}");
+    let rreq = h.transport.https_results.lock().last().unwrap().clone();
+    assert_eq!(rreq.descriptor["request"]["path"], "/bound-results");
+    assert_eq!(rreq.certificate_sha256.as_deref(), Some("d".repeat(64).as_str()));
+    assert_eq!(
+        rreq.secret.custom_attributes.get("api_token").map(|z| z.as_str()),
+        Some(attr_secret.as_str())
+    );
+
+    // Post-provision workspace snapshot sync reflects the updated account password revision.
+    let prov_receipt = Uuid::new_v4();
+    let app_p = h.spawn_auto_approver(true);
+    let prov = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_bearer,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "receipt": prov_receipt.to_string(),
+                "provision": {
+                    "entry": h.acct_entry_id.to_string(),
+                    "body_type": "json",
+                    "fields": { "username": "username", "password": "password" }
+                },
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/accounts", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    app_p.await.unwrap();
+    assert_eq!(prov["outcome"], "succeeded", "prov: {prov}");
+    let synced_fp = {
+        let st = h.service.scoped().lock_state();
+        st.workspace.registry.get(h.vault_id).unwrap().fingerprint.clone()
+    };
+    assert!(synced_fp.is_some());
+}
+
+#[tokio::test]
+async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed() {
+    let runner = BarrierCommandRunner::immediate();
+    let h = TestHarness::new(runner.clone());
+    let tok = sha256_hex(b"tok-https-body-and-netcmd-123456");
+    h.enroll_and_approve(
+        &tok,
+        "netcmd-agent",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "uses": ["https_results", "networked_command", "local_command"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+
+    // 1. https_results with `login` or `{{...}}` template MUST require `https_body`.
+    let denied_login = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "login": {
+                        "path": "/login",
+                        "method": "POST",
+                        "json": { "u": "user", "p": "pass" },
+                        "capture": { "sid": "/token" }
+                    },
+                    "request": {
+                        "path": "/me",
+                        "auth": "session",
+                        "headers": { "Authorization": "Bearer {{session.sid}}" }
+                    },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(denied_login["error"], "declined", "denied_login: {denied_login}");
+
+    let denied_tmpl = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": {
+                        "path": "/tmpl",
+                        "auth": "template",
+                        "method": "GET",
+                        "headers": { "X-Secret": "{{password}}" }
+                    },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(denied_tmpl["error"], "declined", "denied_tmpl: {denied_tmpl}");
+
+    let denied_guest = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "guest_run",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "receipt": Uuid::new_v4().to_string(),
+                "command": "uname",
+                "workflow": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": {
+                        "path": "/guest/exec",
+                        "auth": "template",
+                        "method": "POST",
+                        "headers": { "X-Otp": "{{totp}}" }
+                    },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(denied_guest["error"], "declined", "denied_guest: {denied_guest}");
+
+    let denied_wf = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "s1",
+                        "kind": "write",
+                        "request": {
+                            "path": "/wf/tmpl",
+                            "auth": "template",
+                            "method": "POST",
+                            "headers": { "X-Attr": "{{attr.api_token}}" }
+                        },
+                        "result": { "path": "", "scalar": "id" }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(denied_wf["error"], "declined", "denied_wf: {denied_wf}");
+
+    // 2. NetworkedCommand binary upload works WITHOUT `https_body` and passes `input_bytes`.
+    let upload_bytes = b"networked-command-stdin-\x00\x01\xff".to_vec();
+    let mut upload_ctx = h.ctx();
+    upload_ctx.upload = Some(upload_bytes.clone());
+    let net_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "upload": {
+                    "size": upload_bytes.len(),
+                    "sha256": sha256_hex(&upload_bytes)
+                },
+                "usage": {
+                    "type": "networked_command",
+                    "origin": "https://api.example.com",
+                    "command": [r"C:\Windows\System32\cmd.exe", "/c"],
+                    "prompt_variable": "GIT_ASKPASS",
+                    "prompt_contains": "Password:"
+                }
+            }),
+            upload_ctx,
+        )
+        .await;
+    assert_eq!(net_res["outcome"], "dispatched", "net_res: {net_res}");
+    let recorded_net = runner.recorded.lock().last().unwrap().clone();
+    assert_eq!(
+        recorded_net.input_bytes.as_ref().map(|z| z.as_slice()),
+        Some(upload_bytes.as_slice())
+    );
+    assert!(recorded_net.spec.validate(false).is_ok());
+
+    // 3. Unused binary upload on `local_command` is rejected with `invalid_request`.
+    let mut bad_upload_ctx = h.ctx();
+    bad_upload_ctx.upload = Some(upload_bytes.clone());
+    let bad_local = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "upload": {
+                    "size": upload_bytes.len(),
+                    "sha256": sha256_hex(&upload_bytes)
+                },
+                "usage": {
+                    "type": "local_command",
+                    "command": [r"C:\Windows\System32\cmd.exe", "/c"]
+                }
+            }),
+            bad_upload_ctx,
+        )
+        .await;
+    assert_eq!(bad_local["error"], "invalid_request", "bad_local: {bad_local}");
+    assert!(
+        bad_local["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Binary upload is not supported"),
+        "bad_local: {bad_local}"
+    );
+
+    // 4. SandboxCommandRunner::run fails closed with ErrorCode::Unavailable across platforms.
+    let err = keeper_broker::SandboxCommandRunner
+        .run(recorded_net)
+        .await
+        .unwrap_err();
+    let proto = err.into_protocol_error(&[]);
+    assert_eq!(proto.error, keeper_core::protocol::ErrorCode::Unavailable);
+}

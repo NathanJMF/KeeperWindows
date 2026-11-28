@@ -17,7 +17,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{BrokerResult, protocol_error_to_json};
-use crate::scoped::{BrokerRequestContext, CallerIdentity, ScopedBroker, resolve_target_vault};
+use crate::scoped::{
+    BrokerRequestContext, CallerIdentity, ScopedBroker, resolve_target_vault,
+    usage_requests_https_body,
+};
 use crate::util::{
     opt_u64_field, opt_uuid_field, proto_err, reject_unknown_keys, req_nonempty_str,
     req_uuid_field, scrub_detail, sha256_hex, uuid_str,
@@ -303,6 +306,7 @@ impl GuestAccess {
         }
 
         // Check scope authorization, credential revision, and TLS pin state.
+        let needs_https_body = usage_requests_https_body(&usage, false);
         let (reg_name, current_rev, mut pinned_certs, prompt_cert, expected_pins, guest_auto) = {
             let mut st = self.scoped.lock_state();
             if st.workspace.session(vault_id).is_none() {
@@ -318,6 +322,7 @@ impl GuestAccess {
                 s.vault == vault_id
                     && s.entry == Some(entry_id)
                     && s.uses.contains(&CredentialUse::HttpsResults)
+                    && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
                     && s.origins.iter().any(|o| o == &origin_url)
             });
             if !allowed {

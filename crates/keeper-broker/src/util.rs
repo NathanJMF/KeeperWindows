@@ -238,6 +238,22 @@ pub(crate) fn req_nonempty_str<'a>(
     Ok(s)
 }
 
+/// Reads an optional boolean field without applying a default (`None` when absent or null).
+pub(crate) fn opt_explicit_bool_field(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, ProtocolError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_bool()
+        .map(Some)
+        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, format!("{key} must be a boolean.")))
+}
+
 /// Reads an optional boolean field (default if missing/null).
 pub(crate) fn opt_bool_field(
     obj: &Map<String, Value>,

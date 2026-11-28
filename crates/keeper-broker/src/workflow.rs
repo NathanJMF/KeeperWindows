@@ -24,7 +24,9 @@ use zeroize::Zeroizing;
 use crate::console::ConsoleAccess;
 use crate::error::{BrokerResult, protocol_error_to_json};
 use crate::guest::GuestAccess;
-use crate::scoped::{BrokerRequestContext, CallerIdentity, ScopedBroker};
+use crate::scoped::{
+    BrokerRequestContext, CallerIdentity, ScopedBroker, value_uses_secret_template,
+};
 use crate::util::{
     opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field, scrub_detail,
     sha256_hex, uuid_str,
@@ -284,10 +286,12 @@ impl WorkflowAccess {
             if st.workspace.session(manifest.vault).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
             }
+            let needs_https_body = workflow_needs_https_body(&manifest);
             let allowed = grant.scope.iter().any(|s| {
                 s.vault == manifest.vault
                     && s.entry == Some(manifest.entry)
                     && s.uses.contains(&CredentialUse::HttpsResults)
+                    && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
                     && s.origins.iter().any(|o| o == &origin_url)
             });
             if !allowed {
@@ -871,11 +875,11 @@ fn workflow_summary_json(
 }
 
 fn workflow_needs_https_body(manifest: &WorkflowManifest) -> bool {
-    manifest.steps.iter().any(|s| {
-        s.request
-            .get("json")
-            .is_some_and(|v| v.to_string().contains("{{password}}"))
-    })
+    manifest.login.is_some()
+        || manifest
+            .steps
+            .iter()
+            .any(|s| value_uses_secret_template(&s.request))
 }
 
 fn resolve_step_bindings(

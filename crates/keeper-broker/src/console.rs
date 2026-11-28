@@ -21,8 +21,8 @@ use zeroize::Zeroizing;
 use crate::error::{BrokerResult, protocol_error_to_json};
 use crate::scoped::{BrokerRequestContext, CallerIdentity, ScopedBroker, resolve_target_vault};
 use crate::util::{
-    encode_base64, opt_bool_field, opt_u64_field, opt_uuid_field, proto_err, reject_unknown_keys,
-    req_uuid_field, uuid_str,
+    encode_base64, opt_bool_field, opt_explicit_bool_field, opt_u64_field, opt_uuid_field,
+    proto_err, reject_unknown_keys, req_uuid_field, uuid_str,
 };
 
 /// Maximum simultaneously open interactive consoles (`MAX_CONSOLES = 4`).
@@ -256,8 +256,20 @@ impl ConsoleAccess {
                     self.scoped
                         .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
                 let console_id = req_uuid_field(env.obj, "console")?;
-                let image = opt_bool_field(env.obj, "image", false)?;
                 let status_only = opt_bool_field(env.obj, "status_only", false)?;
+                let image = match opt_explicit_bool_field(env.obj, "image")? {
+                    Some(img) => {
+                        if img == status_only {
+                            return Err(proto_err(
+                                ErrorCode::InvalidRequest,
+                                "image and status_only cannot be set to the same value.",
+                            )
+                            .into());
+                        }
+                        img
+                    }
+                    None => !status_only,
+                };
                 self.view_console(&grant, &ctx.caller, console_id, image, status_only)
                     .await
             }
@@ -339,6 +351,7 @@ impl ConsoleAccess {
         };
         let origin_url = Destination::parse_https_origin(origin)?.url();
         let requested_pin = certificate_sha256.clone();
+        let needs_https_body = crate::scoped::usage_requests_https_body(&usage, false);
 
         {
             let mut cs = self.state.lock();
@@ -367,6 +380,7 @@ impl ConsoleAccess {
                 s.vault == vault_id
                     && s.entry == Some(entry_id)
                     && s.uses.contains(&CredentialUse::HttpsResults)
+                    && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
                     && s.origins.iter().any(|o| o == &origin_url)
             });
             if !allowed {
@@ -381,6 +395,7 @@ impl ConsoleAccess {
                     s.vault == vault_id
                         && s.entry == Some(entry_id)
                         && s.uses.contains(&CredentialUse::HttpsResults)
+                        && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
                         && s.use_revision.as_deref() == Some(curr_rev.as_str())
                 });
                 if !rev_ok {

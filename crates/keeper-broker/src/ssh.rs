@@ -944,6 +944,29 @@ impl SshAccess {
             z
         });
 
+        let mut custom_attributes = BTreeMap::new();
+        for attr_name in &view.custom_attribute_keys {
+            if let Ok(SecretPayload::CustomAttribute { name, value }) = vp
+                .get_secret(
+                    vault_id,
+                    entry_id,
+                    SecretPurpose::CustomAttribute {
+                        name: attr_name.clone(),
+                    },
+                )
+                .await
+            {
+                let z = Zeroizing::new(value.as_str().to_owned());
+                if !z.is_empty() {
+                    secrets_out.push(z.clone());
+                    custom_attributes.insert(name, z);
+                }
+            }
+        }
+        if let Some(sudo_z) = sudo_pw {
+            custom_attributes.insert("sudo_password".to_owned(), sudo_z);
+        }
+
         let mut forbidden = Vec::new();
         for s in secrets_out.iter() {
             if !s.is_empty() {
@@ -959,10 +982,10 @@ impl SshAccess {
 
         Ok(SecretMaterial {
             username: creds.username,
-            password: sudo_pw.unwrap_or(pw),
+            password: pw,
             url: view.url,
             totp_code: None,
-            custom_attributes: BTreeMap::new(),
+            custom_attributes,
             ssh_private_key: priv_key,
             ssh_passphrase,
             forbidden_variants: forbidden,

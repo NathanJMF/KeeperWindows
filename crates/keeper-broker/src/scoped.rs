@@ -8,7 +8,8 @@ use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{ENTRY_FIELDS, ErrorCode, PROTOCOL_VERSION, ProtocolError, UPLOAD_LIMIT};
 use keeper_core::totp::entry_totp;
 use keeper_core::usage::{
-    CredentialUse, EditOperation, EditRequest, HttpMethod, PasswordSource, UsageDescriptor,
+    CredentialUse, EditOperation, EditRequest, HttpMethod, HttpsAuth, PasswordSource,
+    UsageDescriptor,
 };
 use keeper_policy::{
     ActionType, ActivityStore, Approval, ApprovalOutcome, ApprovalQueue, Attribution,
@@ -96,6 +97,8 @@ pub struct CommandRequest {
     pub command: Vec<String>,
     /// Optional stdin secret/input string (used by `local_command` / `ActionType::Stdin`).
     pub stdin: Option<Zeroizing<String>>,
+    /// Optional binary input bytes streamed via two-phase upload (`networked_command` `input_base64`).
+    pub input_bytes: Option<Zeroizing<Vec<u8>>>,
     /// Optional allowed outbound origin for `networked_command`.
     pub origin: Option<String>,
     /// Askpass environment variable name for `networked_command`.
@@ -140,26 +143,11 @@ impl CommandRunner for SandboxCommandRunner {
             .validate(has_wfp)
             .map_err(BrokerError::Sandbox)?;
 
-        #[cfg(windows)]
-        {
-            let _ = &request;
-            Ok(CommandOutcome {
-                outcome: if request.opaque {
-                    "dispatched".to_owned()
-                } else {
-                    "succeeded".to_owned()
-                },
-            })
-        }
-
-        #[cfg(not(windows))]
-        {
-            let _ = request;
-            Err(BrokerError::Protocol(proto_err(
-                ErrorCode::Unavailable,
-                "Command execution requires the Windows AppContainer sandbox.",
-            )))
-        }
+        let _ = request;
+        Err(BrokerError::Protocol(proto_err(
+            ErrorCode::Unavailable,
+            "Command execution requires a configured AppContainer CommandRunner.",
+        )))
     }
 }
 
@@ -679,6 +667,21 @@ impl ScopedBroker {
                     out.push(s);
                 }
             }
+            if let Ok(view) = self.inner.vault.read_entry_view(vault_id, entry_id).await {
+                for key in view.custom_attribute_keys {
+                    if let Ok(SecretPayload::CustomAttribute { value, .. }) = self
+                        .inner
+                        .vault
+                        .get_secret(vault_id, entry_id, SecretPurpose::CustomAttribute { name: key })
+                        .await
+                    {
+                        let z = Zeroizing::new(value.as_str().to_owned());
+                        if !z.is_empty() {
+                            out.push(z);
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -1189,6 +1192,20 @@ impl ScopedBroker {
                 {
                     secrets_out.push(Zeroizing::new(password.as_str().to_owned()));
                 }
+                for key in &view.custom_attribute_keys {
+                    if let Ok(SecretPayload::CustomAttribute { value, .. }) = self
+                        .inner
+                        .vault
+                        .get_secret(
+                            vault_id,
+                            view.id,
+                            SecretPurpose::CustomAttribute { name: key.clone() },
+                        )
+                        .await
+                    {
+                        secrets_out.push(Zeroizing::new(value.as_str().to_owned()));
+                    }
+                }
             }
             let mut item = Map::new();
             item.insert("id".to_owned(), Value::String(uuid_str(view.id)));
@@ -1207,6 +1224,26 @@ impl ScopedBroker {
             }
             if requested_fields.contains(&"notes") && allow_notes {
                 item.insert("notes".to_owned(), Value::String(view.notes));
+            }
+            if requested_fields.contains(&"has_totp") {
+                item.insert("has_totp".to_owned(), Value::Bool(view.has_totp));
+            }
+            if requested_fields.contains(&"custom_attribute_keys") {
+                item.insert(
+                    "custom_attribute_keys".to_owned(),
+                    Value::Array(
+                        view.custom_attribute_keys
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                );
+            }
+            if requested_fields.contains(&"attachments") {
+                item.insert(
+                    "attachments".to_owned(),
+                    Value::Array(view.attachments.into_iter().map(Value::String).collect()),
+                );
             }
             rows.push(Value::Object(item));
         }
@@ -1589,6 +1626,8 @@ impl ScopedBroker {
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
         let opaque = binding_action.opaque;
+        let cert_pin = (!binding_action.certificate_sha256.is_empty())
+            .then(|| binding_action.certificate_sha256.clone());
 
         match binding_action.kind {
             ActionType::Stdin => {
@@ -1601,13 +1640,16 @@ impl ScopedBroker {
                 if !binding_action.executable_sha256.is_empty() {
                     spec.expected_sha256_hex = Some(binding_action.executable_sha256.clone());
                 }
+                let env_map: BTreeMap<String, String> =
+                    binding_action.environment.into_iter().collect();
                 let req = CommandRequest {
                     command: binding_action.command,
                     stdin: Some(secret.password.clone()),
+                    input_bytes: None,
                     origin: None,
                     prompt_variable: None,
                     prompt_contains: None,
-                    environment: BTreeMap::new(),
+                    environment: env_map,
                     secret,
                     spec,
                     opaque,
@@ -1625,16 +1667,19 @@ impl ScopedBroker {
                     Destination::parse_origin(&binding_action.url, &[Scheme::Https, Scheme::Tcp])
                         .map(|d| d.url())
                         .unwrap_or_else(|_| binding_action.url.clone());
+                let prompt_contains = (!binding_action.prompt_contains.is_empty())
+                    .then(|| binding_action.prompt_contains.clone());
+                let env_map: BTreeMap<String, String> =
+                    binding_action.environment.into_iter().collect();
                 let mut spec = CommandSandboxSpec::networked(
                     binding_action.command.clone(),
                     &origin,
-                    NetworkTransportSpec::Socks5HttpsProxy {
-                        relay_port: 0,
-                        socks_username: String::new(),
+                    NetworkTransportSpec::ProxyCommandNamedPipe {
+                        pipe_endpoint: format!(r"\\.\pipe\keeper-prompt-{}", uuid_str(Uuid::new_v4())),
                     },
                     &binding_action.prompt_variable,
-                    None,
-                    BTreeMap::new(),
+                    prompt_contains.clone(),
+                    env_map.clone(),
                 );
                 if !binding_action.executable_sha256.is_empty() {
                     spec.expected_sha256_hex = Some(binding_action.executable_sha256.clone());
@@ -1642,10 +1687,11 @@ impl ScopedBroker {
                 let req = CommandRequest {
                     command: binding_action.command,
                     stdin: None,
+                    input_bytes: None,
                     origin: Some(origin),
                     prompt_variable: Some(binding_action.prompt_variable),
-                    prompt_contains: None,
-                    environment: BTreeMap::new(),
+                    prompt_contains,
+                    environment: env_map,
                     secret,
                     spec,
                     opaque,
@@ -1655,14 +1701,27 @@ impl ScopedBroker {
             }
             ActionType::Basic | ActionType::Bearer | ActionType::Template | ActionType::Browser => {
                 let usage_type = match binding_action.kind {
+                    ActionType::Basic => "https_basic_get",
+                    ActionType::Bearer => "https_bearer_get",
+                    ActionType::Template => "https_credential_template",
                     ActionType::Browser => "browser",
-                    _ => "https",
+                    _ => unreachable!(),
                 };
                 let json_body = if binding_action.request_json.trim().is_empty() {
                     None
                 } else {
                     serde_json::from_str(&binding_action.request_json).ok()
                 };
+                let headers: BTreeMap<String, String> = binding_action.headers.into_iter().collect();
+                let query: BTreeMap<String, String> = binding_action.query.into_iter().collect();
+                let pinned_certs = cert_pin
+                    .as_ref()
+                    .and_then(|pin| {
+                        origin_from_https_url(&binding_action.url)
+                            .ok()
+                            .map(|o| vec![(o, pin.clone())])
+                    })
+                    .unwrap_or_default();
                 {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
@@ -1678,12 +1737,12 @@ impl ScopedBroker {
                         } else {
                             binding_action.method
                         },
-                        headers: BTreeMap::new(),
-                        query: BTreeMap::new(),
+                        headers,
+                        query,
                         json_body,
                         form_body: None,
-                        certificate_sha256: None,
-                        pinned_certificates: Vec::new(),
+                        certificate_sha256: cert_pin,
+                        pinned_certificates: pinned_certs,
                         timeout_secs: 30,
                         secret,
                     })
@@ -1691,14 +1750,30 @@ impl ScopedBroker {
                 self.finish_https_action_audit(event_id, resp, secrets_out)
             }
             ActionType::Results => {
-                let desc = if binding_action.request_json.trim().is_empty() {
+                let raw_result = if !binding_action.result_request.trim().is_empty() {
+                    binding_action.result_request.as_str()
+                } else {
+                    binding_action.request_json.as_str()
+                };
+                let desc = if raw_result.trim().is_empty() {
                     json!({})
                 } else {
-                    serde_json::from_str(&binding_action.request_json)
-                        .unwrap_or_else(|_| json!({}))
+                    serde_json::from_str(raw_result).map_err(|_| {
+                        proto_err(ErrorCode::InvalidRequest, "Invalid saved result_request JSON.")
+                    })?
                 };
+                let cert_pin = cert_pin.or_else(|| {
+                    desc.get("certificate_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
                 let origin = origin_from_https_url(&binding_action.url)
                     .unwrap_or_else(|_| binding_action.url.clone());
+                let pinned_certs = cert_pin
+                    .as_ref()
+                    .map(|p| vec![(origin.clone(), p.clone())])
+                    .unwrap_or_default();
                 {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
@@ -1708,8 +1783,8 @@ impl ScopedBroker {
                     .transport
                     .https_results(HttpsResultRequest {
                         origin,
-                        certificate_sha256: None,
-                        pinned_certificates: Vec::new(),
+                        certificate_sha256: cert_pin,
+                        pinned_certificates: pinned_certs,
                         descriptor: desc,
                         upload: None,
                         session_cache_key: None,
@@ -1736,8 +1811,22 @@ impl ScopedBroker {
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
+        if upload_bytes.is_some()
+            && !matches!(
+                usage,
+                UsageDescriptor::NetworkedCommand { .. }
+                    | UsageDescriptor::Https { .. }
+                    | UsageDescriptor::HttpsResults { .. }
+            )
+        {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "Binary upload is not supported for this usage type.",
+            )
+            .into());
+        }
         let req_use = usage.credential_use();
-        let needs_https_body = upload_bytes.is_some() || usage_requests_https_body(&usage);
+        let needs_https_body = usage_requests_https_body(&usage, upload_bytes.is_some());
         let usage_origin = usage_target_origin(&usage)?;
         let requested_cert_pin = usage_cert_pin(&usage).map(str::to_owned);
         let is_write_results = is_write_results_usage(&usage);
@@ -2146,6 +2235,7 @@ impl ScopedBroker {
                 let req = CommandRequest {
                     command,
                     stdin: Some(secret.password.clone()),
+                    input_bytes: None,
                     origin: None,
                     prompt_variable: None,
                     prompt_contains: None,
@@ -2172,9 +2262,8 @@ impl ScopedBroker {
                 let spec = CommandSandboxSpec::networked(
                     command.clone(),
                     &origin,
-                    NetworkTransportSpec::Socks5HttpsProxy {
-                        relay_port: 0,
-                        socks_username: String::new(),
+                    NetworkTransportSpec::ProxyCommandNamedPipe {
+                        pipe_endpoint: format!(r"\\.\pipe\keeper-prompt-{}", uuid_str(Uuid::new_v4())),
                     },
                     &prompt_variable,
                     prompt_contains.clone(),
@@ -2183,6 +2272,7 @@ impl ScopedBroker {
                 let req = CommandRequest {
                     command,
                     stdin: None,
+                    input_bytes: upload_bytes.map(Zeroizing::new),
                     origin: Some(origin.clone()),
                     prompt_variable: Some(prompt_variable),
                     prompt_contains,
@@ -2196,13 +2286,19 @@ impl ScopedBroker {
             }
             UsageDescriptor::Https {
                 url,
-                auth: _,
+                auth,
                 method,
                 json,
                 headers,
                 query,
                 certificate_sha256,
             } => {
+                let usage_type = match auth {
+                    HttpsAuth::Basic => "https_basic_get",
+                    HttpsAuth::Bearer => "https_bearer_get",
+                    HttpsAuth::Template => "https_credential_template",
+                    HttpsAuth::Session => "https",
+                };
                 {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
@@ -2211,7 +2307,7 @@ impl ScopedBroker {
                     .inner
                     .transport
                     .https_action(HttpsActionRequest {
-                        usage_type: "https".to_owned(),
+                        usage_type: usage_type.to_owned(),
                         url,
                         method: method
                             .map(|m| http_method_str(m).to_owned())
@@ -2387,28 +2483,42 @@ impl ScopedBroker {
                     password: Some(SecretText::new(outcome.generated_password.as_str())),
                     generate_password: false,
                 };
-                if let Err(err) = self.inner.vault.apply_edit(vault_id, Uuid::new_v4(), &spec).await
-                {
-                    let err_detail = err.to_string();
-                    let state = self.inner.state.lock();
-                    let _ = state.activity.advance_write(
-                        tok_str,
-                        rec_str,
-                        "dispatching",
-                        "uncertain",
-                        None,
-                        None,
-                    );
-                    let _ = state.activity.finish(
-                        event_id,
-                        FinishActivity {
-                            outcome: "Failed",
-                            detail: Some(&err_detail),
-                            ..Default::default()
-                        },
-                    );
-                    return Err(err.into());
-                }
+                let edit_outcome =
+                    match self.inner.vault.apply_edit(vault_id, Uuid::new_v4(), &spec).await {
+                        Ok(o) => o,
+                        Err(err) => {
+                            let err_detail = err.to_string();
+                            let state = self.inner.state.lock();
+                            let _ = state.activity.advance_write(
+                                tok_str,
+                                rec_str,
+                                "dispatching",
+                                "uncertain",
+                                None,
+                                None,
+                            );
+                            let _ = state.activity.finish(
+                                event_id,
+                                FinishActivity {
+                                    outcome: "Failed",
+                                    detail: Some(&err_detail),
+                                    ..Default::default()
+                                },
+                            );
+                            return Err(err.into());
+                        }
+                    };
+                let synth_edit = EditRequest {
+                    id: Uuid::new_v4(),
+                    operation: EditOperation::ReplacePassword,
+                    vault: vault_id,
+                    entry: Some(acct_entry_id),
+                    group: None,
+                    parent: None,
+                    fields: BTreeMap::new(),
+                    password_source: None,
+                };
+                self.apply_post_edit_workspace_sync(vault_id, &synth_edit, edit_outcome)?;
                 let status_code = outcome
                     .payload
                     .get("http_status")
@@ -2517,6 +2627,28 @@ impl ScopedBroker {
             }
         }
 
+        let mut custom_attributes = BTreeMap::new();
+        for attr_name in &view.custom_attribute_keys {
+            if let Ok(SecretPayload::CustomAttribute { name, value }) = self
+                .inner
+                .vault
+                .get_secret(
+                    vault_id,
+                    entry_id,
+                    SecretPurpose::CustomAttribute {
+                        name: attr_name.clone(),
+                    },
+                )
+                .await
+            {
+                let val_z = Zeroizing::new(value.as_str().to_owned());
+                if !val_z.is_empty() {
+                    secrets_out.push(val_z.clone());
+                    custom_attributes.insert(name, val_z);
+                }
+            }
+        }
+
         let mut forbidden = Vec::new();
         for s in secrets_out.iter() {
             if !s.is_empty() {
@@ -2529,7 +2661,7 @@ impl ScopedBroker {
             password,
             url: view.url,
             totp_code,
-            custom_attributes: BTreeMap::new(),
+            custom_attributes,
             ssh_private_key: None,
             ssh_passphrase: None,
             forbidden_variants: forbidden,
@@ -3397,21 +3529,44 @@ fn edit_preview_to_vault_spec(
     }
 }
 
-fn usage_requests_https_body(usage: &UsageDescriptor) -> bool {
-    match usage {
-        UsageDescriptor::Https { json: Some(val), .. } => json_uses_secret_template(val),
-        UsageDescriptor::HttpsResults { request, .. } => {
-            request.json.as_ref().is_some_and(json_uses_secret_template)
-        }
+pub(crate) fn str_uses_secret_template(s: &str) -> bool {
+    s.contains("{{password}}")
+        || s.contains("{{username}}")
+        || s.contains("{{totp}}")
+        || s.contains("{{attr.")
+}
+
+pub(crate) fn value_uses_secret_template(val: &Value) -> bool {
+    match val {
+        Value::String(s) => str_uses_secret_template(s),
+        Value::Array(items) => items.iter().any(value_uses_secret_template),
+        Value::Object(map) => map.values().any(value_uses_secret_template),
         _ => false,
     }
 }
 
-fn json_uses_secret_template(val: &Value) -> bool {
-    match val {
-        Value::String(s) => s.contains("{{password}}") || s.contains("{{totp}}"),
-        Value::Array(items) => items.iter().any(json_uses_secret_template),
-        Value::Object(map) => map.values().any(json_uses_secret_template),
+pub(crate) fn usage_requests_https_body(usage: &UsageDescriptor, has_upload: bool) -> bool {
+    match usage {
+        UsageDescriptor::Https {
+            json,
+            headers,
+            query,
+            ..
+        } => {
+            has_upload
+                || json.as_ref().is_some_and(value_uses_secret_template)
+                || headers.values().any(|v| str_uses_secret_template(v))
+                || query.values().any(|v| str_uses_secret_template(v))
+        }
+        UsageDescriptor::HttpsResults {
+            login, request, ..
+        } => {
+            has_upload
+                || login.is_some()
+                || request.json.as_ref().is_some_and(value_uses_secret_template)
+                || request.headers.values().any(|v| str_uses_secret_template(v))
+                || request.query.values().any(|v| str_uses_secret_template(v))
+        }
         _ => false,
     }
 }
