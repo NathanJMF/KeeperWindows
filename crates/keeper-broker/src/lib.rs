@@ -10,6 +10,7 @@ pub mod ssh;
 pub mod vault_provider;
 pub mod workflow;
 
+pub(crate) mod sandbox;
 pub(crate) mod util;
 
 pub use console::{ConsoleAccess, MAX_CONSOLE_PNG_BYTES, MAX_CONSOLES, MAX_REUSABLE_CONSOLES};

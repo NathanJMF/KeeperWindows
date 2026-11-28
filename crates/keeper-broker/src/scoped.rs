@@ -24,9 +24,7 @@ use keeper_transports::contract::{
 use keeper_vault::{
     EditCommitOutcome, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText, VaultEditSpec,
 };
-use keeper_win_sandbox::appcontainer::{
-    CommandSandboxMode, CommandSandboxSpec, NetworkTransportSpec,
-};
+use keeper_win_sandbox::appcontainer::{CommandSandboxSpec, NetworkTransportSpec};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -130,24 +128,14 @@ pub trait CommandRunner: Send + Sync {
 }
 
 /// Production [`CommandRunner`] enforcing [`CommandSandboxSpec`] validation and Windows AppContainer
-/// isolation on Windows hosts.
+/// + Job Object isolation on Windows hosts (failing closed on non-Windows hosts).
 #[derive(Debug, Default)]
 pub struct SandboxCommandRunner;
 
 #[async_trait]
 impl CommandRunner for SandboxCommandRunner {
     async fn run(&self, request: CommandRequest) -> BrokerResult<CommandOutcome> {
-        let has_wfp = matches!(request.spec.mode, CommandSandboxMode::Networked { .. });
-        request
-            .spec
-            .validate(has_wfp)
-            .map_err(BrokerError::Sandbox)?;
-
-        let _ = request;
-        Err(BrokerError::Protocol(proto_err(
-            ErrorCode::Unavailable,
-            "Command execution requires a configured AppContainer CommandRunner.",
-        )))
+        crate::sandbox::run_sandboxed_command(request).await
     }
 }
 

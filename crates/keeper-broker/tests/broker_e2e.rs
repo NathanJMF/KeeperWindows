@@ -2317,11 +2317,25 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         "bad_local: {bad_local}"
     );
 
-    // 4. SandboxCommandRunner::run fails closed with ErrorCode::Unavailable across platforms.
-    let err = keeper_broker::SandboxCommandRunner
-        .run(recorded_net)
-        .await
-        .unwrap_err();
-    let proto = err.into_protocol_error(&[]);
-    assert_eq!(proto.error, keeper_core::protocol::ErrorCode::Unavailable);
+    // 4. SandboxCommandRunner::run fails closed on non-Windows hosts (and on SHA-256 mismatch on Windows).
+    #[cfg(not(windows))]
+    {
+        let err = keeper_broker::SandboxCommandRunner
+            .run(recorded_net)
+            .await
+            .unwrap_err();
+        let proto = err.into_protocol_error(&[]);
+        assert_eq!(proto.error, keeper_core::protocol::ErrorCode::Unavailable);
+    }
+    #[cfg(windows)]
+    {
+        let mut pinned_mismatch = recorded_net;
+        pinned_mismatch.spec.expected_sha256_hex = Some("0".repeat(64));
+        let err = keeper_broker::SandboxCommandRunner
+            .run(pinned_mismatch)
+            .await
+            .unwrap_err();
+        let proto = err.into_protocol_error(&[]);
+        assert_eq!(proto.error, keeper_core::protocol::ErrorCode::Unavailable);
+    }
 }
