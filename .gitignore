@@ -1,0 +1,7 @@
+/target
+crates/keeper-ui/src-tauri/target
+**/*.rs.bk
+crates/keeper-ui/ui/node_modules
+crates/keeper-ui/ui/dist
+.DS_Store
+*.log

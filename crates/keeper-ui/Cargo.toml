@@ -1,0 +1,28 @@
+[package]
+name = "keeper-ui"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+keeper-broker.workspace = true
+keeper-core.workspace = true
+keeper-policy.workspace = true
+keeper-vault.workspace = true
+keeper-win-sandbox.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

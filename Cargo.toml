@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/keeper-core",
+    "crates/keeper-vault",
+    "crates/keeper-policy",
+    "crates/keeper-transports",
+    "crates/keeper-win-sandbox",
+    "crates/keeper-broker",
+    "crates/keeper-mcp",
+    "crates/keeper-cli",
+    "crates/keeper-ui",
+]
+exclude = [
+    "crates/keeper-ui/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/NathanJMF/KeeperWindows"
+
+[workspace.dependencies]
+# Internal workspace crates
+keeper-core = { path = "crates/keeper-core" }
+keeper-vault = { path = "crates/keeper-vault" }
+keeper-policy = { path = "crates/keeper-policy" }
+keeper-transports = { path = "crates/keeper-transports" }
+keeper-win-sandbox = { path = "crates/keeper-win-sandbox" }
+keeper-broker = { path = "crates/keeper-broker" }
+keeper-mcp = { path = "crates/keeper-mcp" }
+keeper-cli = { path = "crates/keeper-cli" }
+keeper-ui = { path = "crates/keeper-ui" }
+
+# Async & concurrency
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+parking_lot = "0.12"
+
+# Serialization & error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Security, crypto & vault
+zeroize = { version = "1", features = ["derive"] }
+secrecy = "0.10"
+subtle = "2"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+argon2 = "0.5"
+rand = "0.8"
+keepass = "0.8"
+
+# Identifiers, encoding & parsing
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+hex = "0.4"
+base64 = "0.22"
+data-encoding = "2"
+regex = "1"
+url = "2"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Storage, CLI & diagnostics
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"

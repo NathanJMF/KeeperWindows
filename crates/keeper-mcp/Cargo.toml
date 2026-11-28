@@ -1,0 +1,29 @@
+[package]
+name = "keeper-mcp"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+keeper-broker.workspace = true
+keeper-core.workspace = true
+keeper-win-sandbox.workspace = true
+
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
