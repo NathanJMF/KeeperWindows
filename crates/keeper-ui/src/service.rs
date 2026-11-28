@@ -628,21 +628,21 @@ impl MockWorkspaceService {
     }
 }
 
-fn current_epoch_secs() -> i64 {
+pub(crate) fn current_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(1_764_346_000)
 }
 
-fn current_epoch_ms() -> i64 {
+pub(crate) fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(1_764_346_000_000)
 }
 
-fn format_lifespan(expires_at: Option<i64>, now_secs: i64) -> (String, bool) {
+pub(crate) fn format_lifespan(expires_at: Option<i64>, now_secs: i64) -> (String, bool) {
     let Some(exp) = expires_at else {
         return ("—".to_string(), false);
     };
@@ -749,7 +749,7 @@ fn compute_status(state: &mut MockState, now_secs: i64) -> AgentStatusDto {
     }
 }
 
-fn sync_option_metadata(settings: &mut AccessSettingsDto) {
+pub(crate) fn sync_option_metadata(settings: &mut AccessSettingsDto) {
     let master = !settings.review_usage;
     let action_defs: [(&str, &str, Option<&str>); 17] = [
         ("list_vaults", "Vaults - List", None),

@@ -4,12 +4,15 @@ version = "0.1.0"
 edition = "2021"
 description = "Tauri v2 desktop host for KeeperWindows"
 
+[workspace]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 keeper-ui = { path = ".." }
 muda = "0.15"
+parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }

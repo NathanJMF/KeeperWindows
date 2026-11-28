@@ -1,9 +1,18 @@
-//! UI-agnostic `WorkspaceService` facade, DTOs, and review security validation bridging
-//! the Rust backend crates to the Tauri v2 desktop shell (`src-tauri`) and frontend (`ui/`).
+//! UI-agnostic [`WorkspaceService`] facade, DTOs, live backend service, Windows client setup,
+//! installation metadata/updates, and review security validation bridging the Rust backend crates
+//! to the Tauri v2 desktop shell (`src-tauri`) and frontend (`ui/`).
 
+pub mod live;
 pub mod security;
 pub mod service;
+pub mod setup;
+pub mod updates;
 
+pub use live::{
+    bind_default_transport_server, spawn_session_lock_watcher, start_broker_server,
+    start_broker_server_with_listener, LiveVaultMode, LiveWorkspaceConfig, LiveWorkspaceService,
+    RunningBrokerServer, SessionWatcherHandle,
+};
 pub use security::{
     is_allowed_navigation_url, require_mouse_decisions, ActiveReviewRequest, ReviewDecisionInput,
     ReviewDecisionKind, ReviewKind, ReviewModalGuard, ReviewSecurityError, SecretInput,
@@ -17,6 +26,18 @@ pub use service::{
     ReviewPermissionDetailDto, ReviewResourceDto, ScopeRow, ServiceError, SettingsUpdateDto,
     ToggleOptionMeta, UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS,
     MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
+};
+pub use setup::{
+    build_windows_client_setup, client_integration_snippet, render_codex_toml_snippet,
+    render_mcp_json_snippet, render_vscode_mcp_json_snippet, resolve_client_setup_paths,
+    resolve_windows_install_dir, ClientIntegrationSnippet, ClientSetupBundle, ClientSetupPaths,
+    DEFAULT_WINDOWS_INSTALL_DIR, DEFAULT_WINDOWS_SKILL_PATH,
+};
+pub use updates::{
+    evaluate_update_non_destructive, load_or_init_installation, parse_github_release_advisory,
+    save_installation, InstallMethod, InstallationMetadata, ReleaseAdvisory, UpdateChannel,
+    UpdateCheckOutcome, UpdateError, UpdateStatus, DEFAULT_RELEASE_FEED_URL, DEFAULT_UPSTREAM_REPO,
+    INSTALLATION_METADATA_FILENAME, INSTALLATION_SCHEMA_VERSION,
 };
 
 /// Crate identifier for the UI workspace service facade.

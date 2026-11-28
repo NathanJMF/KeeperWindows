@@ -12,17 +12,18 @@
 use std::sync::Arc;
 
 use keeper_ui::{
-    is_allowed_navigation_url, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
-    ClipboardCopyReceipt, EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode,
+    is_allowed_navigation_url, spawn_session_lock_watcher, start_broker_server, AccessSettingsDto,
+    ActivityFilter, ActivityRow, AgentStatusDto, ClipboardCopyReceipt, EntryDetail, EntryRow,
+    GrantRow, GrantStatus, GroupNode, LiveWorkspaceConfig, LiveWorkspaceService,
     MockWorkspaceService, PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome,
-    SettingsUpdateDto, VaultSummary, WorkspaceService,
+    RunningBrokerServer, SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
 };
 use parking_lot::Mutex;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
 struct TrayMenuHandles {
@@ -32,16 +33,33 @@ struct TrayMenuHandles {
 
 struct AppState {
     service: Arc<dyn WorkspaceService>,
+    live_service: Option<Arc<LiveWorkspaceService>>,
+    broker_server: Mutex<Option<RunningBrokerServer>>,
+    session_watcher: Mutex<Option<SessionWatcherHandle>>,
     tray_handles: Mutex<Option<TrayMenuHandles>>,
 }
 
 impl AppState {
-    fn new(service: Arc<dyn WorkspaceService>) -> Self {
+    fn new(
+        service: Arc<dyn WorkspaceService>,
+        live_service: Option<Arc<LiveWorkspaceService>>,
+    ) -> Self {
         Self {
             service,
+            live_service,
+            broker_server: Mutex::new(None),
+            session_watcher: Mutex::new(None),
             tray_handles: Mutex::new(None),
         }
     }
+}
+
+fn is_demo_mode_requested() -> bool {
+    let cli_demo = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--demo" || arg == "--mock");
+    let env_demo = std::env::var("KEEPER_UI_DEMO").ok().as_deref() == Some("1");
+    cli_demo || env_demo
 }
 
 fn map_err(err: keeper_ui::ServiceError) -> String {
@@ -480,8 +498,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = app_handle.state::<AppState>();
-                    let _ = state.service.lock_all_vaults().await;
+                    shutdown_backend(&app_handle).await;
                     app_handle.exit(0);
                 });
             }
@@ -497,15 +514,39 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+async fn shutdown_backend(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let _ = state.service.lock_all_vaults().await;
+    let watcher = state.session_watcher.lock().take();
+    if let Some(w) = watcher {
+        w.stop();
+    }
+    let broker = state.broker_server.lock().take();
+    if let Some(srv) = broker {
+        srv.shutdown().await;
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let service: Arc<dyn WorkspaceService> = Arc::new(MockWorkspaceService::new());
-    let app_state = AppState::new(service);
+    let (service, live_service): (Arc<dyn WorkspaceService>, Option<Arc<LiveWorkspaceService>>) =
+        if is_demo_mode_requested() {
+            tracing::info!("Starting Keeper desktop shell in explicit demo/mock mode.");
+            (Arc::new(MockWorkspaceService::new()), None)
+        } else {
+            let live = Arc::new(
+                LiveWorkspaceService::open(LiveWorkspaceConfig::default())
+                    .expect("failed to initialize live Keeper workspace"),
+            );
+            let svc: Arc<dyn WorkspaceService> = Arc::clone(&live);
+            (svc, Some(live))
+        };
+    let app_state = AppState::new(service, live_service);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
@@ -532,6 +573,22 @@ fn main() {
             let app_for_init = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_for_init.state::<AppState>();
+                if let Some(live) = state.live_service.as_ref().map(Arc::clone) {
+                    match start_broker_server(&live) {
+                        Ok(srv) => {
+                            tracing::info!(
+                                endpoint = srv.endpoint(),
+                                "Keeper broker IPC server started."
+                            );
+                            *state.broker_server.lock() = Some(srv);
+                        }
+                        Err(err) => {
+                            tracing::error!("Failed to bind Keeper broker IPC server: {err}");
+                        }
+                    }
+                    let watcher = spawn_session_lock_watcher(live);
+                    *state.session_watcher.lock() = Some(watcher);
+                }
                 if let Ok(status) = state.service.get_status().await {
                     sync_tray_from_status(&app_for_init, &state, &status);
                 }
@@ -566,6 +623,12 @@ fn main() {
             update_settings,
             set_desktop_locked,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Keeper Tauri desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Keeper Tauri desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            tauri::async_runtime::block_on(shutdown_backend(app_handle));
+        }
+    });
 }
