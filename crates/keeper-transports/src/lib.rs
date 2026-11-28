@@ -1,6 +1,10 @@
 //! Pinned HTTPS requests/results, account provisioning, SSH/SFTP, VNC console, and
 //! script-disabled HTML5 DOM analysis.
 
+pub mod contract;
+
+pub use contract::*;
+
 /// Crate identifier for transport workers.
 pub const TRANSPORTS_CRATE_NAME: &str = "keeper-transports";
 
