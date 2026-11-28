@@ -1,5 +1,9 @@
 //! Command-line interfaces (`keeper-agent` and `keepassxc-agent`).
 
+pub mod cli;
+pub mod entrypoint;
+pub mod transport;
+
 /// Crate identifier for CLI binaries.
 pub const CLI_CRATE_NAME: &str = "keeper-cli";
 
