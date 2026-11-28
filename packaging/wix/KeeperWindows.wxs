@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef Version?>
+    <?define Version = "0.1.0.0"?>
+  <?endif?>
+  <?ifndef BinDir?>
+    <?define BinDir = "..\..\target\staging\Release\bin"?>
+  <?endif?>
+  <?ifndef WfpServiceStart?>
+    <!-- Supported values: "demand" (manual start, default) or "auto" (delayed auto-start) -->
+    <?define WfpServiceStart = "demand"?>
+  <?endif?>
+  <?ifndef PathScope?>
+    <!-- Supported values: "machine" (HKLM system PATH, default) or "user" (HKCU user PATH) -->
+    <?define PathScope = "machine"?>
+  <?endif?>
+
+  <Package
+    Name="Keeper"
+    Manufacturer="Keeper"
+    Version="$(var.Version)"
+    UpgradeCode="C8F1D9B2-64A3-4B7E-9A1D-2B4A81F0C3E1"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Owner SID passed to keeper-service.exe (override via msiexec KEEPER_OWNER_SID=S-1-5-21-...) -->
+    <Property Id="KEEPER_OWNER_SID" Value="S-1-5-19" Secure="yes" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/NathanJMF/KeeperWindows" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/NathanJMF/KeeperWindows" />
+    <Property Id="ARPNOMODIFY" Value="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Keeper" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="KeeperProgramDataDir" Name="Keeper">
+        <Directory Id="KeeperProgramDataBinDir" Name="bin" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Keeper" />
+    </StandardDirectory>
+
+    <Feature
+      Id="KeeperMainFeature"
+      Title="Keeper for Windows"
+      Description="Keeper desktop workspace, vault isolation workers, MCP server/proxy, CLI tools, and WFP sandbox helper service."
+      Level="1"
+      Absent="disallow">
+      <ComponentGroupRef Id="KeeperCoreBinaries" />
+      <ComponentGroupRef Id="KeeperPromptProgramDataComponents" />
+      <ComponentGroupRef Id="KeeperShortcutComponents" />
+      <ComponentGroupRef Id="KeeperPathComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="KeeperCoreBinaries" Directory="INSTALLFOLDER">
+      <Component Id="KeeperDesktopComponent" Guid="2A7D41C0-8B1E-4D95-B1A3-4F8C92E10A11">
+        <File Id="KeeperDesktopExe" Name="keeper.exe" Source="$(var.BinDir)\keeper.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperVaultWorkerComponent" Guid="3B8E52D1-9C2F-4E06-A2B4-509D03F21B22">
+        <File Id="KeeperVaultWorkerExe" Name="keeper-vault-worker.exe" Source="$(var.BinDir)\keeper-vault-worker.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperHtmlWorkerComponent" Guid="4C9F63E2-0D3A-4F17-93C5-61AE14032C33">
+        <File Id="KeeperHtmlWorkerExe" Name="keeper-html-worker.exe" Source="$(var.BinDir)\keeper-html-worker.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperPromptComponent" Guid="5D0A74F3-1E4B-4028-84D6-72BF25143D44">
+        <File Id="KeeperPromptExe" Name="keeper-prompt.exe" Source="$(var.BinDir)\keeper-prompt.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperServiceComponent" Guid="7F2C9615-306D-424A-A6F8-94D147365F66">
+        <File Id="KeeperServiceExe" Name="keeper-service.exe" Source="$(var.BinDir)\keeper-service.exe" KeyPath="yes" />
+        <ServiceInstall
+          Id="KeeperWfpHelperServiceInstall"
+          Name="KeeperWfpHelper"
+          DisplayName="Keeper WFP Sandbox Helper"
+          Description="Manages bounded dynamic Windows Filtering Platform (WFP) ALE loopback isolation rules for Keeper sandboxed networked commands."
+          Type="ownProcess"
+          Start="$(var.WfpServiceStart)"
+          ErrorControl="normal"
+          Account="NT AUTHORITY\LocalService"
+          Arguments="--service KeeperBrokerService --owner-sid [KEEPER_OWNER_SID]"
+          Vital="no">
+          <?if $(var.WfpServiceStart) = "auto"?>
+            <ServiceConfig DelayedAutoStart="yes" OnInstall="yes" OnReinstall="yes" />
+          <?endif?>
+        </ServiceInstall>
+        <ServiceControl
+          Id="KeeperWfpHelperServiceControl"
+          Name="KeeperWfpHelper"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
+      </Component>
+
+      <Component Id="KeeperAgentComponent" Guid="803DA726-417E-435B-9709-A5E258476077">
+        <File Id="KeeperAgentExe" Name="keeper-agent.exe" Source="$(var.BinDir)\keeper-agent.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeepassxcAgentComponent" Guid="914EB837-528F-446C-881A-B6F369587188">
+        <File Id="KeepassxcAgentExe" Name="keepassxc-agent.exe" Source="$(var.BinDir)\keepassxc-agent.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperRunnerComponent" Guid="A25FC948-6390-457D-B92B-C7047A698299">
+        <File Id="KeeperRunnerExe" Name="keeper-runner.exe" Source="$(var.BinDir)\keeper-runner.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="KeeperConnectComponent" Guid="B360DA59-74A1-468E-AA3C-D8158B7A93AA">
+        <File Id="KeeperConnectExe" Name="keeper-connect.exe" Source="$(var.BinDir)\keeper-connect.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="KeeperPromptProgramDataComponents" Directory="KeeperProgramDataBinDir">
+      <Component Id="KeeperPromptProgramDataComponent" Guid="6E1B8504-2F5C-4139-B5E7-83C036254E55">
+        <File
+          Id="KeeperPromptProgramDataExe"
+          Name="keeper-prompt.exe"
+          Source="$(var.BinDir)\keeper-prompt.exe"
+          KeyPath="yes" />
+        <RemoveFolder Id="RemoveKeeperProgramDataBin" On="uninstall" />
+        <RemoveFolder Id="RemoveKeeperProgramDataRoot" Directory="KeeperProgramDataDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="KeeperShortcutComponents" Directory="ApplicationProgramsFolder">
+      <Component Id="KeeperStartMenuShortcutComponent" Guid="C471EB6A-85B2-479F-9B4D-E9269C8BA4BB">
+        <Shortcut
+          Id="KeeperStartMenuShortcut"
+          Name="Keeper"
+          Description="Launch Keeper secure credential broker and vault workspace"
+          Target="[INSTALLFOLDER]keeper.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Advertise="no" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\Keeper\Installer"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="KeeperPathComponents" Directory="INSTALLFOLDER">
+      <?if $(var.PathScope) = "user"?>
+        <Component Id="KeeperCliPathUserComponent" Guid="E6930D8C-A7D4-49B1-BD6F-0B48BEADC6DD">
+          <Environment
+            Id="KeeperCliUserPathEnv"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="no" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\Keeper\Installer"
+            Name="CliPathRegistered"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      <?else?>
+        <Component Id="KeeperCliPathMachineComponent" Guid="D582FC7B-96C3-48A0-8C5E-FA37AD9CB5CC">
+          <Environment
+            Id="KeeperCliMachinePathEnv"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+          <RegistryValue
+            Root="HKLM"
+            Key="Software\Keeper\Installer"
+            Name="CliPathRegistered"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      <?endif?>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
