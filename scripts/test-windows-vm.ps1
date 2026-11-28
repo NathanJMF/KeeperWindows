@@ -162,6 +162,8 @@ New-Item -ItemType Directory -Path $ProbeSrcDir -Force | Out-Null
 
 $SandboxCratePath = (Join-Path $RepoRoot 'crates\keeper-win-sandbox').Replace('\', '/')
 $CargoTomlContent = @"
+[workspace]
+
 [package]
 name = "keeper-win-boundary-probe"
 version = "0.1.0"
@@ -178,6 +180,7 @@ windows = { version = "0.58", features = [
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Pipes",
@@ -185,6 +188,7 @@ windows = { version = "0.58", features = [
 ] }
 "@
 Set-Content -Path (Join-Path $ProbeCrateDir 'Cargo.toml') -Value $CargoTomlContent -Encoding UTF8
+Copy-Item -Path (Join-Path $RepoRoot 'Cargo.lock') -Destination (Join-Path $ProbeCrateDir 'Cargo.lock') -Force
 
 $ProbeMainRs = @'
 use std::collections::BTreeMap;
@@ -221,7 +225,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, HANDLE, HGLOBAL, HLOCAL, HWND, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL, HLOCAL, HWND,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, GetSecurityInfo,
@@ -236,7 +241,8 @@ use windows::Win32::Security::{
     TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+    CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -345,7 +351,7 @@ fn probe_named_pipe(owner_sid: &str) -> Result<(), String> {
                 None,
                 None,
                 None,
-                &mut sd,
+                Some(&mut sd),
             )
         };
         let mut sddl_pwstr = PWSTR::null();
@@ -612,22 +618,49 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: true.into(),
     };
+    let nul_w = to_wide_null(r"\\.\NUL");
+    let nul_handle = unsafe {
+        CreateFileW(
+            PCWSTR(nul_w.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| format!("CreateFileW(\\\\.\\NUL) failed: {e}"))?;
+
     let mut stdout_read = HANDLE::default();
     let mut stdout_write = HANDLE::default();
-    unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, Some(&sa), 0) }
-        .map_err(|e| format!("CreatePipe failed: {e}"))?;
+    if let Err(e) = unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, Some(&sa), 0) } {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
+        return Err(format!("CreatePipe failed: {e}"));
+    }
 
-    let (_proc_h, _thread_h, child_pid) = profile
-        .spawn_suspended_in_job(
-            &cmd,
-            iso_dir.path(),
-            &env_block,
-            INVALID_HANDLE_VALUE,
-            stdout_write,
-            stdout_write,
-            &job,
-        )
-        .map_err(|e| e.to_string())?;
+    let spawn_res = profile.spawn_suspended_in_job(
+        &cmd,
+        iso_dir.path(),
+        &env_block,
+        nul_handle,
+        stdout_write,
+        stdout_write,
+        &job,
+    );
+    let (_proc_h, _thread_h, child_pid) = match spawn_res {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(stdout_write);
+                let _ = CloseHandle(stdout_read);
+                let _ = CloseHandle(nul_handle);
+            }
+            return Err(e.to_string());
+        }
+    };
 
     // Inspect child AppContainer token while active (plus verify via `whoami /groups` output below)
     let tok_check = inspect_child_appcontainer_token(child_pid, profile.sid());
@@ -653,21 +686,33 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
 
     let out_str = String::from_utf8_lossy(&out_bytes);
     if tok_check.is_err() && !out_str.to_ascii_lowercase().contains(&profile.sid().to_ascii_lowercase()) {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
         tok_check?;
     }
     if !out_str.to_ascii_lowercase().contains(&profile.sid().to_ascii_lowercase()) {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
         return Err(format!(
             "whoami /groups inside child did not report AppContainer SID {}: {out_str}",
             profile.sid()
         ));
     }
     if out_str.contains("KEEPER_HOST_SENTINEL") {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
         return Err("parent sentinel env var leaked into AppContainer child".into());
     }
     let iso_lossy = iso_dir.path().to_string_lossy();
     if !out_str.contains(&format!("TEMP={iso_lossy}"))
         || !out_str.contains(&format!("USERPROFILE={iso_lossy}"))
     {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
         return Err(format!(
             "isolated TEMP/USERPROFILE not enforced in child env: {out_str}"
         ));
@@ -680,7 +725,7 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(async {
+        let net_res = rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -707,9 +752,9 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
                     &net_cmd,
                     iso_dir.path(),
                     &env_block,
-                    INVALID_HANDLE_VALUE,
-                    INVALID_HANDLE_VALUE,
-                    INVALID_HANDLE_VALUE,
+                    nul_handle,
+                    nul_handle,
+                    nul_handle,
                     &job,
                 )
                 .map_err(|e| e.to_string())?;
@@ -720,7 +765,15 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
                 return Err("zero-capability AppContainer unexpectedly connected to loopback TCP!".into());
             }
             Ok(())
-        })?;
+        });
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
+        net_res?;
+    } else {
+        unsafe {
+            let _ = CloseHandle(nul_handle);
+        }
     }
 
     let _ = iso_dir.path();
@@ -1242,11 +1295,13 @@ foreach ($helpExe in @('keeper-connect.exe', 'keeper-runner.exe', 'keeper-agent.
     $exePath = Join-Path $StageBinDir $helpExe
     Invoke-Checked -FilePath $exePath -Arguments @('--help') -WorkingDirectory $ArtifactDir | Out-Null
 }
-# keeper-html-worker.exe runs cleanly; keeper-vault-worker.exe exits cleanly on immediate EOF
-Invoke-Checked -FilePath (Join-Path $StageBinDir 'keeper-html-worker.exe') -Arguments @() -WorkingDirectory $ArtifactDir | Out-Null
-$vwProc = Start-Process -FilePath (Join-Path $StageBinDir 'keeper-vault-worker.exe') -NoNewWindow -RedirectStandardInput 'NUL' -PassThru -Wait
-if ($vwProc.ExitCode -ne 0) {
-    throw "keeper-vault-worker.exe exited with code $($vwProc.ExitCode) on clean EOF"
+# keeper-html-worker.exe and keeper-vault-worker.exe exit cleanly on immediate EOF
+foreach ($workerExe in @('keeper-html-worker.exe', 'keeper-vault-worker.exe')) {
+    $workerPath = Join-Path $StageBinDir $workerExe
+    $workerProc = Start-Process -FilePath $workerPath -NoNewWindow -RedirectStandardInput 'NUL' -PassThru -Wait
+    if ($workerProc.ExitCode -ne 0) {
+        throw "$workerExe exited with code $($workerProc.ExitCode) on clean EOF"
+    }
 }
 Add-ProbeResult -Name 'PackagedBinarySmokeChecks' -Status 'PASS' -Detail 'All CLI/MCP/worker executables (--help / clean EOF) passed.'
 
