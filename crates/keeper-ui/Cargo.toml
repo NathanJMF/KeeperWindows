@@ -8,6 +8,7 @@ repository.workspace = true
 keeper-broker.workspace = true
 keeper-core.workspace = true
 keeper-policy.workspace = true
+keeper-transports.workspace = true
 keeper-vault.workspace = true
 keeper-win-sandbox.workspace = true
 

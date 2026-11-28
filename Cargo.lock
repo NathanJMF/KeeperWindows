@@ -1559,6 +1559,7 @@ dependencies = [
  "keeper-broker",
  "keeper-core",
  "keeper-policy",
+ "keeper-transports",
  "keeper-vault",
  "keeper-win-sandbox",
  "parking_lot",
