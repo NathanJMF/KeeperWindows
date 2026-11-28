@@ -37,14 +37,15 @@ use keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeServer;
 use keeper_win_sandbox::ipc::{build_connect_pipe_sddl, validate_pipe_path, PipeServerConfig};
 use keeper_win_sandbox::ipc::LocalTransportServer;
 #[cfg(windows)]
-use keeper_win_sandbox::keyring::WinCredDpapiKeyring;
+use keeper_win_sandbox::keyring::windows_keyring::WinCredDpapiKeyring;
 use keeper_win_sandbox::keyring::{InMemoryKeyring, KeyringBackend};
+#[cfg(not(windows))]
+use keeper_win_sandbox::session::{MockSessionLockMonitor, SessionLockState};
 #[cfg(windows)]
-use keeper_win_sandbox::session::{Win32ClipboardBackend, WinSessionLockProbe, WtsSessionWatcher};
-use keeper_win_sandbox::session::{
-    MockClipboardBackend, MockSessionLockMonitor, PasswordClipboard, SessionLockMonitor,
-    SessionLockState,
+use keeper_win_sandbox::session::windows_session::{
+    Win32ClipboardBackend, WinSessionLockProbe, WtsSessionWatcher,
 };
+use keeper_win_sandbox::session::{MockClipboardBackend, PasswordClipboard, SessionLockMonitor};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
