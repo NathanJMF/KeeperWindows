@@ -1,11 +1,19 @@
 //! Windows security boundary primitives (Named Pipes, DPAPI/CredMan, session lock
-//! monitoring, secure clipboard, and trusted executable verification) with cross-platform
-//! abstractions and test implementations for non-Windows builds.
+//! monitoring, secure clipboard, trusted executable verification, AppContainer/Job
+//! sandboxing, dynamic WFP isolation, loopback SOCKS5 relay, `_ASKPASS` prompt, and
+//! Windows Service dispatch) with cross-platform abstractions and test implementations
+//! for non-Windows builds.
 
+pub mod appcontainer;
 pub mod ipc;
 pub mod keyring;
 pub mod paths;
+pub mod prompt;
+pub mod service;
 pub mod session;
+pub mod socks5;
+pub mod wfp;
+mod wire_json;
 
 pub use keeper_core::WIRE_PROTOCOL_VERSION;
 
@@ -51,6 +59,26 @@ pub enum SandboxError {
     /// Secure clipboard operation failure.
     #[error("clipboard error: {0}")]
     Clipboard(String),
+
+    /// AppContainer profile, Job Object, or root CA export failure.
+    #[error("AppContainer sandbox error: {0}")]
+    AppContainer(String),
+
+    /// Dynamic Windows Filtering Platform policy or filter installation failure.
+    #[error("WFP error: {0}")]
+    Wfp(String),
+
+    /// Loopback SOCKS5 relay or `--proxy-stdio` error.
+    #[error("SOCKS5 relay error: {0}")]
+    Proxy(String),
+
+    /// `_ASKPASS` prompt verification or one-shot prompt delivery failure.
+    #[error("prompt verification error: {0}")]
+    Prompt(String),
+
+    /// Windows Service Control Manager or helper service error.
+    #[error("Windows service error: {0}")]
+    Service(String),
 
     /// Underlying I/O error.
     #[error("I/O error: {0}")]
