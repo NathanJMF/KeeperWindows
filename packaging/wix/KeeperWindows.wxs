@@ -7,8 +7,11 @@
     <?define BinDir = "..\..\target\staging\Release\bin"?>
   <?endif?>
   <?ifndef WfpServiceStart?>
-    <!-- Supported values: "demand" (manual start, default) or "auto" (delayed auto-start) -->
-    <?define WfpServiceStart = "demand"?>
+    <!-- Supported values: "auto" (delayed auto-start, default) or "demand" (manual start) -->
+    <?define WfpServiceStart = "auto"?>
+  <?endif?>
+  <?ifndef IconPath?>
+    <?define IconPath = "..\..\crates\keeper-ui\src-tauri\icons\icon.ico"?>
   <?endif?>
   <?ifndef PathScope?>
     <!-- Supported values: "machine" (HKLM system PATH, default) or "user" (HKCU user PATH) -->
@@ -30,8 +33,17 @@
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <!-- Owner SID passed to keeper-service.exe (override via msiexec KEEPER_OWNER_SID=S-1-5-21-...) -->
-    <Property Id="KEEPER_OWNER_SID" Value="S-1-5-19" Secure="yes" />
+    <Icon Id="KeeperAppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="KeeperAppIcon" />
+
+    <!-- Owner SID passed to keeper-service.exe (defaults to [UserSID]; override via msiexec KEEPER_OWNER_SID=S-1-5-21-...) -->
+    <Property Id="KEEPER_OWNER_SID" Secure="yes" />
+    <SetProperty
+      Id="KEEPER_OWNER_SID"
+      Value="[UserSID]"
+      Before="CostFinalize"
+      Sequence="both"
+      Condition="NOT KEEPER_OWNER_SID" />
     <Property Id="ARPHELPLINK" Value="https://github.com/NathanJMF/KeeperWindows" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/NathanJMF/KeeperWindows" />
     <Property Id="ARPNOMODIFY" Value="yes" />
@@ -55,12 +67,24 @@
       Title="Keeper for Windows"
       Description="Keeper desktop workspace, vault isolation workers, MCP server/proxy, CLI tools, and WFP sandbox helper service."
       Level="1"
-      Absent="disallow">
+      AllowAbsent="no">
       <ComponentGroupRef Id="KeeperCoreBinaries" />
       <ComponentGroupRef Id="KeeperPromptProgramDataComponents" />
       <ComponentGroupRef Id="KeeperShortcutComponents" />
       <ComponentGroupRef Id="KeeperPathComponents" />
     </Feature>
+
+    <CustomAction
+      Id="SetProgramDataAcl"
+      Directory="KeeperProgramDataDir"
+      ExeCommand='[System64Folder]icacls.exe "." /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="SetProgramDataAcl" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
+    </InstallExecuteSequence>
   </Package>
 
   <Fragment>
@@ -91,8 +115,7 @@
           Type="ownProcess"
           Start="$(var.WfpServiceStart)"
           ErrorControl="normal"
-          Account="NT AUTHORITY\LocalService"
-          Arguments="--service KeeperBrokerService --owner-sid [KEEPER_OWNER_SID]"
+          Arguments="--service KeeperWfpHelper --owner-sid [KEEPER_OWNER_SID]"
           Vital="no">
           <?if $(var.WfpServiceStart) = "auto"?>
             <ServiceConfig DelayedAutoStart="yes" OnInstall="yes" OnReinstall="yes" />
@@ -101,6 +124,7 @@
         <ServiceControl
           Id="KeeperWfpHelperServiceControl"
           Name="KeeperWfpHelper"
+          Start="install"
           Stop="both"
           Remove="uninstall"
           Wait="yes" />
@@ -143,6 +167,7 @@
           Description="Launch Keeper secure credential broker and vault workspace"
           Target="[INSTALLFOLDER]keeper.exe"
           WorkingDirectory="INSTALLFOLDER"
+          Icon="KeeperAppIcon"
           Advertise="no" />
         <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
         <RegistryValue

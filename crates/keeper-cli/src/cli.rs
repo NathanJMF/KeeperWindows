@@ -3957,7 +3957,7 @@ async fn run_prepared_command(
                 || (op == "workflow_request" && prep.payload.contains_key("enrollment"));
             let cred = credential_from_token_file(token_path, create)?;
             prep.payload
-                .insert("credential".to_owned(), Value::String(cred));
+                .insert("token".to_owned(), Value::String(cred));
         }
 
         let payload_val = Value::Object(prep.payload);
@@ -4664,7 +4664,7 @@ mod tests {
             let req1: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(req1["operation"], "use_password");
             assert_eq!(req1["usage"]["type"], "local_command");
-            assert_eq!(req1["credential"], token);
+            assert_eq!(req1["token"], token);
             writer.write_all(b"{\"outcome\":\"dispatched\"}\n").await.unwrap();
             writer.flush().await.unwrap();
 
@@ -5083,7 +5083,7 @@ mod tests {
             br1.read_line(&mut l1).await.unwrap();
             let req1: Value = serde_json::from_str(&l1).unwrap();
             assert_eq!(req1["operation"], "request_edit");
-            assert_eq!(req1["credential"], token_srv);
+            assert_eq!(req1["token"], token_srv);
             w1.write_all(
                 &encode_ndjson_frame(
                     &json!({"id": edit_id_srv, "status": "applied", "result": entry_id_srv}),

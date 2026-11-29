@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -142,7 +143,10 @@ impl LiveWorkspaceConfig {
         #[cfg(windows)]
         {
             let _ = data_dir;
-            DEFAULT_WINDOWS_BROKER_ENDPOINT.to_owned()
+            current_windows_user_sid()
+                .ok()
+                .and_then(|sid| keeper_win_sandbox::ipc::broker_pipe_path(&sid).ok())
+                .unwrap_or_else(|| DEFAULT_WINDOWS_BROKER_ENDPOINT.to_owned())
         }
         #[cfg(not(windows))]
         {
@@ -150,6 +154,28 @@ impl LiveWorkspaceConfig {
                 .join("keeper-agent.sock")
                 .to_string_lossy()
                 .into_owned()
+        }
+    }
+
+    /// Resolves the platform default `keeper-connect` MCP bridge IPC endpoint.
+    pub fn default_connect_endpoint(data_dir: &Path) -> Result<String, ServiceError> {
+        #[cfg(windows)]
+        {
+            let _ = data_dir;
+            let sid = current_windows_user_sid().map_err(|e| {
+                ServiceError::Conflict(format!("Failed to resolve user SID: {e}"))
+            })?;
+            keeper_win_sandbox::ipc::connect_pipe_path(&sid).map_err(|e| {
+                ServiceError::Conflict(format!("Failed to build connect pipe path: {e}"))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = data_dir;
+            let uid = current_effective_uid().map_err(|e| {
+                ServiceError::Conflict(format!("Failed to resolve effective UID: {e}"))
+            })?;
+            Ok(format!("/run/keeper-connect-{uid}.sock"))
         }
     }
 
@@ -1424,6 +1450,128 @@ impl WorkspaceService for LiveWorkspaceService {
         self.list_vaults().await
     }
 
+    async fn add_vault(
+        &self,
+        name: Option<String>,
+        database_path: String,
+        key_file_path: Option<String>,
+    ) -> Result<VaultSummary, ServiceError> {
+        let trimmed_db = database_path.trim();
+        if trimmed_db.is_empty() {
+            return Err(ServiceError::Validation(
+                "Choose a KeePass database file (.kdbx).".into(),
+            ));
+        }
+        let db_path = PathBuf::from(trimmed_db);
+        if !db_path.is_file() {
+            return Err(ServiceError::Validation(format!(
+                "Database file not found: {}",
+                db_path.display()
+            )));
+        }
+
+        let kf_path = key_file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(ref kf) = kf_path {
+            if !kf.is_file() {
+                return Err(ServiceError::Validation(format!(
+                    "Key file not found: {}",
+                    kf.display()
+                )));
+            }
+        }
+
+        let candidate_canon = std::fs::canonicalize(&db_path).ok();
+        {
+            let state = self.broker.scoped().lock_state();
+            for existing in state.workspace.registry.registrations() {
+                let is_dup = match (&candidate_canon, std::fs::canonicalize(&existing.target.database).ok()) {
+                    (Some(a), Some(b)) => a == &b,
+                    _ => {
+                        #[cfg(windows)]
+                        {
+                            existing
+                                .target
+                                .database
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&db_path.to_string_lossy())
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            existing.target.database == db_path
+                        }
+                    }
+                };
+                if is_dup {
+                    return Err(ServiceError::Conflict(
+                        "This KeePass database is already registered.".into(),
+                    ));
+                }
+            }
+        }
+
+        let display_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                db_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Vault")
+                    .to_owned()
+            });
+
+        self.register_vault(None, display_name, db_path, kf_path)
+    }
+
+    async fn remove_vault(&self, vault_id: &str) -> Result<(), ServiceError> {
+        let vault_uuid = parse_uuid(vault_id, "Vault")?;
+        {
+            let state = self.broker.scoped().lock_state();
+            if state.workspace.registry.get(vault_uuid).is_none() {
+                return Err(ServiceError::NotFound(format!("Vault {vault_id}")));
+            }
+        }
+
+        self.broker
+            .scoped()
+            .lock_vault(vault_uuid)
+            .await
+            .map_err(|e| ServiceError::Conflict(scrub_msg(&e.to_string(), &[])))?;
+        self.clipboard.clear();
+
+        let mut state = self.broker.scoped().lock_state();
+        let removed = if let Some(ref kr) = self.keyring {
+            let kr_ref = Arc::clone(kr);
+            state
+                .workspace
+                .registry
+                .remove(vault_uuid, |item_id| {
+                    kr_ref
+                        .remove(item_id)
+                        .map_err(|e| PolicyError::Keyring(e.to_string()))
+                })
+                .map_err(map_policy_err)?
+        } else {
+            state
+                .workspace
+                .registry
+                .remove(vault_uuid, |_| Ok(()))
+                .map_err(map_policy_err)?
+        };
+        if removed.is_none() {
+            return Err(ServiceError::NotFound(format!("Vault {vault_id}")));
+        }
+        state.workspace.lock(vault_uuid);
+        Ok(())
+    }
+
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError> {
         if self.desktop_locked.load(Ordering::SeqCst) && !paused {
             return Err(ServiceError::Locked(
@@ -1997,6 +2145,202 @@ pub fn start_broker_server_with_listener(
         shutdown_tx,
         join_handle: Some(join_handle),
     }
+}
+
+fn spawn_mcp_runner_child(
+    runner_exe: &Path,
+    broker_endpoint: &str,
+    project_profiles_dir: &Path,
+    connect_endpoint: &str,
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new(runner_exe);
+    cmd.arg("--socket")
+        .arg(broker_endpoint)
+        .arg("--project-profiles")
+        .arg(project_profiles_dir)
+        .arg("--connection-profiles")
+        .arg("--listen")
+        .arg(connect_endpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
+/// Handle managing the supervised `keeper-runner` MCP local-IPC bridge process.
+pub struct RunningMcpRunner {
+    connect_endpoint: String,
+    shutdown_signal: Arc<(StdMutex<bool>, Condvar)>,
+    child: Arc<StdMutex<Option<Child>>>,
+    supervisor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningMcpRunner {
+    /// Returns the `keeper-connect` IPC endpoint exposed by the bridge.
+    pub fn connect_endpoint(&self) -> &str {
+        &self.connect_endpoint
+    }
+
+    /// Gracefully stops the `keeper-runner` bridge child process and supervisor thread.
+    pub fn shutdown(&mut self) {
+        let (lock, cvar) = &*self.shutdown_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(handle) = self.supervisor.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RunningMcpRunner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Resolves and launches `keeper-runner` in `--listen` mode alongside the desktop broker so
+/// installed `keeper-connect.exe` MCP clients work out of the box.
+pub fn start_mcp_connect_bridge(
+    service: &LiveWorkspaceService,
+) -> Result<RunningMcpRunner, ServiceError> {
+    let bin_name = format!("keeper-runner{}", std::env::consts::EXE_SUFFIX);
+    let runner_exe = service
+        .config()
+        .install_dir
+        .as_ref()
+        .map(|d| d.join(&bin_name))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.join(&bin_name)))
+                .filter(|p| p.is_file())
+        })
+        .ok_or_else(|| {
+            ServiceError::NotFound(format!("MCP bridge executable not found: {bin_name}"))
+        })?;
+
+    let broker_endpoint = service.config().broker_endpoint.clone();
+    let project_profiles_dir = service.config().data_dir.join("project-profiles");
+    let connect_endpoint = LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
+    start_mcp_connect_bridge_with_paths(
+        runner_exe,
+        broker_endpoint,
+        project_profiles_dir,
+        connect_endpoint,
+    )
+}
+
+/// Launches `keeper-runner` in `--listen` mode with explicit executable, profile, and IPC paths.
+pub fn start_mcp_connect_bridge_with_paths(
+    runner_exe: PathBuf,
+    broker_endpoint: String,
+    project_profiles_dir: PathBuf,
+    connect_endpoint: String,
+) -> Result<RunningMcpRunner, ServiceError> {
+    let initial_child = spawn_mcp_runner_child(
+        &runner_exe,
+        &broker_endpoint,
+        &project_profiles_dir,
+        &connect_endpoint,
+    )
+    .map_err(|e| {
+        ServiceError::Conflict(format!(
+            "Failed to launch MCP bridge {}: {e}",
+            runner_exe.display()
+        ))
+    })?;
+
+    let shutdown_signal = Arc::new((StdMutex::new(false), Condvar::new()));
+    let child_slot = Arc::new(StdMutex::new(Some(initial_child)));
+    let sig_bg = Arc::clone(&shutdown_signal);
+    let child_bg = Arc::clone(&child_slot);
+    let ep_bg = connect_endpoint.clone();
+
+    let supervisor = std::thread::Builder::new()
+        .name("keeper-mcp-bridge".into())
+        .spawn(move || {
+            let (lock, cvar) = &*sig_bg;
+            loop {
+                {
+                    let Ok(guard) = lock.lock() else { break };
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = match cvar.wait_timeout(guard, Duration::from_millis(500)) {
+                        Ok(res) => res,
+                        Err(e) => e.into_inner(),
+                    };
+                    if *guard {
+                        break;
+                    }
+                }
+
+                let needs_respawn = if let Ok(mut child_guard) = child_bg.lock() {
+                    match child_guard.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(status)) => {
+                                tracing::warn!(
+                                    "keeper-runner exited unexpectedly on {} with status {}; respawning",
+                                    ep_bg,
+                                    status
+                                );
+                                *child_guard = None;
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                tracing::warn!("keeper-runner poll error: {err}");
+                                false
+                            }
+                        },
+                        None => true,
+                    }
+                } else {
+                    break;
+                };
+
+                if needs_respawn {
+                    match spawn_mcp_runner_child(
+                        &runner_exe,
+                        &broker_endpoint,
+                        &project_profiles_dir,
+                        &ep_bg,
+                    ) {
+                        Ok(new_child) => {
+                            if let Ok(mut child_guard) = child_bg.lock() {
+                                *child_guard = Some(new_child);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!("keeper-runner respawn failed on {}: {err}", ep_bg);
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| ServiceError::Conflict(format!("Failed to start MCP bridge supervisor: {e}")))?;
+
+    Ok(RunningMcpRunner {
+        connect_endpoint,
+        shutdown_signal,
+        child: child_slot,
+        supervisor: Some(supervisor),
+    })
 }
 
 /// Guard keeping OS session-lock monitoring alive until dropped.
@@ -3110,7 +3454,7 @@ mod tests {
     fn live_config_defaults_and_error_scrubbing_hold() {
         let cfg = LiveWorkspaceConfig::default();
         #[cfg(windows)]
-        assert_eq!(cfg.broker_endpoint, r"\\.\pipe\keeper-agent");
+        assert!(cfg.broker_endpoint.starts_with(r"\\.\pipe\keeper-broker-"));
         #[cfg(not(windows))]
         assert!(cfg.broker_endpoint.ends_with("keeper-agent.sock"));
 
@@ -3118,7 +3462,10 @@ mod tests {
         let custom = LiveWorkspaceConfig::for_data_dir(dir.path());
         assert_eq!(custom.data_dir, dir.path());
         #[cfg(windows)]
-        assert_eq!(custom.broker_endpoint, r"\\.\pipe\keeper-agent");
+        assert_eq!(
+            custom.broker_endpoint,
+            LiveWorkspaceConfig::default_broker_endpoint(dir.path())
+        );
         #[cfg(not(windows))]
         assert_eq!(
             custom.broker_endpoint,

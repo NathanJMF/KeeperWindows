@@ -28,8 +28,8 @@ ManifestDPIAware true
   !define OUT_FILE "..\..\target\packages\KeeperSetup-Release-x64.exe"
 !endif
 !ifndef WFP_SERVICE_START
-  ; Supported values: "demand" (manual start) or "delayed-auto"
-  !define WFP_SERVICE_START "demand"
+  ; Supported values: "auto" (delayed auto-start, default) or "demand" (manual start)
+  !define WFP_SERVICE_START "auto"
 !endif
 
 !define SERVICE_NAME "KeeperWfpHelper"
@@ -118,6 +118,11 @@ Section "Keeper Core Binaries" SecCore
   ; Also install keeper-prompt.exe at C:\ProgramData\Keeper\bin\keeper-prompt.exe for AppContainer sandbox lookups
   SetOutPath "$COMMONAPPDATA\Keeper\bin"
   File "${BIN_DIR}\keeper-prompt.exe"
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
+  Pop $0
+  ${If} $0 != "0"
+    Abort "Failed to harden $COMMONAPPDATA\Keeper ACLs (icacls exit code $0)."
+  ${EndIf}
   SetOutPath "$INSTDIR"
 
   ; Register Start Menu shortcut for Keeper
@@ -125,7 +130,7 @@ Section "Keeper Core Binaries" SecCore
   CreateShortcut "$SMPROGRAMS\Keeper\Keeper.lnk" "$INSTDIR\keeper.exe" "" "$INSTDIR\keeper.exe" 0 "" "" "Launch Keeper secure credential broker and vault workspace"
   CreateShortcut "$SMPROGRAMS\Keeper\Uninstall Keeper.lnk" "$INSTDIR\uninstall.exe"
 
-  ; Register KeeperWfpHelper Windows Service (LocalService / SERVICE_WIN32_OWN_PROCESS)
+  ; Register KeeperWfpHelper Windows Service (LocalSystem / SERVICE_WIN32_OWN_PROCESS)
   nsExec::ExecToLog '"$SYSDIR\sc.exe" query ${SERVICE_NAME}'
   Pop $0
   ${If} $0 == "0"
@@ -134,14 +139,25 @@ Section "Keeper Core Binaries" SecCore
     Sleep 500
   ${EndIf}
 
-  nsExec::ExecToLog '"$SYSDIR\sc.exe" create ${SERVICE_NAME} binPath= "\"$INSTDIR\keeper-service.exe\" --service KeeperBrokerService --owner-sid $OwnerSid" type= own start= ${WFP_SERVICE_START} obj= "NT AUTHORITY\LocalService" DisplayName= "${SERVICE_DISPLAY_NAME}"'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" create ${SERVICE_NAME} binPath= "\"$INSTDIR\keeper-service.exe\" --service KeeperWfpHelper --owner-sid $OwnerSid" type= own start= ${WFP_SERVICE_START} DisplayName= "${SERVICE_DISPLAY_NAME}"'
   Pop $0
   ${If} $0 != "0"
     Abort "Failed to register ${SERVICE_NAME} Windows Service (sc.exe exit code $0)."
   ${EndIf}
 
+  ${If} ${WFP_SERVICE_START} == "auto"
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" config ${SERVICE_NAME} start= delayed-auto'
+    Pop $0
+  ${EndIf}
+
   nsExec::ExecToLog '"$SYSDIR\sc.exe" description ${SERVICE_NAME} "Manages bounded dynamic Windows Filtering Platform (WFP) ALE loopback isolation rules for Keeper sandboxed networked commands."'
   Pop $0
+
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" start ${SERVICE_NAME}'
+  Pop $0
+  ${If} $0 != "0"
+    Abort "Failed to start ${SERVICE_NAME} Windows Service (sc.exe exit code $0)."
+  ${EndIf}
 
   ; Add $INSTDIR to Machine or User PATH via .NET Environment API (avoids NSIS 1024-char string truncation)
   ${If} $PathScope == "user"

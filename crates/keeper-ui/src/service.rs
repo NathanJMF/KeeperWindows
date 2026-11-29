@@ -480,6 +480,13 @@ pub trait WorkspaceService: Send + Sync {
     async fn lock_vault(&self, vault_id: &str) -> Result<VaultSummary, ServiceError>;
     async fn lock_all_vaults(&self) -> Result<(), ServiceError>;
     async fn unlock_all_vaults(&self) -> Result<Vec<VaultSummary>, ServiceError>;
+    async fn add_vault(
+        &self,
+        name: Option<String>,
+        database_path: String,
+        key_file_path: Option<String>,
+    ) -> Result<VaultSummary, ServiceError>;
+    async fn remove_vault(&self, vault_id: &str) -> Result<(), ServiceError>;
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError>;
     async fn list_grants(&self, query: Option<&str>) -> Result<Vec<GrantRow>, ServiceError>;
     async fn extend_grant(
@@ -1225,6 +1232,78 @@ impl WorkspaceService for MockWorkspaceService {
             }
         }
         Ok(unlocked)
+    }
+
+    async fn add_vault(
+        &self,
+        name: Option<String>,
+        database_path: String,
+        key_file_path: Option<String>,
+    ) -> Result<VaultSummary, ServiceError> {
+        let db = database_path.trim().to_owned();
+        if db.is_empty() {
+            return Err(ServiceError::Validation(
+                "Choose a KeePass database file (.kdbx).".into(),
+            ));
+        }
+        let key_file = key_file_path
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty());
+
+        let mut guard = self.state.write();
+        if guard
+            .vaults
+            .values()
+            .any(|v| v.summary.database_path.eq_ignore_ascii_case(&db))
+        {
+            return Err(ServiceError::Conflict(
+                "This KeePass database is already registered.".into(),
+            ));
+        }
+
+        let display_name = name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&db)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Vault")
+                    .to_owned()
+            });
+        let id = uuid::Uuid::new_v4().to_string();
+        let summary = VaultSummary {
+            id: id.clone(),
+            name: display_name,
+            database_path: db,
+            key_file_path: key_file,
+            locked: true,
+            has_saved_password: false,
+            entry_count: 0,
+            group_count: 0,
+            recycle_bin_enabled: false,
+        };
+        guard.vaults.insert(
+            id,
+            MockVaultData {
+                summary: summary.clone(),
+                groups: Vec::new(),
+                entries: Vec::new(),
+            },
+        );
+        guard.notice = None;
+        Ok(summary)
+    }
+
+    async fn remove_vault(&self, vault_id: &str) -> Result<(), ServiceError> {
+        let mut guard = self.state.write();
+        if guard.vaults.remove(vault_id).is_none() {
+            return Err(ServiceError::NotFound(format!("Vault {vault_id}")));
+        }
+        guard.clipboard.clear();
+        guard.notice = None;
+        Ok(())
     }
 
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError> {

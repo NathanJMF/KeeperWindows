@@ -10,8 +10,9 @@ pub mod updates;
 
 pub use live::{
     bind_default_transport_server, spawn_session_lock_watcher, start_broker_server,
-    start_broker_server_with_listener, LiveVaultMode, LiveWorkspaceConfig, LiveWorkspaceService,
-    RunningBrokerServer, SessionWatcherHandle,
+    start_broker_server_with_listener, start_mcp_connect_bridge,
+    start_mcp_connect_bridge_with_paths, LiveVaultMode, LiveWorkspaceConfig, LiveWorkspaceService,
+    RunningBrokerServer, RunningMcpRunner, SessionWatcherHandle,
 };
 pub use security::{
     is_allowed_navigation_url, require_mouse_decisions, ActiveReviewRequest, ReviewDecisionInput,

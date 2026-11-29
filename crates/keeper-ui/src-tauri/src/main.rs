@@ -9,14 +9,17 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_ui::{
-    is_allowed_navigation_url, spawn_session_lock_watcher, start_broker_server, AccessSettingsDto,
-    ActivityFilter, ActivityRow, AgentStatusDto, ClipboardCopyReceipt, EntryDetail, EntryRow,
-    GrantRow, GrantStatus, GroupNode, LiveWorkspaceConfig, LiveWorkspaceService,
-    MockWorkspaceService, PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome,
-    RunningBrokerServer, SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
+    is_allowed_navigation_url, spawn_session_lock_watcher, start_broker_server,
+    start_mcp_connect_bridge, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
+    ClipboardCopyReceipt, EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode,
+    LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService, PendingReviewItem,
+    ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer, RunningMcpRunner,
+    SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
 };
 use parking_lot::Mutex;
 use tauri::{
@@ -35,7 +38,9 @@ struct AppState {
     service: Arc<dyn WorkspaceService>,
     live_service: Option<Arc<LiveWorkspaceService>>,
     broker_server: Mutex<Option<RunningBrokerServer>>,
+    mcp_runner: Mutex<Option<RunningMcpRunner>>,
     session_watcher: Mutex<Option<SessionWatcherHandle>>,
+    poller_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     tray_handles: Mutex<Option<TrayMenuHandles>>,
 }
 
@@ -48,7 +53,9 @@ impl AppState {
             service,
             live_service,
             broker_server: Mutex::new(None),
+            mcp_runner: Mutex::new(None),
             session_watcher: Mutex::new(None),
+            poller_stop: Mutex::new(None),
             tray_handles: Mutex::new(None),
         }
     }
@@ -217,6 +224,168 @@ async fn unlock_all_vaults(state: State<'_, AppState>) -> Result<Vec<VaultSummar
 }
 
 #[tauri::command]
+async fn add_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    database_path: String,
+    key_file_path: Option<String>,
+) -> Result<VaultSummary, String> {
+    let summary = state
+        .service
+        .add_vault(name, database_path, key_file_path)
+        .await
+        .map_err(map_err)?;
+    if let Ok(status) = state.service.get_status().await {
+        sync_tray_from_status(&app, &state, &status);
+    }
+    let _ = app.emit("workspace:refresh", &());
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn remove_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+) -> Result<(), String> {
+    state
+        .service
+        .remove_vault(&vault_id)
+        .await
+        .map_err(map_err)?;
+    if let Ok(status) = state.service.get_status().await {
+        sync_tray_from_status(&app, &state, &status);
+    }
+    let _ = app.emit("workspace:refresh", &());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_windows_file_picker(
+    title: Option<String>,
+    filter_name: Option<String>,
+    filter_pattern: Option<String>,
+) -> Result<Option<String>, String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OpenFileNameW {
+        lStructSize: u32,
+        hwndOwner: *mut c_void,
+        hInstance: *mut c_void,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut c_void,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: *const c_void,
+        lpTemplateName: *const u16,
+        pvReserved: *mut c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
+    }
+
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+
+    let label = filter_name.unwrap_or_else(|| "KeePass Databases (*.kdbx)".to_owned());
+    let pattern = filter_pattern.unwrap_or_else(|| "*.kdbx".to_owned());
+    let filter_str = format!("{label}\0{pattern}\0All Files (*.*)\0*.*\0\0");
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+
+    let title_str = title.unwrap_or_else(|| "Select KeePass File".to_owned());
+    let title_w: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut file_buf = vec![0u16; 4096];
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwndOwner: std::ptr::null_mut(),
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter_w.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title_w.as_ptr(),
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: std::ptr::null(),
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let nul = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let selected = String::from_utf16_lossy(&file_buf[..nul]);
+        if selected.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(selected))
+        }
+    } else {
+        let err = unsafe { CommDlgExtendedError() };
+        if err == 0 {
+            Ok(None)
+        } else {
+            Err(format!("Windows file picker failed (code 0x{err:04X})"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_file(
+    title: Option<String>,
+    filter_name: Option<String>,
+    filter_pattern: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            open_windows_file_picker(title, filter_name, filter_pattern)
+        })
+        .await
+        .map_err(|e| format!("File picker task failed: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, filter_name, filter_pattern);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 async fn set_agent_paused(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -304,6 +473,14 @@ async fn open_review_modal(
         .map_err(map_err)
 }
 
+fn push_review_window(app: &AppHandle, item: &PendingReviewItem) {
+    if let Some(review_win) = app.get_webview_window("review") {
+        let _ = review_win.emit("review:load", item);
+        let _ = review_win.show();
+        let _ = review_win.set_focus();
+    }
+}
+
 #[tauri::command]
 async fn open_review_window(
     app: AppHandle,
@@ -315,11 +492,7 @@ async fn open_review_window(
         .open_review_modal(&request_id)
         .await
         .map_err(map_err)?;
-    if let Some(review_win) = app.get_webview_window("review") {
-        let _ = review_win.emit("review:load", &item);
-        let _ = review_win.show();
-        let _ = review_win.set_focus();
-    }
+    push_review_window(&app, &item);
     Ok(item)
 }
 
@@ -519,6 +692,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 async fn shutdown_backend(app: &AppHandle) {
     let state = app.state::<AppState>();
+    if let Some(stop_tx) = state.poller_stop.lock().take() {
+        let _ = stop_tx.send(true);
+    }
+    let runner = state.mcp_runner.lock().take();
+    if let Some(mut runner) = runner {
+        let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
+    }
     let _ = state.service.lock_all_vaults().await;
     let watcher = state.session_watcher.lock().take();
     if let Some(w) = watcher {
@@ -528,6 +708,79 @@ async fn shutdown_backend(app: &AppHandle) {
     if let Some(srv) = broker {
         srv.shutdown().await;
     }
+}
+
+fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    tauri::async_runtime::spawn(async move {
+        let mut seen_reviews: HashSet<String> = HashSet::new();
+        let mut last_snapshot: Option<(usize, bool, bool, usize, Vec<String>)> = None;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            let state = app.state::<AppState>();
+            let Ok(status) = state.service.get_status().await else {
+                continue;
+            };
+            let Ok(reviews) = state.service.list_pending_reviews().await else {
+                continue;
+            };
+            let review_ids: Vec<String> = reviews.iter().map(|r| r.request_id.clone()).collect();
+            let current_ids: HashSet<String> = review_ids.iter().cloned().collect();
+            seen_reviews.retain(|id| current_ids.contains(id));
+
+            let snapshot = (
+                status.pending_count,
+                status.desktop_locked,
+                status.agent_paused,
+                status.active_token_count,
+                review_ids.clone(),
+            );
+            if last_snapshot.as_ref() != Some(&snapshot) {
+                sync_tray_from_status(&app, &state, &status);
+                if last_snapshot.is_some() {
+                    let _ = app.emit("workspace:refresh", &());
+                }
+                last_snapshot = Some(snapshot);
+            }
+
+            let popups_enabled = state
+                .service
+                .get_settings()
+                .await
+                .map(|s| s.request_popups)
+                .unwrap_or(false);
+            if popups_enabled {
+                let mut popped_one = false;
+                for review in &reviews {
+                    if seen_reviews.insert(review.request_id.clone()) && !popped_one {
+                        if let Ok(opened) =
+                            state.service.open_review_modal(&review.request_id).await
+                        {
+                            push_review_window(&app, &opened);
+                            popped_one = true;
+                        }
+                    }
+                }
+            } else {
+                for review in &reviews {
+                    seen_reviews.insert(review.request_id.clone());
+                }
+            }
+        }
+    });
+    stop_tx
 }
 
 fn main() {
@@ -540,8 +793,14 @@ fn main() {
             tracing::info!("Starting Keeper desktop shell in explicit demo/mock mode.");
             (Arc::new(MockWorkspaceService::new()), None)
         } else {
+            let mut config = LiveWorkspaceConfig::default();
+            if config.install_dir.is_none() {
+                config.install_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            }
             let live = Arc::new(
-                LiveWorkspaceService::open(LiveWorkspaceConfig::default())
+                LiveWorkspaceService::open(config)
                     .expect("failed to initialize live Keeper workspace"),
             );
             let svc: Arc<dyn WorkspaceService> = live.clone();
@@ -589,12 +848,41 @@ fn main() {
                             tracing::error!("Failed to bind Keeper broker IPC server: {err}");
                         }
                     }
-                    let watcher = spawn_session_lock_watcher(live);
+                    match start_mcp_connect_bridge(&live) {
+                        Ok(runner) => {
+                            tracing::info!(
+                                endpoint = runner.connect_endpoint(),
+                                "Keeper MCP connect bridge started."
+                            );
+                            *state.mcp_runner.lock() = Some(runner);
+                        }
+                        Err(err) => {
+                            tracing::warn!("Keeper MCP connect bridge not started: {err}");
+                        }
+                    }
+                    let watcher = spawn_session_lock_watcher(live.clone());
                     *state.session_watcher.lock() = Some(watcher);
+
+                    if let (Ok(settings), Ok(status)) =
+                        (live.get_settings().await, live.get_status().await)
+                    {
+                        if settings.start_unlocked && !status.desktop_locked {
+                            match live.unlock_all_vaults().await {
+                                Ok(_) => {
+                                    let _ = app_for_init.emit("workspace:refresh", &());
+                                }
+                                Err(err) => {
+                                    tracing::warn!("Start unlocked failed cleanly: {err}");
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Ok(status) = state.service.get_status().await {
                     sync_tray_from_status(&app_for_init, &state, &status);
                 }
+                let stop_tx = spawn_workspace_poller(app_for_init.clone());
+                *state.poller_stop.lock() = Some(stop_tx);
             });
 
             Ok(())
@@ -611,6 +899,9 @@ fn main() {
             lock_vault,
             lock_all_vaults,
             unlock_all_vaults,
+            add_vault,
+            remove_vault,
+            pick_file,
             set_agent_paused,
             list_grants,
             extend_grant,

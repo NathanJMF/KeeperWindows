@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import type { AccessSettingsDto, SettingsUpdateDto, VaultSummary } from "../types";
-import { CloseIcon, CopyIcon, NetworkIcon, ShieldIcon, VaultIcon } from "./Icons";
+import { CloseIcon, CopyIcon, NetworkIcon, ShieldIcon, TrashIcon, VaultIcon } from "./Icons";
 
 interface SettingsModalProps {
   settings: AccessSettingsDto;
@@ -9,6 +9,8 @@ interface SettingsModalProps {
   onUpdateSettings: (patch: SettingsUpdateDto) => Promise<void>;
   onLockVault: (vaultId: string) => Promise<void>;
   onUnlockVault: (vaultId: string) => Promise<void>;
+  onAddVault: () => void;
+  onRemoveVault: (vaultId: string) => Promise<void>;
 }
 
 type SettingsTab = "auto-approve" | "vaults" | "connect-agent";
@@ -66,6 +68,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateSettings,
   onLockVault,
   onUnlockVault,
+  onAddVault,
+  onRemoveVault,
 }) => {
   const [tab, setTab] = useState<SettingsTab>("auto-approve");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -279,34 +283,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="keeper-settings-card">
-                  <strong>Registered KeePass Databases</strong>
-                  {vaults.map((v) => (
-                    <div
-                      key={v.id}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        padding: "8px 0",
-                        borderTop: "1px solid var(--keeper-line)",
-                      }}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                    <strong>Registered KeePass Databases</strong>
+                    <button
+                      type="button"
+                      className="keeper-btn keeper-btn-primary"
+                      onClick={onAddVault}
                     >
-                      <div>
-                        <div style={{ fontWeight: 700 }}>{v.name}</div>
-                        <div className="keeper-muted" style={{ fontSize: 12 }}>
-                          {v.database_path} · {v.has_saved_password ? "DPAPI saved password" : "Manual unlock"}
+                      + Add KeePass Vault
+                    </button>
+                  </div>
+                  {vaults.length === 0 ? (
+                    <div className="keeper-muted" style={{ fontSize: 13, padding: "8px 0" }}>
+                      No KeePass databases registered yet.
+                    </div>
+                  ) : (
+                    vaults.map((v) => (
+                      <div
+                        key={v.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          padding: "8px 0",
+                          borderTop: "1px solid var(--keeper-line)",
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 700 }}>{v.name}</div>
+                          <div className="keeper-muted" style={{ fontSize: 12 }}>
+                            {v.database_path} · {v.has_saved_password ? "DPAPI saved password" : "Manual unlock"}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="keeper-btn"
+                            onClick={() => {
+                              setErrorMsg(null);
+                              void (v.locked ? onUnlockVault(v.id) : onLockVault(v.id)).catch((err) => {
+                                setErrorMsg(err instanceof Error ? err.message : String(err));
+                              });
+                            }}
+                          >
+                            {v.locked ? "Unlock" : "Lock"}
+                          </button>
+                          <button
+                            type="button"
+                            className="keeper-btn keeper-btn-danger"
+                            onClick={() => {
+                              setErrorMsg(null);
+                              void onRemoveVault(v.id).catch((err) => {
+                                setErrorMsg(err instanceof Error ? err.message : String(err));
+                              });
+                            }}
+                          >
+                            <TrashIcon size={14} />
+                            Remove
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="keeper-btn"
-                        onClick={() => (v.locked ? void onUnlockVault(v.id) : void onLockVault(v.id))}
-                      >
-                        {v.locked ? "Unlock" : "Lock"}
-                      </button>
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
 
                 <div className="keeper-settings-card">

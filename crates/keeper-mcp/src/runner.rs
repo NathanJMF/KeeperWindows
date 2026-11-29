@@ -168,6 +168,18 @@ pub struct McpRunner {
     backoff: WaitBackoff,
 }
 
+fn is_eof_notification(frame: &[u8]) -> bool {
+    let Ok(msg) = parse_strict_json_bytes(frame, 4) else {
+        return false;
+    };
+    let Some(obj) = msg.as_object() else {
+        return false;
+    };
+    obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && obj.get("method").and_then(Value::as_str) == Some("keeper/eof")
+        && !obj.contains_key("id")
+}
+
 impl McpRunner {
     /// Creates a new [`McpRunner`] after validating and preparing the configured profile root.
     pub fn new(
@@ -231,6 +243,9 @@ impl McpRunner {
                     writer.flush().await?;
                 }
                 FrameRead::Line(frame) => {
+                    if is_eof_notification(&frame) {
+                        break;
+                    }
                     if let Some(reply_bytes) = self.dispatch_frame(&frame).await {
                         writer.write_all(&reply_bytes).await?;
                         writer.flush().await?;
@@ -395,7 +410,7 @@ impl McpRunner {
             match load_or_create_token(&profile_dir, built.create_token) {
                 Ok(token) => {
                     if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("credential".to_owned(), Value::String(token));
+                        obj.insert("token".to_owned(), Value::String(token));
                     }
                 }
                 Err(TokenError::Uninitialized) => {

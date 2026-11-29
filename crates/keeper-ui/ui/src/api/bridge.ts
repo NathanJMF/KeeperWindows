@@ -933,6 +933,41 @@ class BrowserMockBackend {
     return this.listVaults();
   }
 
+  async addVault(
+    name: string | null,
+    databasePath: string,
+    keyFilePath: string | null,
+  ): Promise<VaultSummary> {
+    const db = databasePath.trim();
+    if (!db) throw new Error("Choose a KeePass database file (.kdbx).");
+    if (this.vaults.some((v) => v.database_path.toLowerCase() === db.toLowerCase())) {
+      throw new Error("This KeePass database is already registered.");
+    }
+    const base = db.split(/[\\/]/).pop() ?? "Vault";
+    const derived = base.replace(/\.kdbx$/i, "") || "Vault";
+    const summary: VaultSummary = {
+      id: `vault-${Date.now()}`,
+      name: name?.trim() || derived,
+      database_path: db,
+      key_file_path: keyFilePath?.trim() || null,
+      locked: true,
+      has_saved_password: false,
+      entry_count: 0,
+      group_count: 0,
+      recycle_bin_enabled: false,
+    };
+    this.vaults.push(summary);
+    this.groupsByVault[summary.id] = [];
+    return { ...summary };
+  }
+
+  async removeVault(vaultId: string): Promise<void> {
+    const idx = this.vaults.findIndex((v) => v.id === vaultId);
+    if (idx < 0) throw new Error(`Vault ${vaultId} not found.`);
+    this.vaults.splice(idx, 1);
+    delete this.groupsByVault[vaultId];
+  }
+
   async setAgentPaused(paused: boolean): Promise<AgentStatusDto> {
     this.settings.agent_paused = paused;
     for (const r of this.pendingReviews) r.agent_paused = paused;
@@ -1197,6 +1232,28 @@ export const workspaceApi = {
     isTauriRuntime() ? invoke("lock_all_vaults") : mock.lockAllVaults(),
   unlockAllVaults: (): Promise<VaultSummary[]> =>
     isTauriRuntime() ? invoke("unlock_all_vaults") : mock.unlockAllVaults(),
+  addVault: (
+    name: string | null,
+    databasePath: string,
+    keyFilePath: string | null,
+  ): Promise<VaultSummary> =>
+    isTauriRuntime()
+      ? invoke("add_vault", { name, databasePath, keyFilePath })
+      : mock.addVault(name, databasePath, keyFilePath),
+  removeVault: (vaultId: string): Promise<void> =>
+    isTauriRuntime() ? invoke("remove_vault", { vaultId }) : mock.removeVault(vaultId),
+  pickFile: (
+    title?: string,
+    filterName?: string,
+    filterPattern?: string,
+  ): Promise<string | null> =>
+    isTauriRuntime()
+      ? invoke("pick_file", {
+          title: title ?? null,
+          filterName: filterName ?? null,
+          filterPattern: filterPattern ?? null,
+        })
+      : Promise.resolve(null),
   setAgentPaused: (paused: boolean): Promise<AgentStatusDto> =>
     isTauriRuntime() ? invoke("set_agent_paused", { paused }) : mock.setAgentPaused(paused),
   listGrants: (query?: string): Promise<GrantRow[]> =>

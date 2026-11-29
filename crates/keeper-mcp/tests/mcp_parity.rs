@@ -524,14 +524,14 @@ async fn four_level_profile_resolution_isolation_and_ephemeral_blocking() {
         .unwrap()
         .contains("thread or conversation ID"));
 
-    // Verify discover did not send a credential while request_access did.
+    // Verify discover did not send a token while request_access did.
     let calls = broker.calls();
-    assert!(calls[0].payload.get("credential").is_none());
+    assert!(calls[0].payload.get("token").is_none());
     assert_eq!(calls[0].payload["context"]["note"], "café");
-    assert_eq!(calls[1].payload["credential"], conn_token);
-    assert_eq!(calls[2].payload["credential"], task_token);
+    assert_eq!(calls[1].payload["token"], conn_token);
+    assert_eq!(calls[2].payload["token"], task_token);
     assert_eq!(calls[2].payload["context"]["chat_id"], "task-7");
-    assert_eq!(calls[3].payload["credential"], meta_token);
+    assert_eq!(calls[3].payload["token"], meta_token);
     assert_eq!(calls[3].payload["context"]["chat_id"], "conv-42");
 }
 
@@ -1499,4 +1499,106 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
     srv_handle.await.unwrap();
     assert_eq!(broker_err.error, ErrorCode::WriteApprovalRequired);
     assert!(broker_err.message().ends_with("Approve once"));
+}
+
+#[tokio::test]
+async fn connect_proxy_and_runner_exit_cleanly_on_stdin_eof_without_half_close() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct NoHalfCloseStream<S>(S);
+
+    impl<S: AsyncRead + Unpin> AsyncRead for NoHalfCloseStream<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for NoHalfCloseStream<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            // Simulate Win32 Named Pipe where write half-close is a no-op.
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let profiles_root = temp.path().join("profiles");
+    std::fs::create_dir(&profiles_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profiles_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let broker: Arc<dyn BrokerTransport> = Arc::new(MockBrokerTransport::default());
+    let mut runner = McpRunner::new(
+        broker,
+        RunnerMode::ProjectProfiles {
+            profiles_root,
+            connection_profiles: true,
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let runner_handle = tokio::spawn(async move {
+        let (r, w) = tokio::io::split(server_end);
+        runner.serve(BufReader::new(r), w).await.unwrap();
+    });
+
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
+    ];
+    let mut stdin_bytes = Vec::new();
+    for req in &reqs {
+        stdin_bytes.extend_from_slice(&encode_ndjson_frame(req, MAX_LINE_BYTES).unwrap());
+    }
+
+    let mut stdout_bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy(
+            stdin_bytes.as_slice(),
+            &mut stdout_bytes,
+            NoHalfCloseStream(client_end),
+            Some("no-half-close"),
+        ),
+    )
+    .await
+    .expect("proxy must terminate cleanly on stdin EOF even without TCP/Unix half-close")
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), runner_handle)
+        .await
+        .expect("runner must exit promptly on keeper/eof")
+        .unwrap();
+
+    let lines: Vec<Value> = stdout_bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[1]["id"], 2);
 }

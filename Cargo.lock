@@ -1420,7 +1420,6 @@ dependencies = [
  "base64",
  "clap",
  "hex",
- "keeper-broker",
  "keeper-core",
  "keeper-win-sandbox",
  "serde",
@@ -1430,7 +1429,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

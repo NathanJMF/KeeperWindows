@@ -60,14 +60,17 @@ fn validate_endpoint(path: &PathBuf) -> Result<String, String> {
     Ok(raw.into_owned())
 }
 
-fn build_transport_client() -> Arc<dyn LocalTransportClient> {
+fn build_transport_client() -> anyhow::Result<Arc<dyn LocalTransportClient>> {
     #[cfg(windows)]
     {
-        Arc::new(WindowsNamedPipeClient::default())
+        let owner_sid = keeper_mcp::current_windows_user_sid()?;
+        Ok(Arc::new(WindowsNamedPipeClient {
+            expected_server_sids: vec![owner_sid, "S-1-5-18".to_owned()],
+        }))
     }
     #[cfg(not(windows))]
     {
-        Arc::new(UnixLocalTransportClient)
+        Ok(Arc::new(UnixLocalTransportClient))
     }
 }
 
@@ -136,7 +139,13 @@ async fn main() -> ExitCode {
         }
     };
 
-    let client = build_transport_client();
+    let client = match build_transport_client() {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("keeper-runner failed to resolve Windows owner SID: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let broker: Arc<dyn BrokerTransport> =
         Arc::new(LocalPipeBrokerClient::new(broker_endpoint, client));
     let attribution = RunnerAttribution::from_env();

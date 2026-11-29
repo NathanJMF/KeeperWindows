@@ -13,6 +13,7 @@ import {
   KeyMarkIcon,
   LockIcon,
   SearchIcon,
+  TrashIcon,
   UnlockIcon,
   VaultIcon,
 } from "./Icons";
@@ -28,6 +29,8 @@ interface VaultsViewProps {
   onSearchChange: (value: string) => void;
   onUnlockVault: (vaultId: string, password: string | null, remember: boolean) => Promise<void>;
   onLockVault: (vaultId: string) => Promise<void>;
+  onOpenAddVault: () => void;
+  onRemoveVault: (vaultId: string) => Promise<void>;
   onLoadDetail: (vaultId: string, entryId: string) => Promise<EntryDetail>;
   onCopyPassword: (vaultId: string, entryId: string) => Promise<ClipboardCopyReceipt>;
   onCopyTotp: (vaultId: string, entryId: string) => Promise<ClipboardCopyReceipt>;
@@ -53,6 +56,8 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   onSearchChange,
   onUnlockVault,
   onLockVault,
+  onOpenAddVault,
+  onRemoveVault,
   onLoadDetail,
   onCopyPassword,
   onCopyTotp,
@@ -169,6 +174,15 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 Lock Vault
               </button>
             )}
+            <button
+              type="button"
+              className="keeper-btn keeper-btn-quiet"
+              title="Remove Vault from Keeper"
+              onClick={() => void onRemoveVault(vault.id)}
+            >
+              <TrashIcon size={14} />
+              Remove
+            </button>
           </div>
         )}
       </div>
@@ -198,6 +212,10 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           <div className="keeper-empty">
             <VaultIcon size={30} />
             <div>Add a KeePass vault to begin.</div>
+            <button type="button" className="keeper-btn keeper-btn-primary" onClick={onOpenAddVault}>
+              <VaultIcon size={15} />
+              Add KeePass Vault...
+            </button>
           </div>
         ) : vault.locked ? (
           <div className="keeper-empty">

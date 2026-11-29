@@ -144,8 +144,12 @@ fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::fs::create_dir_all(dir)?;
-        apply_windows_owner_only_acl(dir)
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        create_windows_owner_only_dir(dir, true)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         Ok(())
     }
@@ -159,8 +163,7 @@ fn create_private_dir_single(dir: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::fs::create_dir(dir)?;
-        apply_windows_owner_only_acl(dir)
+        create_windows_owner_only_dir(dir, false)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
         Ok(())
     }
@@ -592,6 +595,7 @@ mod win_security {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
 
     #[repr(C)]
     struct Guid {
@@ -641,12 +645,23 @@ mod win_security {
         sid_start: u32,
     }
 
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn CreateDirectoryW(
+            lp_path_name: *const u16,
+            lp_security_attributes: *mut SecurityAttributes,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -822,6 +837,40 @@ mod win_security {
         sid_to_string(tu.user.sid)
     }
 
+    pub fn create_windows_owner_only_dir(path: &Path, allow_existing: bool) -> Result<(), String> {
+        let owner_sid = current_windows_user_sid()?;
+        let sddl = format!("O:{owner_sid}D:P(A;OICI;GA;;;{owner_sid})");
+        let sddl_w = to_wide_null_str(&sddl);
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_owned());
+        }
+        let _sd_guard = LocalMemGuard(sd);
+
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let path_w = to_wide_null_path(path);
+        if unsafe { CreateDirectoryW(path_w.as_ptr(), &mut sa) } != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if allow_existing && err.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+            return Ok(());
+        }
+        Err(format!("CreateDirectoryW failed: {err}"))
+    }
+
     pub fn default_windows_local_app_data() -> Result<PathBuf, String> {
         let mut ptr: *mut u16 = std::ptr::null_mut();
         let hr = unsafe {
@@ -993,8 +1042,8 @@ mod win_security {
 
 #[cfg(windows)]
 pub(crate) use win_security::{
-    apply_windows_owner_only_acl, current_windows_user_sid, default_windows_local_app_data,
-    verify_windows_owner_only,
+    apply_windows_owner_only_acl, create_windows_owner_only_dir, current_windows_user_sid,
+    default_windows_local_app_data, verify_windows_owner_only,
 };
 
 #[cfg(test)]
@@ -1132,7 +1181,7 @@ mod tests {
             assert_eq!(req["context"]["model"], "Claude");
             assert_eq!(req["context"]["chat"], "Task 42");
             assert_eq!(req["context"]["note"], "List names");
-            assert!(req.get("credential").is_none());
+            assert!(req.get("token").is_none());
             writer.write_all(b"{\"vaults\":[]}\n").await.unwrap();
             writer.flush().await.unwrap();
         });
@@ -1272,7 +1321,7 @@ mod tests {
             assert_eq!(req1["operation"], "request_access");
             assert_eq!(req1["request"]["identity"], "Forgejo Installer");
             assert_eq!(req1["request"]["project"], "Forgejo Setup");
-            let cred1 = req1["credential"].as_str().unwrap().to_owned();
+            let cred1 = req1["token"].as_str().unwrap().to_owned();
             assert_eq!(cred1.len(), 64);
             w1.write_all(b"{\"status\":\"pending\"}\n").await.unwrap();
             w1.flush().await.unwrap();
@@ -1284,7 +1333,7 @@ mod tests {
             br2.read_line(&mut l2).await.unwrap();
             let req2: Value = serde_json::from_str(&l2).unwrap();
             assert_eq!(req2["operation"], "list_vaults");
-            assert_eq!(req2["credential"].as_str().unwrap(), cred1);
+            assert_eq!(req2["token"].as_str().unwrap(), cred1);
             w2.write_all(b"{\"vaults\":[]}\n").await.unwrap();
             w2.flush().await.unwrap();
         });

@@ -368,6 +368,10 @@ where
                 Err(_) => break,
             }
         }
+        // Windows Named Pipes lack write half-close (SHUT_WR); notify runner to flush and close cleanly.
+        const KEEPER_EOF_FRAME: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"keeper/eof\"}\n";
+        let _ = pipe_write.write_all(KEEPER_EOF_FRAME).await;
+        let _ = pipe_write.flush().await;
         let _ = pipe_write.shutdown().await;
         Ok::<(), std::io::Error>(())
     };

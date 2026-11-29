@@ -639,3 +639,90 @@ async fn live_scoped_broker_request_routing_grant_edit_and_sqlite_activity_e2e()
     assert!(!activity_json.contains(ENTRY_PW));
     assert!(!activity_json.contains(TOTP_SEED));
 }
+
+#[tokio::test]
+async fn live_add_and_remove_vault_persists_across_reopen() {
+    let dir = tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let second_vault_path = dir.path().join("ExtraVault.kdbx");
+
+    let mut extra_vault = KdbxVault::create_new(
+        "Extra Vault",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("ExtraMaster!".to_owned()),
+        None,
+        true,
+    )
+    .expect("create extra KDBX4");
+    extra_vault
+        .save_to_new_file(&second_vault_path)
+        .expect("save extra KDBX4");
+
+    let cfg = LiveWorkspaceConfig::for_data_dir(&data_dir);
+    let svc = LiveWorkspaceService::open_with_options(
+        cfg.clone(),
+        keeper_ui::LiveVaultMode::InProcess,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("open service");
+
+    // Adding a missing file is rejected with Validation.
+    let missing_err = svc
+        .add_vault(
+            None,
+            dir.path().join("Missing.kdbx").to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect_err("missing db fails");
+    assert!(matches!(missing_err, ServiceError::Validation(_)));
+
+    // Adding the real .kdbx derives name when omitted.
+    let added = svc
+        .add_vault(
+            None,
+            second_vault_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect("add vault");
+    assert_eq!(added.name, "ExtraVault");
+    assert!(added.locked);
+
+    // Duplicate registration of the same file is rejected cleanly.
+    let dup_err = svc
+        .add_vault(
+            Some("Duplicate".into()),
+            second_vault_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect_err("duplicate fails");
+    assert!(matches!(dup_err, ServiceError::Conflict(_)));
+
+    // Unlock works on the newly added vault.
+    let unlocked = svc
+        .unlock_vault(&added.id, Some("ExtraMaster!".into()), false)
+        .await
+        .expect("unlock added vault");
+    assert!(!unlocked.locked);
+    assert_eq!(svc.list_vaults().await.expect("list").len(), 1);
+
+    // Removing shuts down the unlocked session and deletes registration across reopen.
+    svc.remove_vault(&added.id).await.expect("remove vault");
+    assert!(svc.list_vaults().await.expect("list empty").is_empty());
+
+    let reopened = LiveWorkspaceService::open_with_options(
+        cfg,
+        keeper_ui::LiveVaultMode::InProcess,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("reopen service");
+    assert!(reopened.list_vaults().await.expect("list reopened").is_empty());
+}

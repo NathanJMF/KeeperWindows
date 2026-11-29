@@ -332,8 +332,8 @@ pub mod windows_pipe {
         SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -610,14 +610,22 @@ pub mod windows_pipe {
             Ok(()) => Ok(read as usize),
             Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
                 let _ = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
-                unsafe { GetOverlappedResult(pipe, &overlapped, &mut read, false) }
-                    .map_err(std::io::Error::from)?;
-                Ok(read as usize)
+                match unsafe { GetOverlappedResult(pipe, &overlapped, &mut read, false) } {
+                    Ok(()) => Ok(read as usize),
+                    Err(err) => {
+                        let io_err = std::io::Error::from(err);
+                        if matches!(io_err.raw_os_error(), Some(109 | 233)) {
+                            Ok(0)
+                        } else {
+                            Err(io_err)
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let io_err = std::io::Error::from(err);
-                if io_err.raw_os_error() == Some(109) {
-                    // ERROR_BROKEN_PIPE => clean EOF on Named Pipe
+                if matches!(io_err.raw_os_error(), Some(109 | 233)) {
+                    // ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233) => clean EOF
                     Ok(0)
                 } else {
                     Err(io_err)
@@ -655,7 +663,6 @@ pub mod windows_pipe {
         is_server_end: bool,
         read_fut: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
         write_fut: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
-        flush_fut: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     }
 
     impl WinNamedPipeStream {
@@ -665,14 +672,13 @@ pub mod windows_pipe {
                 is_server_end,
                 read_fut: None,
                 write_fut: None,
-                flush_fut: None,
             }
         }
     }
 
     impl Drop for WinNamedPipeStream {
         fn drop(&mut self) {
-            if self.read_fut.is_some() || self.write_fut.is_some() || self.flush_fut.is_some() {
+            if self.read_fut.is_some() || self.write_fut.is_some() {
                 unsafe {
                     let _ = CancelIoEx(self.handle.raw(), None);
                 }
@@ -752,33 +758,12 @@ pub mod windows_pipe {
             }
         }
 
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            if self.flush_fut.is_none() {
-                let handle = Arc::clone(&self.handle);
-                self.flush_fut = Some(tokio::task::spawn_blocking(move || {
-                    unsafe { FlushFileBuffers(handle.raw()) }.map_err(std::io::Error::from)
-                }));
-            }
-            let fut = self.flush_fut.as_mut().expect("flush task initialized");
-            match Pin::new(fut).poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(res) => {
-                    self.flush_fut = None;
-                    match res {
-                        Ok(inner) => Poll::Ready(inner),
-                        Err(join_err) => {
-                            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, join_err)))
-                        }
-                    }
-                }
-            }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            self.poll_flush(cx)
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 

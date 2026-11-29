@@ -53,7 +53,7 @@ impl FromStr for KeeperServiceKind {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             KEEPER_CONNECT_SERVICE_NAME => Ok(Self::Connect),
-            KEEPER_BROKER_SERVICE_NAME => Ok(Self::Broker),
+            KEEPER_BROKER_SERVICE_NAME | "KeeperWfpHelper" => Ok(Self::Broker),
             other => Err(SandboxError::Service(format!(
                 "unknown Windows service name: {other}"
             ))),
@@ -394,9 +394,6 @@ pub mod windows_scm {
         };
 
         let exit_code = rt.block_on(async {
-            ctx.lifecycle.mark_running();
-            report_status(status_handle, SERVICE_RUNNING, 0, 0);
-
             let shutdown_rx = ctx.lifecycle.subscribe_shutdown();
             match ctx.lifecycle.kind() {
                 KeeperServiceKind::Broker => {
@@ -417,12 +414,16 @@ pub mod windows_scm {
                         Ok(s) => s,
                         Err(_) => return 1,
                     };
+                    ctx.lifecycle.mark_running();
+                    report_status(status_handle, SERVICE_RUNNING, 0, 0);
                     if server.run(shutdown_rx).await.is_err() {
                         return 1;
                     }
                     0
                 }
                 KeeperServiceKind::Connect => {
+                    ctx.lifecycle.mark_running();
+                    report_status(status_handle, SERVICE_RUNNING, 0, 0);
                     let mut rx = shutdown_rx;
                     while !*rx.borrow() {
                         if rx.changed().await.is_err() {
@@ -489,6 +490,10 @@ mod tests {
         );
         assert_eq!(
             KeeperServiceKind::from_str("KeeperBrokerService").unwrap(),
+            KeeperServiceKind::Broker
+        );
+        assert_eq!(
+            KeeperServiceKind::from_str("KeeperWfpHelper").unwrap(),
             KeeperServiceKind::Broker
         );
         assert!(KeeperServiceKind::from_str("OtherService").is_err());

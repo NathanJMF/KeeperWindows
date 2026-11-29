@@ -176,10 +176,28 @@ foreach ($exe in $AllExpectedExecutables) {
 
 # 5. Optional WiX v4 MSI packaging
 if ($PackageWix) {
-    $WixCmd = (Get-Command wix -ErrorAction Stop).Source
+    $wixLookup = Get-Command wix -ErrorAction SilentlyContinue | Select-Object -First 1
+    $WixCmd = if ($wixLookup) { $wixLookup.Source } else { $null }
+    if (-not $WixCmd) {
+        $DotnetWix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+        if (Test-Path $DotnetWix) {
+            $WixCmd = $DotnetWix
+            $DotnetRoot = Join-Path $env:USERPROFILE '.dotnet'
+            if (-not $env:DOTNET_ROOT -and (Test-Path (Join-Path $DotnetRoot 'dotnet.exe'))) {
+                $env:DOTNET_ROOT = $DotnetRoot
+            }
+        }
+    }
+    if (-not $WixCmd) {
+        throw 'WiX v4 CLI (wix.exe) not found on PATH or in %USERPROFILE%\.dotnet\tools\wix.exe. Install with: dotnet tool install --global wix'
+    }
     $WxsPath = Join-Path $RepoRoot 'packaging\wix\KeeperWindows.wxs'
     if (-not (Test-Path $WxsPath)) {
         throw "WiX source not found: $WxsPath"
+    }
+    $IconPath = Join-Path $RepoRoot 'crates\keeper-ui\src-tauri\icons\icon.ico'
+    if (-not (Test-Path $IconPath)) {
+        throw "Application icon not found: $IconPath"
     }
     New-Item -ItemType Directory -Path $PackageDir -Force | Out-Null
     $MsiOut = Join-Path $PackageDir "KeeperWindows-$Configuration-x64.msi"
@@ -188,6 +206,7 @@ if ($PackageWix) {
         $WxsPath,
         '-arch', 'x64',
         '-d', "BinDir=$StageBinDir",
+        '-d', "IconPath=$IconPath",
         '-d', 'Version=0.1.0.0',
         '-o', $MsiOut
     ) -WorkingDirectory $RepoRoot

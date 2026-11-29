@@ -28,9 +28,6 @@ keeper-policy = { path = "crates/keeper-policy" }
 keeper-transports = { path = "crates/keeper-transports" }
 keeper-win-sandbox = { path = "crates/keeper-win-sandbox" }
 keeper-broker = { path = "crates/keeper-broker" }
-keeper-mcp = { path = "crates/keeper-mcp" }
-keeper-cli = { path = "crates/keeper-cli" }
-keeper-ui = { path = "crates/keeper-ui" }
 
 # Async & concurrency
 tokio = { version = "1", features = ["full"] }

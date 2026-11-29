@@ -6,6 +6,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
+  CloseIcon,
   FolderIcon,
   KeyMarkIcon,
   LockIcon,
@@ -70,6 +71,15 @@ export const App: React.FC = () => {
   const [activeReview, setActiveReview] = useState<PendingReviewItem | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<AccessSettingsDto | null>(null);
+  const [addVaultOpen, setAddVaultOpen] = useState(false);
+  const [addVaultName, setAddVaultName] = useState("");
+  const [addVaultDbPath, setAddVaultDbPath] = useState("");
+  const [addVaultKeyPath, setAddVaultKeyPath] = useState("");
+  const [addVaultPassword, setAddVaultPassword] = useState("");
+  const [addVaultRemember, setAddVaultRemember] = useState(true);
+  const [addVaultError, setAddVaultError] = useState<string | null>(null);
+  const [addVaultCreatedId, setAddVaultCreatedId] = useState<string | null>(null);
+  const [addVaultBusy, setAddVaultBusy] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
 
   const entrySearchRef = useRef<HTMLInputElement>(null);
@@ -111,14 +121,46 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!isStandaloneReview) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void workspaceApi.listenEvent<PendingReviewItem>("review:load", (item) => {
       setActiveReview(item);
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
-    return () => unlisten?.();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [isStandaloneReview]);
+
+  useEffect(() => {
+    if (isStandaloneReview) return;
+    let cancelled = false;
+    let unlistenStatus: (() => void) | undefined;
+    let unlistenRefresh: (() => void) | undefined;
+    void workspaceApi.listenEvent<AgentStatusDto>("workspace:status", (nextStatus) => {
+      setStatus(nextStatus);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenStatus = fn;
+    });
+    void workspaceApi.listenEvent<unknown>("workspace:refresh", () => {
+      void refreshAll();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenRefresh = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlistenStatus?.();
+      unlistenRefresh?.();
+    };
+  }, [isStandaloneReview, refreshAll]);
 
   useEffect(() => {
     if (!selectedVaultId) {
@@ -194,6 +236,57 @@ export const App: React.FC = () => {
     setActiveReview(null);
     setBannerMsg(outcome.message);
     await refreshAll();
+  };
+
+  const openAddVaultModal = () => {
+    setAddVaultName("");
+    setAddVaultDbPath("");
+    setAddVaultKeyPath("");
+    setAddVaultPassword("");
+    setAddVaultRemember(true);
+    setAddVaultError(null);
+    setAddVaultCreatedId(null);
+    setAddVaultOpen(true);
+  };
+
+  const handleRemoveVault = async (vaultId: string) => {
+    await workspaceApi.removeVault(vaultId);
+    if (selectedVaultId === vaultId) {
+      setSelectedGroupId(null);
+    }
+    await refreshAll();
+  };
+
+  const submitAddVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (addVaultBusy) return;
+    setAddVaultError(null);
+    setAddVaultBusy(true);
+    try {
+      let targetVaultId = addVaultCreatedId;
+      if (!targetVaultId) {
+        const added = await workspaceApi.addVault(
+          addVaultName.trim() || null,
+          addVaultDbPath,
+          addVaultKeyPath.trim() || null,
+        );
+        targetVaultId = added.id;
+        setAddVaultCreatedId(added.id);
+        setSelectedVaultId(added.id);
+        setSelectedGroupId(null);
+        setActiveTab("browse");
+      }
+      if (addVaultPassword) {
+        await workspaceApi.unlockVault(targetVaultId, addVaultPassword, addVaultRemember);
+      }
+      setAddVaultOpen(false);
+      await refreshAll();
+    } catch (err) {
+      await refreshAll();
+      setAddVaultError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddVaultBusy(false);
+    }
   };
 
   const renderGroupTree = (vaultId: string, nodes: GroupNode[], depth: number) =>
@@ -319,7 +412,21 @@ export const App: React.FC = () => {
 
       <div className="keeper-body">
         <aside className="keeper-sidebar" aria-label="Vaults Sidebar">
-          <div className="keeper-sidebar-title">Vaults</div>
+          <div
+            className="keeper-sidebar-title"
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
+          >
+            <span>Vaults</span>
+            <button
+              type="button"
+              className="keeper-btn keeper-btn-quiet"
+              style={{ padding: "2px 8px", fontSize: 11.5 }}
+              title="Add KeePass Database (.kdbx)"
+              onClick={openAddVaultModal}
+            >
+              + Add
+            </button>
+          </div>
           {vaults.map((vault) => {
             const vGroups = groupsByVault[vault.id] ?? [];
             const vExpanded = expandedSidebarVaults.has(vault.id);
@@ -395,6 +502,8 @@ export const App: React.FC = () => {
                 await workspaceApi.lockVault(vaultId);
                 await refreshAll();
               }}
+              onOpenAddVault={openAddVaultModal}
+              onRemoveVault={handleRemoveVault}
               onLoadDetail={(vaultId, entryId) => workspaceApi.getEntryDetail(vaultId, entryId)}
               onCopyPassword={async (vaultId, entryId) => {
                 const receipt = await workspaceApi.copyEntryPassword(vaultId, entryId);
@@ -503,7 +612,145 @@ export const App: React.FC = () => {
             await workspaceApi.unlockVault(vaultId, null, true);
             await refreshAll();
           }}
+          onAddVault={() => {
+            setSettingsOpen(false);
+            openAddVaultModal();
+          }}
+          onRemoveVault={handleRemoveVault}
         />
+      )}
+
+      {addVaultOpen && (
+        <div className="keeper-modal-backdrop" onClick={() => setAddVaultOpen(false)}>
+          <form
+            className="keeper-modal"
+            style={{ width: 520 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={submitAddVault}
+          >
+            <div className="keeper-modal-header">
+              <strong>{addVaultCreatedId ? "Unlock Registered KeePass Vault" : "Add KeePass Vault"}</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet"
+                onClick={() => setAddVaultOpen(false)}
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="keeper-modal-body">
+              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="keeper-muted">KeePass Database (.kdbx)</span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    type="text"
+                    className="keeper-input"
+                    style={{ flex: 1 }}
+                    value={addVaultDbPath}
+                    disabled={Boolean(addVaultCreatedId)}
+                    onChange={(e) => setAddVaultDbPath(e.target.value)}
+                    placeholder="C:\Users\you\Documents\Vault.kdbx"
+                  />
+                  <button
+                    type="button"
+                    className="keeper-btn"
+                    disabled={Boolean(addVaultCreatedId)}
+                    onClick={async () => {
+                      const picked = await workspaceApi.pickFile(
+                        "Select KeePass Database",
+                        "KeePass Databases (*.kdbx)",
+                        "*.kdbx",
+                      );
+                      if (picked) {
+                        setAddVaultDbPath(picked);
+                      }
+                    }}
+                  >
+                    Browse...
+                  </button>
+                </div>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="keeper-muted">Key File (optional)</span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    type="text"
+                    className="keeper-input"
+                    style={{ flex: 1 }}
+                    value={addVaultKeyPath}
+                    disabled={Boolean(addVaultCreatedId)}
+                    onChange={(e) => setAddVaultKeyPath(e.target.value)}
+                    placeholder="Optional .keyx or .key file path"
+                  />
+                  <button
+                    type="button"
+                    className="keeper-btn"
+                    disabled={Boolean(addVaultCreatedId)}
+                    onClick={async () => {
+                      const picked = await workspaceApi.pickFile(
+                        "Select KeePass Key File",
+                        "Key Files (*.keyx;*.key)",
+                        "*.keyx;*.key",
+                      );
+                      if (picked) {
+                        setAddVaultKeyPath(picked);
+                      }
+                    }}
+                  >
+                    Browse...
+                  </button>
+                </div>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="keeper-muted">Display Name (optional)</span>
+                <input
+                  type="text"
+                  className="keeper-input"
+                  value={addVaultName}
+                  disabled={Boolean(addVaultCreatedId)}
+                  onChange={(e) => setAddVaultName(e.target.value)}
+                  placeholder="Derived from file name if omitted"
+                />
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="keeper-muted">Master Password (optional — unlock now)</span>
+                <input
+                  type="password"
+                  className="keeper-input"
+                  value={addVaultPassword}
+                  onChange={(e) => setAddVaultPassword(e.target.value)}
+                  placeholder="Leave blank to unlock later"
+                />
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={addVaultRemember}
+                  onChange={(e) => setAddVaultRemember(e.target.checked)}
+                />
+                <span>Remember in OS Credential Manager (DPAPI)</span>
+              </label>
+
+              {addVaultError && (
+                <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
+                  {addVaultError}
+                </div>
+              )}
+            </div>
+            <div className="keeper-modal-footer">
+              <button type="button" className="keeper-btn" onClick={() => setAddVaultOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="keeper-btn keeper-btn-primary" disabled={addVaultBusy}>
+                {addVaultCreatedId ? "Retry Unlock" : "Add Vault"}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {activeReview && (
