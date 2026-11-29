@@ -39,13 +39,14 @@ use keeper_win_sandbox::ipc::LocalTransportServer;
 #[cfg(windows)]
 use keeper_win_sandbox::keyring::windows_keyring::WinCredDpapiKeyring;
 use keeper_win_sandbox::keyring::{InMemoryKeyring, KeyringBackend};
-#[cfg(not(windows))]
-use keeper_win_sandbox::session::{MockSessionLockMonitor, SessionLockState};
 #[cfg(windows)]
 use keeper_win_sandbox::session::windows_session::{
     Win32ClipboardBackend, WinSessionLockProbe, WtsSessionWatcher,
 };
-use keeper_win_sandbox::session::{MockClipboardBackend, PasswordClipboard, SessionLockMonitor};
+use keeper_win_sandbox::session::{
+    MockClipboardBackend, MockSessionLockMonitor, PasswordClipboard, SessionLockMonitor,
+    SessionLockState,
+};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -337,11 +338,14 @@ impl LiveWorkspaceService {
         config: LiveWorkspaceConfig,
         session_monitor: Option<Arc<dyn SessionLockMonitor>>,
     ) -> Result<Self, ServiceError> {
+        let monitor = session_monitor.unwrap_or_else(|| {
+            Arc::new(MockSessionLockMonitor::new(SessionLockState::Unlocked))
+        });
         Self::open_with_options(
             config,
             LiveVaultMode::InProcess,
             Some(Arc::new(InMemoryKeyring::new())),
-            session_monitor,
+            Some(monitor),
             None,
             true,
         )
@@ -3112,6 +3116,9 @@ mod tests {
 
         let dir = tempdir().expect("tempdir");
         let custom = LiveWorkspaceConfig::for_data_dir(dir.path());
+        assert_eq!(custom.data_dir, dir.path());
+        #[cfg(windows)]
+        assert_eq!(custom.broker_endpoint, r"\\.\pipe\keeper-agent");
         #[cfg(not(windows))]
         assert_eq!(
             custom.broker_endpoint,

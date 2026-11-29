@@ -114,7 +114,6 @@ impl LocalPipeClient {
     }
 
     /// Wraps a [`keeper_win_sandbox::ipc::mock_pipe::MockPipeClient`] for unit tests.
-    #[cfg(not(windows))]
     pub fn from_mock_pipe(client: keeper_win_sandbox::ipc::mock_pipe::MockPipeClient) -> Self {
         Self::new(Arc::new(client), EndpointKind::NamedPipe)
     }

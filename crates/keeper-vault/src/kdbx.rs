@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -2688,7 +2688,7 @@ fn publish_temp_file(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let durable = File::open(parent_dir)
+        let durable = fs::File::open(parent_dir)
             .and_then(|dir| dir.sync_all())
             .is_ok();
         Ok(durable)

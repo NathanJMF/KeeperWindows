@@ -4164,13 +4164,16 @@ pub async fn run_keepassxc_agent_binary() -> u8 {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     use keeper_core::protocol::RESPONSE_LIMIT;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
-    use crate::transport::{EndpointKind, MockCliTransport};
+    #[cfg(unix)]
+    use crate::transport::EndpointKind;
+    use crate::transport::MockCliTransport;
 
     fn sample_uuid(n: u8) -> String {
         format!("00000000-0000-4000-8000-{n:012}")
@@ -4187,7 +4190,10 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            tempfile::tempdir().unwrap()
+            let dir = tempfile::tempdir().unwrap();
+            #[cfg(windows)]
+            crate::entrypoint::apply_windows_owner_only_acl(dir.path()).unwrap();
+            dir
         }
     }
 

@@ -58,19 +58,18 @@ fn run_service() -> Result<()> {
     let cli = parse_args()?;
 
     #[cfg(windows)]
-    if !cli.foreground {
-        return keeper_win_sandbox::service::windows_scm::run_windows_service_dispatcher(
-            cli.kind,
-            cli.owner_sid,
-        );
-    }
+    {
+        if !cli.foreground {
+            return keeper_win_sandbox::service::windows_scm::run_windows_service_dispatcher(
+                cli.kind,
+                cli.owner_sid,
+            );
+        }
 
-    #[cfg(windows)]
-    if cli.foreground {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        return rt.block_on(async move {
+        rt.block_on(async move {
             let (_tx, rx) = tokio::sync::watch::channel(false);
             match cli.kind {
                 KeeperServiceKind::Broker => {
@@ -93,7 +92,7 @@ fn run_service() -> Result<()> {
                 }
                 KeeperServiceKind::Connect => Ok(()),
             }
-        });
+        })
     }
 
     #[cfg(not(windows))]

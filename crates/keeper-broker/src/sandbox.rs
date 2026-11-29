@@ -31,6 +31,8 @@ const PROTECTED_OVERRIDE_VARS: &[&str] = &[
     "USERPROFILE",
     "TEMP",
     "TMP",
+    "LOCALAPPDATA",
+    "APPDATA",
     "COMSPEC",
     "PATHEXT",
     "SYSTEMROOT",
@@ -79,6 +81,7 @@ impl std::fmt::Debug for PromptLaunchConfig {
 pub(crate) enum SandboxNetworkPlan {
     Local,
     Networked {
+        #[allow(dead_code)]
         origin: String,
         approved_host: String,
         approved_port: u16,

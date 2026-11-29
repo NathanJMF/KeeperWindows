@@ -95,6 +95,8 @@ const PROTECTED_ENV_VARS: &[&str] = &[
     "USERPROFILE",
     "TEMP",
     "TMP",
+    "LOCALAPPDATA",
+    "APPDATA",
     "COMSPEC",
     "PATHEXT",
     "SYSTEMROOT",
@@ -493,6 +495,7 @@ impl CommandSandboxSpec {
         env.insert("WINDIR".into(), r"C:\Windows".into());
         env.insert("HOME".into(), temp_str.clone());
         env.insert("USERPROFILE".into(), temp_str.clone());
+        env.insert("LOCALAPPDATA".into(), temp_str.clone());
         env.insert("TEMP".into(), temp_str.clone());
         env.insert("TMP".into(), temp_str);
 
@@ -988,7 +991,7 @@ pub mod windows_appcontainer {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    struct OwnedHandle(HANDLE);
+    pub struct OwnedHandle(HANDLE);
     impl OwnedHandle {
         fn new(handle: HANDLE) -> Result<Self> {
             if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
@@ -997,7 +1000,7 @@ pub mod windows_appcontainer {
             Ok(Self(handle))
         }
 
-        fn raw(&self) -> HANDLE {
+        pub fn raw(&self) -> HANDLE {
             self.0
         }
     }
@@ -1785,6 +1788,7 @@ mod tests {
         assert_eq!(child_env.get("KEEPER_PROMPT_CONTAINS").map(String::as_str), Some("passphrase"));
         assert_eq!(child_env.get("SSL_CERT_FILE").map(String::as_str), Some(r"C:\Temp\sandbox-1\trust.pem"));
         assert_eq!(child_env.get("HTTPS_PROXY").map(String::as_str), Some("socks5h://u:p@127.0.0.1:49152"));
+        assert_eq!(child_env.get("LOCALAPPDATA").map(String::as_str), Some(r"C:\Temp\sandbox-1"));
         assert_eq!(child_env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
     }
 }

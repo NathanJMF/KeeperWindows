@@ -478,7 +478,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         });
     }
 
-    TrayIconBuilder::with_id("keeper-tray")
+    let mut tray_builder = TrayIconBuilder::with_id("keeper-tray")
         .menu(&menu)
         .tooltip("Keeper")
         .show_menu_on_left_click(false)
@@ -508,8 +508,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             if let tauri::tray::TrayIconEvent::DoubleClick { .. } = event {
                 show_main_window(tray.app_handle());
             }
-        })
-        .build(app)?;
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+    tray_builder.build(app)?;
 
     Ok(())
 }
@@ -541,7 +544,7 @@ fn main() {
                 LiveWorkspaceService::open(LiveWorkspaceConfig::default())
                     .expect("failed to initialize live Keeper workspace"),
             );
-            let svc: Arc<dyn WorkspaceService> = Arc::clone(&live);
+            let svc: Arc<dyn WorkspaceService> = live.clone();
             (svc, Some(live))
         };
     let app_state = AppState::new(service, live_service);

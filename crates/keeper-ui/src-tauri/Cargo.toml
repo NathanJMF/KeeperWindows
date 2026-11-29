@@ -6,6 +6,9 @@ description = "Tauri v2 desktop host for KeeperWindows"
 
 [workspace]
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

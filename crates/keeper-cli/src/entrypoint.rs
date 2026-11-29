@@ -670,6 +670,11 @@ mod win_security {
             security_descriptor: *mut *mut c_void,
             security_descriptor_size: *mut u32,
         ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            p_security_descriptor: *mut c_void,
+            p_owner: *mut *mut c_void,
+            lpb_owner_defaulted: *mut i32,
+        ) -> i32;
         fn GetSecurityDescriptorDacl(
             p_security_descriptor: *mut c_void,
             lpb_dacl_present: *mut i32,
@@ -843,9 +848,9 @@ mod win_security {
             .map(|m| m.is_dir())
             .unwrap_or(false);
         let sddl = if is_dir {
-            format!("D:P(A;OICI;GA;;;{owner_sid})")
+            format!("O:{owner_sid}D:P(A;OICI;GA;;;{owner_sid})")
         } else {
-            format!("D:P(A;;GA;;;{owner_sid})")
+            format!("O:{owner_sid}D:P(A;;GA;;;{owner_sid})")
         };
         let sddl_w = to_wide_null_str(&sddl);
         let mut sd: *mut c_void = std::ptr::null_mut();
@@ -861,6 +866,14 @@ mod win_security {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_owned());
         }
         let _sd_guard = LocalMemGuard(sd);
+
+        let mut owner_psid: *mut c_void = std::ptr::null_mut();
+        let mut owner_defaulted = 0i32;
+        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner_psid, &mut owner_defaulted) } == 0
+            || owner_psid.is_null()
+        {
+            return Err("GetSecurityDescriptorOwner failed".to_owned());
+        }
 
         let mut dacl_present = 0i32;
         let mut dacl: *mut c_void = std::ptr::null_mut();
@@ -879,8 +892,10 @@ mod win_security {
             SetNamedSecurityInfoW(
                 path_w.as_mut_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner_psid,
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null_mut(),

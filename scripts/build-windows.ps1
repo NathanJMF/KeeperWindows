@@ -127,7 +127,7 @@ if ($HasCargoTauri) {
 }
 else {
     Write-Warning "cargo-tauri CLI not detected; building keeper-desktop host directly via cargo build."
-    $TauriCargoArgs = @('build')
+    $TauriCargoArgs = @('build', '--features', 'custom-protocol')
     if ($Configuration -eq 'Release') {
         $TauriCargoArgs += '--release'
     }

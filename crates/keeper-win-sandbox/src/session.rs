@@ -442,7 +442,7 @@ pub mod windows_session {
     use parking_lot::Mutex;
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        GlobalFree, ERROR_SUCCESS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WIN32_ERROR,
+        GlobalFree, SetLastError, ERROR_SUCCESS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
         WPARAM,
     };
     use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -842,8 +842,9 @@ pub mod windows_session {
 
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            SetLastError(ERROR_SUCCESS);
             if let Err(err) = GlobalUnlock(hglobal) {
-                if WIN32_ERROR::from_error(&err) != Some(ERROR_SUCCESS) {
+                if err.code().is_err() {
                     let _ = GlobalFree(hglobal);
                     return Err(SandboxError::Clipboard(format!("GlobalUnlock failed: {err}")));
                 }
@@ -928,7 +929,7 @@ pub mod windows_session {
                 }
                 return Err(SandboxError::Clipboard(format!("OpenClipboard failed: {err}")));
             }
-            let _clip_guard = ClipboardGuard;
+            let clip_guard = ClipboardGuard;
 
             if let Err(err) = unsafe { EmptyClipboard() } {
                 unsafe {
@@ -965,6 +966,9 @@ pub mod windows_session {
             }
             set_clipboard_hglobal(formats.can_upload_cloud, hcloud)?;
 
+            // CloseClipboard() performs OS format synthesis that increments the clipboard
+            // sequence number, so read GetClipboardSequenceNumber() after closing.
+            drop(clip_guard);
             let seq = unsafe { GetClipboardSequenceNumber() };
             Ok(seq)
         }

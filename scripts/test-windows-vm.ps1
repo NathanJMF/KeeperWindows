@@ -98,6 +98,7 @@ Write-Host "Artifacts  : $ArtifactDir"
 # 1. Full Rust workspace test suite with zero warnings
 if (-not $SkipWorkspaceTests) {
     $prevRustFlags = $env:RUSTFLAGS
+    $prevEap = $ErrorActionPreference
     try {
         $env:RUSTFLAGS = '-D warnings'
         $CargoCmd = (Get-Command cargo -ErrorAction Stop).Source
@@ -105,18 +106,23 @@ if (-not $SkipWorkspaceTests) {
         $testLog = Join-Path $ArtifactDir 'cargo-test-workspace.log'
         Push-Location $RepoRoot
         try {
-            & $CargoCmd test --workspace --locked 2>&1 | Tee-Object -FilePath $testLog
-            if ($LASTEXITCODE -ne 0) {
-                Add-ProbeResult -Name 'WorkspaceCargoTests' -Status 'FAIL' -Detail "cargo test --workspace --locked exited $LASTEXITCODE (see $testLog)"
+            $ErrorActionPreference = 'Continue'
+            & $CargoCmd test --workspace --locked 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $testLog
+            $testExit = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($testExit -ne 0) {
+                Add-ProbeResult -Name 'WorkspaceCargoTests' -Status 'FAIL' -Detail "cargo test --workspace --locked exited $testExit (see $testLog)"
                 throw "cargo test --workspace --locked failed."
             }
         }
         finally {
+            $ErrorActionPreference = $prevEap
             Pop-Location
         }
         Add-ProbeResult -Name 'WorkspaceCargoTests' -Status 'PASS' -Detail "All workspace unit/integration tests passed with RUSTFLAGS='-D warnings'."
     }
     finally {
+        $ErrorActionPreference = $prevEap
         if ($null -eq $prevRustFlags) {
             Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
         }
@@ -230,14 +236,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, GetSecurityInfo,
-    SDDL_REVISION_1,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::Credentials::{
     CredFree, CredReadW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer,
-    DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_KERNEL_OBJECT,
+    DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
     TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -263,8 +269,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 fn encode_utf16_env_block(vars: &BTreeMap<String, String>) -> Vec<u16> {
+    let mut entries: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    entries.sort_by(|a, b| {
+        a.0.to_ascii_uppercase()
+            .cmp(&b.0.to_ascii_uppercase())
+            .then_with(|| a.0.cmp(b.0))
+    });
     let mut block = Vec::new();
-    for (k, v) in vars {
+    for (k, v) in entries {
         let entry = format!("{k}={v}");
         block.extend(entry.encode_utf16());
         block.push(0);
@@ -420,10 +432,16 @@ fn probe_named_pipe(owner_sid: &str) -> Result<(), String> {
         });
         match deny_server.accept().await {
             Err(SandboxError::UnauthorizedClient { .. }) => {}
-            other => {
+            Err(other) => {
                 return Err(format!(
-                    "expected UnauthorizedClient for mismatched peer SID, got {other:?}"
+                    "expected UnauthorizedClient for mismatched peer SID, got Err({other})"
                 ));
+            }
+            Ok(_) => {
+                return Err(
+                    "expected UnauthorizedClient for mismatched peer SID, got Ok(LocalConnection)"
+                        .to_owned(),
+                );
             }
         }
         let _ = evil_task.await;
@@ -602,7 +620,7 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
     let cmd = vec![
         r"C:\Windows\System32\cmd.exe".to_owned(),
         "/c".to_owned(),
-        r"set & C:\Windows\System32\whoami.exe /groups".to_owned(),
+        r"set & whoami.exe /groups".to_owned(),
     ];
     let spec = CommandSandboxSpec::local(cmd.clone());
     spec.validate(false).map_err(|e| e.to_string())?;
@@ -685,19 +703,18 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
     }
 
     let out_str = String::from_utf8_lossy(&out_bytes);
-    if tok_check.is_err() && !out_str.to_ascii_lowercase().contains(&profile.sid().to_ascii_lowercase()) {
+    if let Err(err) = tok_check {
         unsafe {
             let _ = CloseHandle(nul_handle);
         }
-        tok_check?;
+        return Err(err);
     }
-    if !out_str.to_ascii_lowercase().contains(&profile.sid().to_ascii_lowercase()) {
+    if !out_str.contains("S-1-16-4096") {
         unsafe {
             let _ = CloseHandle(nul_handle);
         }
         return Err(format!(
-            "whoami /groups inside child did not report AppContainer SID {}: {out_str}",
-            profile.sid()
+            "whoami /groups inside child did not report Low Mandatory Level (S-1-16-4096): {out_str}"
         ));
     }
     if out_str.contains("KEEPER_HOST_SENTINEL") {
@@ -709,6 +726,7 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
     let iso_lossy = iso_dir.path().to_string_lossy();
     if !out_str.contains(&format!("TEMP={iso_lossy}"))
         || !out_str.contains(&format!("USERPROFILE={iso_lossy}"))
+        || !out_str.contains(&format!("LOCALAPPDATA={iso_lossy}"))
     {
         unsafe {
             let _ = CloseHandle(nul_handle);
@@ -721,11 +739,12 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
     // If curl.exe exists in System32, verify zero-capability AppContainer blocks outbound loopback TCP
     let curl_path = r"C:\Windows\System32\curl.exe";
     if Path::new(curl_path).is_file() {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let net_res = rt.block_on(async {
+        let net_res: Result<(), String> = rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .map_err(|e| e.to_string())?;
@@ -758,7 +777,7 @@ fn probe_appcontainer_zero_cap() -> Result<(), String> {
                     &job,
                 )
                 .map_err(|e| e.to_string())?;
-            let _ = wait_for_pid_exit(net_pid, 5000);
+            let _ = tokio::task::spawn_blocking(move || wait_for_pid_exit(net_pid, 5000)).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             srv.abort();
             if accepted.load(std::sync::atomic::Ordering::SeqCst) {
@@ -800,7 +819,8 @@ fn probe_wfp_and_socks5(
         return Err("WFP policy check failed to reject inactive WFP for HTTPS_PROXY".into());
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
@@ -858,27 +878,36 @@ fn probe_wfp_and_socks5(
         }
 
         // Test authenticated loopback tunnel via built keeper-prompt.exe --proxy-stdio
-        let mut child = std::process::Command::new(keeper_prompt_exe)
-            .args(["--proxy-stdio", "127.0.0.1", &echo_addr.port().to_string()])
-            .env("KEEPER_SOCKS_ADDR", relay.listen_addr().to_string())
-            .env("KEEPER_SOCKS_USER", &creds.username)
-            .env("KEEPER_SOCKS_PASS", creds.password.as_str())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to launch keeper-prompt --proxy-stdio: {e}"))?;
+        let prompt_bin = keeper_prompt_exe.to_owned();
+        let relay_addr = relay.listen_addr().to_string();
+        let echo_port = echo_addr.port().to_string();
+        let socks_user = creds.username.clone();
+        let socks_pass = creds.password.as_str().to_owned();
+        let output = tokio::task::spawn_blocking(move || -> Result<std::process::Output, String> {
+            let mut child = std::process::Command::new(&prompt_bin)
+                .args(["--proxy-stdio", "127.0.0.1", &echo_port])
+                .env("KEEPER_SOCKS_ADDR", &relay_addr)
+                .env("KEEPER_SOCKS_USER", &socks_user)
+                .env("KEEPER_SOCKS_PASS", &socks_pass)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to launch keeper-prompt --proxy-stdio: {e}"))?;
 
-        {
-            use std::io::Write;
-            let stdin = child.stdin.as_mut().ok_or("missing child stdin")?;
-            stdin
-                .write_all(b"keeper-wfp-socks5-ok")
-                .map_err(|e| e.to_string())?;
-            stdin.flush().map_err(|e| e.to_string())?;
-        }
-        drop(child.stdin.take());
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+            {
+                use std::io::Write;
+                let stdin = child.stdin.as_mut().ok_or("missing child stdin")?;
+                stdin
+                    .write_all(b"keeper-wfp-socks5-ok")
+                    .map_err(|e| e.to_string())?;
+                stdin.flush().map_err(|e| e.to_string())?;
+            }
+            drop(child.stdin.take());
+            child.wait_with_output().map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if !output.status.success() || output.stdout != b"keeper-wfp-socks5-ok" {
             return Err(format!(
                 "keeper-prompt --proxy-stdio failed: status={} stdout={:?} stderr={}",
@@ -947,9 +976,13 @@ fn probe_wfp_and_socks5(
                 let _ = svc_proc.kill();
                 return Err(format!("unexpected WfpHelperResponse: {resp:?}"));
             }
+            let Some(lease_id) = resp.lease_id.as_deref() else {
+                let _ = svc_proc.kill();
+                return Err("missing lease_id in WfpHelperResponse".into());
+            };
             let revoke_req = WfpHelperRequest::new_revoke(
                 ac_profile.sid(),
-                &resp.lease_id,
+                lease_id,
                 std::process::id(),
                 owner_sid,
             );
@@ -978,9 +1011,13 @@ fn probe_wfp_and_socks5(
             );
             match helper.send_request(&req).await {
                 Ok(resp) => {
+                    let lease_id = resp
+                        .lease_id
+                        .as_deref()
+                        .ok_or_else(|| "missing lease_id in WfpHelperResponse".to_owned())?;
                     let rev = WfpHelperRequest::new_revoke(
                         ac_profile.sid(),
-                        &resp.lease_id,
+                        lease_id,
                         std::process::id(),
                         owner_sid,
                     );
@@ -1147,11 +1184,14 @@ $ServiceExe = Join-Path $StageBinDir 'keeper-service.exe'
 $CargoCmd = (Get-Command cargo -ErrorAction Stop).Source
 
 $prevTargetDir = $env:CARGO_TARGET_DIR
+$prevEap = $ErrorActionPreference
 try {
     $env:CARGO_TARGET_DIR = (Join-Path $RepoRoot 'target')
     $probeLog = Join-Path $ArtifactDir 'win-boundary-probe.log'
-    & $CargoCmd run --manifest-path (Join-Path $ProbeCrateDir 'Cargo.toml') --offline -- $OwnerSid ($IsAdmin.ToString().ToLowerInvariant()) $PromptExe $ServiceExe 2>&1 | Tee-Object -FilePath $probeLog
+    $ErrorActionPreference = 'Continue'
+    & $CargoCmd run --manifest-path (Join-Path $ProbeCrateDir 'Cargo.toml') --offline -- $OwnerSid ($IsAdmin.ToString().ToLowerInvariant()) $PromptExe $ServiceExe 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $probeLog
     $probeExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
 
     Get-Content $probeLog | ForEach-Object {
         if ($_ -match '^PROBE_OK\|([^|]+)\|(.*)$') {
@@ -1166,6 +1206,7 @@ try {
     }
 }
 finally {
+    $ErrorActionPreference = $prevEap
     if ($null -eq $prevTargetDir) {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
     }
@@ -1295,22 +1336,42 @@ foreach ($helpExe in @('keeper-connect.exe', 'keeper-runner.exe', 'keeper-agent.
     $exePath = Join-Path $StageBinDir $helpExe
     Invoke-Checked -FilePath $exePath -Arguments @('--help') -WorkingDirectory $ArtifactDir | Out-Null
 }
-# keeper-html-worker.exe and keeper-vault-worker.exe exit cleanly on immediate EOF
-foreach ($workerExe in @('keeper-html-worker.exe', 'keeper-vault-worker.exe')) {
-    $workerPath = Join-Path $StageBinDir $workerExe
-    $workerProc = Start-Process -FilePath $workerPath -NoNewWindow -RedirectStandardInput 'NUL' -PassThru -Wait
-    if ($workerProc.ExitCode -ne 0) {
-        throw "$workerExe exited with code $($workerProc.ExitCode) on clean EOF"
-    }
+# keeper-html-worker.exe and keeper-vault-worker.exe JSON stdio smoke checks
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$HtmlReqPath = Join-Path $ArtifactDir 'html-worker-req.json'
+$HtmlRespPath = Join-Path $ArtifactDir 'html-worker-resp.json'
+[System.IO.File]::WriteAllText($HtmlReqPath, '{"url":"https://example.com/","html_bytes":[]}', $Utf8NoBom)
+$htmlProc = Start-Process -FilePath (Join-Path $StageBinDir 'keeper-html-worker.exe') -NoNewWindow -RedirectStandardInput $HtmlReqPath -RedirectStandardOutput $HtmlRespPath -PassThru -Wait
+if ($htmlProc.ExitCode -ne 0) {
+    throw "keeper-html-worker.exe exited with code $($htmlProc.ExitCode) on JSON stdio smoke check"
 }
-Add-ProbeResult -Name 'PackagedBinarySmokeChecks' -Status 'PASS' -Detail 'All CLI/MCP/worker executables (--help / clean EOF) passed.'
+$htmlOut = Get-Content -Path $HtmlRespPath -Raw -ErrorAction SilentlyContinue
+if ($htmlOut -notmatch 'https://example\.com/') {
+    throw "keeper-html-worker.exe returned unexpected output: $htmlOut"
+}
+
+$VaultReqPath = Join-Path $ArtifactDir 'vault-worker-req.json'
+$VaultRespPath = Join-Path $ArtifactDir 'vault-worker-resp.json'
+[System.IO.File]::WriteAllText($VaultReqPath, "{`"operation`":`"ping`"}`n", $Utf8NoBom)
+$vaultProc = Start-Process -FilePath (Join-Path $StageBinDir 'keeper-vault-worker.exe') -NoNewWindow -RedirectStandardInput $VaultReqPath -RedirectStandardOutput $VaultRespPath -PassThru -Wait
+if ($vaultProc.ExitCode -ne 0) {
+    throw "keeper-vault-worker.exe exited with code $($vaultProc.ExitCode) on JSON stdio smoke check"
+}
+$vaultOut = Get-Content -Path $VaultRespPath -Raw -ErrorAction SilentlyContinue
+if ($vaultOut -notmatch 'unlocked') {
+    throw "keeper-vault-worker.exe returned unexpected output: $vaultOut"
+}
+
+Add-ProbeResult -Name 'PackagedBinarySmokeChecks' -Status 'PASS' -Detail 'All CLI/MCP/worker executables (--help / JSON stdio smoke checks) passed.'
 
 # Write structured JSON summary
 $SummaryPath = Join-Path $ArtifactDir 'verification-summary.json'
 $Results | ConvertTo-Json -Depth 4 | Set-Content -Path $SummaryPath -Encoding UTF8
 
-$FailedCount = ($Results | Where-Object { $_.Status -ne 'PASS' }).Count
-Write-Host "`n=== Verification Summary ($($Results.Count) probes, $FailedCount failed) ===" -ForegroundColor Green
+$FailedCount = ($Results | Where-Object { $_.Status -ne 'PASS' } | Measure-Object).Count
+$TotalCount = ($Results | Measure-Object).Count
+Write-Host "`n=== Verification Summary ($TotalCount probes, $FailedCount failed) ===" -ForegroundColor Green
 $Results | Format-Table -AutoSize
 Write-Host "Summary JSON: $SummaryPath"
 

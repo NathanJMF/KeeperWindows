@@ -2,7 +2,7 @@
 //! (`desktop-notifications.json`), saved action policies, and atomic private JSON persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -242,7 +242,7 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> PolicyResult<()> {
         staged
             .persist(path)
             .map_err(|err| PolicyError::Settings(format!("could not persist file: {}", err.error)))?;
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
         Ok(())

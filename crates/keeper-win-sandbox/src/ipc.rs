@@ -309,6 +309,7 @@ pub mod windows_pipe {
     //! `FILE_FLAG_FIRST_PIPE_INSTANCE`, overlapped I/O, and pre-read token SID verification.
 
     use std::ffi::c_void;
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll};
@@ -909,23 +910,25 @@ pub mod windows_pipe {
     }
 }
 
-#[cfg(not(windows))]
 pub mod mock_pipe {
-    //! Cross-platform async `LocalTransport` and mock pipe implementations for Linux tests.
+    //! Cross-platform async `LocalTransport` and mock pipe implementations for tests.
 
+    #[cfg(unix)]
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use async_trait::async_trait;
     use tokio::io::DuplexStream;
+    #[cfg(unix)]
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc;
 
+    #[cfg(unix)]
+    use super::validate_windows_sid;
     use super::{
-        is_sid_allowed, validate_pipe_path, validate_windows_sid, AsyncTransportStream,
-        LocalConnection, LocalTransportClient, LocalTransportServer, PeerIdentity,
-        PipeServerConfig,
+        is_sid_allowed, validate_pipe_path, AsyncTransportStream, LocalConnection,
+        LocalTransportClient, LocalTransportServer, PeerIdentity, PipeServerConfig,
     };
     use crate::{Result, SandboxError};
 
@@ -1037,6 +1040,7 @@ pub mod mock_pipe {
     }
 
     /// Unix-domain-socket `LocalTransport` for non-Windows integration testing with `SO_PEERCRED`.
+    #[cfg(unix)]
     pub struct UnixLocalTransportServer {
         endpoint: String,
         socket_path: PathBuf,
@@ -1045,6 +1049,7 @@ pub mod mock_pipe {
         mapped_sid: String,
     }
 
+    #[cfg(unix)]
     impl UnixLocalTransportServer {
         /// Binds a Unix socket at `socket_path`, removing any stale socket file first.
         pub fn bind(
@@ -1070,12 +1075,14 @@ pub mod mock_pipe {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for UnixLocalTransportServer {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.socket_path);
         }
     }
 
+    #[cfg(unix)]
     #[async_trait]
     impl LocalTransportServer for UnixLocalTransportServer {
         async fn accept(&self) -> Result<LocalConnection> {
@@ -1105,9 +1112,11 @@ pub mod mock_pipe {
     }
 
     /// Unix-domain-socket client connector for non-Windows integration tests.
+    #[cfg(unix)]
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixLocalTransportClient;
 
+    #[cfg(unix)]
     #[async_trait]
     impl LocalTransportClient for UnixLocalTransportClient {
         async fn connect(&self, endpoint: &str) -> Result<Box<dyn AsyncTransportStream>> {
@@ -1121,9 +1130,9 @@ pub mod mock_pipe {
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::mock_pipe::{
-        MockPipeServer, UnixLocalTransportClient, UnixLocalTransportServer,
-    };
+    use super::mock_pipe::MockPipeServer;
+    #[cfg(unix)]
+    use super::mock_pipe::{UnixLocalTransportClient, UnixLocalTransportServer};
     use super::*;
 
     const OWNER_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1001";
@@ -1259,6 +1268,7 @@ mod tests {
         assert_eq!(client_stream.read(&mut probe).await.unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_transport_enforces_uid_and_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
@@ -1285,6 +1295,7 @@ mod tests {
         assert_eq!(&client_task.await.unwrap(), b"world");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_transport_rejects_mismatched_uid() {
         let dir = tempfile::tempdir().unwrap();
@@ -1305,6 +1316,7 @@ mod tests {
         assert!(matches!(err, SandboxError::UnauthorizedClient { .. }));
     }
 
+    #[cfg(unix)]
     unsafe fn libc_uid() -> u32 {
         // Parse effective UID from `/proc/self/status` without adding a `libc` dependency.
         let status = std::fs::read_to_string("/proc/self/status").unwrap();

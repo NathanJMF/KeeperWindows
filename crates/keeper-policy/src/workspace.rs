@@ -2,7 +2,6 @@
 //! credential revision/nonce rotation, and runtime policy state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -581,7 +580,7 @@ fn fsync_parent_dir(path: &Path) -> PolicyResult<()> {
         .unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
     {
-        let dir = File::open(parent).map_err(|_| {
+        let dir = std::fs::File::open(parent).map_err(|_| {
             PolicyError::Settings("Could not save the new credential approval revision safely.".to_owned())
         })?;
         dir.sync_all().map_err(|_| {
@@ -590,7 +589,7 @@ fn fsync_parent_dir(path: &Path) -> PolicyResult<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (parent, File::open);
+        let _ = parent;
     }
     Ok(())
 }

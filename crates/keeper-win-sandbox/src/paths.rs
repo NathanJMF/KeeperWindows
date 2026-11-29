@@ -388,7 +388,7 @@ pub mod windows_paths {
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
+        GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
     };
     use windows::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -506,7 +506,7 @@ pub mod windows_paths {
 
     fn final_path_from_handle(handle: HANDLE) -> Result<String> {
         let mut buf = vec![0u16; 1024];
-        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
         let mut len = unsafe { GetFinalPathNameByHandleW(handle, &mut buf, flags) };
         if len == 0 {
             let err = windows::core::Error::from_win32();
