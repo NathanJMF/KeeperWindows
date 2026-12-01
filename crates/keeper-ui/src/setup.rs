@@ -1492,8 +1492,8 @@ mod tests {
             .join("SKILL.md");
         assert!(shared_skill.is_file());
         assert_eq!(
-            fs::read_to_string(&shared_skill).unwrap(),
-            EMBEDDED_KEEPER_SKILL_MD
+            fs::read(&shared_skill).unwrap(),
+            load_source_skill_bytes(&install_dir)
         );
 
         // Verify Claude kept both top-level keys and existing MCP server.

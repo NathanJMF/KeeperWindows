@@ -996,22 +996,23 @@ pub mod windows_appcontainer {
         NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
-        SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
-        SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
+        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows::Win32::Security::Cryptography::{
         CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
         CertOpenSystemStoreW, CERT_CONTEXT, HCERTSTORE, HCRYPTPROV_LEGACY, X509_ASN_ENCODING,
     };
     use windows::Win32::Security::{
-        CreateWellKnownSid, EqualSid, FreeSid, IsValidSid, WinCapabilityInternetClientSid,
-        WinCapabilityPrivateNetworkClientServerSid, ACL, DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        CreateWellKnownSid, EqualSid, FreeSid, GetSecurityDescriptorSacl, IsValidSid,
+        WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, ACL,
+        DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows::Win32::Storage::FileSystem::{
-        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -1495,10 +1496,15 @@ pub mod windows_appcontainer {
             })?;
             let _sid_guard = LocalSidGuard(psid);
 
+            // Grant Modify-equivalent rights (RWX + DELETE + FILE_DELETE_CHILD) inside the
+            // job's isolated temporary workspace WITHOUT WRITE_DAC / WRITE_OWNER so sandboxed
+            // tools (e.g., git lockfile rename/unlink) work while ACL ownership stays immutable.
             let ea = EXPLICIT_ACCESS_W {
                 grfAccessPermissions: (FILE_GENERIC_READ
                     | FILE_GENERIC_WRITE
-                    | FILE_GENERIC_EXECUTE)
+                    | FILE_GENERIC_EXECUTE
+                    | DELETE
+                    | FILE_DELETE_CHILD)
                     .0,
                 grfAccessMode: GRANT_ACCESS,
                 grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -1540,6 +1546,59 @@ pub mod windows_appcontainer {
                 return Err(SandboxError::AppContainer(format!(
                     "SetNamedSecurityInfoW failed: {err:?}"
                 )));
+            }
+
+            // Stamp Low Mandatory Integrity Level (`S:(ML;OICI;NW;;;LW)`) on the isolated
+            // sandbox workspace so the Low-IL AppContainer can create, rename, and delete
+            // temporary files and subdirectories (e.g., git lockfiles) inside its own directory
+            // without hitting Medium-IL Mandatory Integrity Control (MIC) denials.
+            let mut label_sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w!("S:(ML;OICI;NW;;;LW)"),
+                    SDDL_REVISION_1,
+                    &mut label_sd,
+                    None,
+                )
+            }
+            .map_err(|e| {
+                SandboxError::AppContainer(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW(Low IL) failed: {e}"
+                ))
+            })?;
+            let _label_sd_guard = LocalSdGuard(label_sd);
+
+            let mut sacl_present = windows::Win32::Foundation::BOOL(0);
+            let mut sacl_defaulted = windows::Win32::Foundation::BOOL(0);
+            let mut sacl_ptr: *mut ACL = std::ptr::null_mut();
+            unsafe {
+                GetSecurityDescriptorSacl(
+                    label_sd,
+                    &mut sacl_present,
+                    &mut sacl_ptr,
+                    &mut sacl_defaulted,
+                )
+            }
+            .map_err(|e| {
+                SandboxError::AppContainer(format!("GetSecurityDescriptorSacl failed: {e}"))
+            })?;
+            if sacl_present.as_bool() && !sacl_ptr.is_null() {
+                let label_err = unsafe {
+                    SetNamedSecurityInfoW(
+                        PCWSTR(dir_w.as_ptr()),
+                        SE_FILE_OBJECT,
+                        LABEL_SECURITY_INFORMATION,
+                        PSID::default(),
+                        PSID::default(),
+                        None,
+                        Some(sacl_ptr),
+                    )
+                };
+                if label_err != WIN32_ERROR(0) {
+                    return Err(SandboxError::AppContainer(format!(
+                        "SetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) failed: {label_err:?}"
+                    )));
+                }
             }
             Ok(())
         }
@@ -2051,5 +2110,76 @@ mod tests {
         assert!(AppContainerLoopbackExemption::grant("S-1-5-21-100-200-300-1001").is_err());
         assert!(AppContainerLoopbackExemption::grant("S-1-5-18").is_err());
         assert!(AppContainerLoopbackExemption::grant("not-a-sid").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn grant_temp_dir_access_allows_appcontainer_create_rename_and_delete() {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let profile = windows_appcontainer::WinAppContainerProfile::create(&[]).unwrap();
+        let iso_dir = IsolatedSandboxDir::create(None).unwrap();
+        profile.grant_temp_dir_access(iso_dir.path()).unwrap();
+        let job =
+            windows_appcontainer::WinJobObject::create(&SandboxLimits::local_default()).unwrap();
+
+        let nul_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r"\\.\NUL")
+            .unwrap();
+        let nul_h = HANDLE(nul_file.as_raw_handle());
+
+        let tmp = iso_dir.path().to_string_lossy();
+        let mut env_str = String::new();
+        for (k, v) in [
+            ("HOME", tmp.as_ref()),
+            ("LOCALAPPDATA", tmp.as_ref()),
+            ("PATH", r"C:\Windows\System32"),
+            ("SYSTEMROOT", r"C:\Windows"),
+            ("TEMP", tmp.as_ref()),
+            ("TMP", tmp.as_ref()),
+            ("USERPROFILE", tmp.as_ref()),
+            ("WINDIR", r"C:\Windows"),
+        ] {
+            env_str.push_str(k);
+            env_str.push('=');
+            env_str.push_str(v);
+            env_str.push('\0');
+        }
+        env_str.push('\0');
+        let env_w: Vec<u16> = env_str.encode_utf16().collect();
+
+        let cmd = vec![
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+            "/d".to_owned(),
+            "/c".to_owned(),
+            "mkdir sub && echo hi > sub\\a.tmp && move /y sub\\a.tmp sub\\b.tmp && rd /s /q sub"
+                .to_owned(),
+        ];
+        let (proc_h, _thr_h, _pid) = profile
+            .spawn_suspended_in_job(&cmd, iso_dir.path(), &env_w, nul_h, nul_h, nul_h, &job)
+            .unwrap();
+        drop(nul_file);
+
+        let _ = std::mem::size_of::<*mut c_void>();
+        unsafe {
+            WaitForSingleObject(proc_h.raw(), 10_000);
+        }
+        let mut code = 1u32;
+        unsafe {
+            let _ = GetExitCodeProcess(proc_h.raw(), &mut code);
+        }
+        assert_eq!(
+            code, 0,
+            "AppContainer must be able to create, rename, and delete files inside iso_dir"
+        );
+        assert!(
+            !iso_dir.path().join("sub").exists(),
+            "AppContainer rd /s /q must remove sub and its renamed file"
+        );
     }
 }

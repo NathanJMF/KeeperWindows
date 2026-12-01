@@ -229,8 +229,9 @@ When authenticating `git.exe` to GitHub with a Personal Access Token (PAT) store
 
 1. Use `origin: "https://github.com/"` and `prompt_variable: "GIT_ASKPASS"`.
 2. Pass `-c credential.helper=` to disable Windows Git Credential Manager and any host credential helpers so `git.exe` calls `GIT_ASKPASS` (`keeper-prompt.exe`).
-3. Embed a non-empty nonsecret username in the URL (`https://x-access-token@github.com/org/repo.git`) — GitHub accepts `x-access-token` as the username for PATs, including entries whose KeePass username field is empty, so Git only prompts once for the password.
-4. Pair with `input_path` (for example a `git bundle` created locally in the workspace) if pushing commits without exposing the workspace directory to the sandbox.
+3. Pass `-c http.sslBackend=openssl` so Git for Windows verifies TLS with Keeper's mounted `GIT_SSL_CAINFO` (`trust.pem`) instead of Windows SChannel CRL/OCSP fetches (which are blocked by WFP egress isolation).
+4. Embed a non-empty nonsecret username in the URL (`https://x-access-token@github.com/org/repo.git`) — GitHub accepts `x-access-token` as the username for PATs, including entries whose KeePass username field is empty, so Git only prompts once for the password.
+5. Pair with `input_path` (for example a `git bundle` created locally in the workspace) if pushing commits without exposing the workspace directory to the sandbox; unpack `input.bin` into a bare repo and push from there (for example via `cmd.exe /d /c "C:\PROGRA~1\Git\cmd\git.exe clone --bare input.bin repo.git && C:\PROGRA~1\Git\cmd\git.exe -C repo.git -c credential.helper= -c http.sslBackend=openssl push https://x-access-token@github.com/org/repo.git refs/heads/<branch>:refs/heads/<branch>"`).
 
 ```json
 {
@@ -239,6 +240,8 @@ When authenticating `git.exe` to GitHub with a Personal Access Token (PAT) store
     "C:\\Program Files\\Git\\cmd\\git.exe",
     "-c",
     "credential.helper=",
+    "-c",
+    "http.sslBackend=openssl",
     "ls-remote",
     "https://x-access-token@github.com/org/repo.git"
   ],

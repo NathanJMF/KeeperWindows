@@ -2254,6 +2254,74 @@ mod tests {
             egress_out.outcome, "failed",
             "direct egress via curl --noproxy * MUST be blocked by WFP!"
         );
+
+        // 3. Workspace Modify/Delete E2E: AppContainer can create, rename, and delete files
+        //    inside its isolated working directory (required by git lockfiles and temp staging).
+        let fs_cmd = vec![
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+            "/d".to_owned(),
+            "/c".to_owned(),
+            "mkdir sub && echo hi > sub\\a.tmp && move /y sub\\a.tmp sub\\b.tmp && rd /s /q sub"
+                .to_owned(),
+        ];
+        let fs_req = CommandRequest {
+            command: fs_cmd.clone(),
+            stdin: None,
+            input_bytes: None,
+            origin: None,
+            prompt_variable: None,
+            prompt_contains: None,
+            environment: BTreeMap::new(),
+            secret: sample_secret("pw-live-ac-secret"),
+            spec: CommandSandboxSpec::local(fs_cmd),
+            opaque: false,
+        };
+        let fs_out = run_sandboxed_command(fs_req)
+            .await
+            .expect("AppContainer isolated workspace create/rename/delete must succeed");
+        assert_eq!(
+            fs_out.outcome, "succeeded",
+            "AppContainer must be able to create, rename, and remove files in iso_dir"
+        );
+
+        // 4. Positive SOCKS5+WFP E2E: HTTPS request to approved origin through loopback SOCKS5 relay.
+        let curl_cmd = vec![
+            r"C:\Windows\System32\curl.exe".to_owned(),
+            "-fsSI".to_owned(),
+            "--max-time".to_owned(),
+            "10".to_owned(),
+            "https://example.com/".to_owned(),
+        ];
+        let curl_spec = CommandSandboxSpec::networked(
+            curl_cmd.clone(),
+            "https://example.com/",
+            NetworkTransportSpec::Socks5HttpsProxy {
+                relay_port: 49201,
+                socks_username: "kpr_smoke_https".to_owned(),
+            },
+            "GIT_ASKPASS",
+            None,
+            BTreeMap::new(),
+        );
+        let curl_req = CommandRequest {
+            command: curl_cmd,
+            stdin: None,
+            input_bytes: None,
+            origin: Some("https://example.com/".to_owned()),
+            prompt_variable: Some("GIT_ASKPASS".to_owned()),
+            prompt_contains: None,
+            environment: BTreeMap::new(),
+            secret: sample_secret("pw-live-ac-secret"),
+            spec: curl_spec,
+            opaque: false,
+        };
+        let curl_out = run_sandboxed_command(curl_req)
+            .await
+            .expect("AppContainer SOCKS5 HTTPS request to approved origin must succeed");
+        assert_eq!(
+            curl_out.outcome, "succeeded",
+            "curl.exe through Keeper loopback SOCKS5 relay + WFP must reach approved origin"
+        );
     }
 
     #[tokio::test]
