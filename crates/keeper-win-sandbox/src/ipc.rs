@@ -337,27 +337,29 @@ pub mod windows_pipe {
     use tokio::sync::Mutex;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_CANNOT_IMPERSONATE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, WIN32_ERROR,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        ConvertStringSidToSidW, SDDL_REVISION_1,
+        ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
         EqualSid, GetTokenInformation, IsValidSid, RevertToSelf, TokenAppContainerSid, TokenUser,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION,
-        TOKEN_QUERY, TOKEN_USER,
+        GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-        GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
@@ -530,20 +532,66 @@ pub mod windows_pipe {
         Ok(Some(ac_sid))
     }
 
-    fn query_process_token_sid(pid: u32) -> Result<String> {
+    fn is_access_denied(err: &windows::core::Error) -> bool {
+        WIN32_ERROR::from_error(err) == Some(ERROR_ACCESS_DENIED)
+    }
+
+    fn query_process_token_sid_or_access_denied(pid: u32) -> Result<Option<String>> {
         if pid == 0 {
             return Err(SandboxError::Ipc("refusing PID 0 peer process".into()));
         }
-        let process_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-            .map_err(|e| SandboxError::Ipc(format!("OpenProcess failed: {e}")))?;
+        let process_raw =
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                Ok(h) => h,
+                Err(e) if is_access_denied(&e) => return Ok(None),
+                Err(e) => return Err(SandboxError::Ipc(format!("OpenProcess failed: {e}"))),
+            };
         let process = OwnedHandle::new(process_raw)?;
 
         let mut token_raw = HANDLE::default();
-        unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token_raw) }
-            .map_err(|e| SandboxError::Ipc(format!("OpenProcessToken failed: {e}")))?;
+        match unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token_raw) } {
+            Ok(()) => {}
+            Err(e) if is_access_denied(&e) => return Ok(None),
+            Err(e) => return Err(SandboxError::Ipc(format!("OpenProcessToken failed: {e}"))),
+        }
         let token = OwnedHandle::new(token_raw)?;
 
-        query_token_user_sid(token.raw())
+        Ok(Some(query_token_user_sid(token.raw())?))
+    }
+
+    /// Queries the kernel object owner and primary group SIDs of an open Named Pipe handle.
+    ///
+    /// Used as a secure Mandatory-Integrity-Control fallback when a lower-integrity client
+    /// (for example Medium-IL `keeper.exe` talking to `SYSTEM` `keeper-service.exe`, or an
+    /// AppContainer talking to Medium-IL `keeper.exe`) cannot call `OpenProcessToken` on the
+    /// higher-integrity server process.
+    fn query_pipe_object_owner_and_group_sids(pipe: HANDLE) -> Result<(String, Option<String>)> {
+        let mut owner_psid = PSID::default();
+        let mut group_psid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = unsafe {
+            GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                Some(&mut owner_psid),
+                Some(&mut group_psid),
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        err.ok()
+            .map_err(|e| SandboxError::Ipc(format!("GetSecurityInfo on pipe failed: {e}")))?;
+        let _sd_guard = LocalSdGuard(sd);
+
+        let owner_sid = psid_to_canonical_string(owner_psid)?;
+        let group_sid = if !group_psid.is_invalid() && !group_psid.0.is_null() {
+            psid_to_canonical_string(group_psid).ok()
+        } else {
+            None
+        };
+        Ok((owner_sid, group_sid))
     }
 
     /// Opens the connected Named Pipe client's token directly via `ImpersonateNamedPipeClient`
@@ -568,10 +616,18 @@ pub mod windows_pipe {
         }
     }
 
+    enum ProcessTokenLookup {
+        Found(u32, OwnedHandle),
+        /// Windows Mandatory Integrity Control blocked `OpenProcess` / `OpenProcessToken`
+        /// because the client runs at a higher integrity level than this server (e.g. an
+        /// elevated Administrator CLI/IDE connecting to a Medium-IL Keeper process).
+        AccessDenied(u32),
+    }
+
     /// Opens the connected pipe client's process token while eliminating the PID-reuse TOCTOU
     /// race by re-verifying `GetNamedPipeClientProcessId(pipe) == pid` while holding the
     /// opened process handle.
-    fn open_verified_pipe_process_token(pipe: HANDLE) -> Result<(u32, OwnedHandle)> {
+    fn open_verified_pipe_process_token(pipe: HANDLE) -> Result<ProcessTokenLookup> {
         let mut client_pid: u32 = 0;
         unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }
             .map_err(|e| SandboxError::Ipc(format!("GetNamedPipeClientProcessId failed: {e}")))?;
@@ -580,8 +636,13 @@ pub mod windows_pipe {
         }
 
         let process_raw =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
-                .map_err(|e| SandboxError::Ipc(format!("OpenProcess failed: {e}")))?;
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) } {
+                Ok(h) => h,
+                Err(e) if is_access_denied(&e) => {
+                    return Ok(ProcessTokenLookup::AccessDenied(client_pid));
+                }
+                Err(e) => return Err(SandboxError::Ipc(format!("OpenProcess failed: {e}"))),
+            };
         let process = OwnedHandle::new(process_raw)?;
 
         // Confirm the pipe still belongs to the exact same PID while we hold `process` open
@@ -597,9 +658,14 @@ pub mod windows_pipe {
         }
 
         let mut token_raw = HANDLE::default();
-        unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token_raw) }
-            .map_err(|e| SandboxError::Ipc(format!("OpenProcessToken failed: {e}")))?;
-        Ok((client_pid, OwnedHandle::new(token_raw)?))
+        match unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token_raw) } {
+            Ok(()) => Ok(ProcessTokenLookup::Found(
+                client_pid,
+                OwnedHandle::new(token_raw)?,
+            )),
+            Err(e) if is_access_denied(&e) => Ok(ProcessTokenLookup::AccessDenied(client_pid)),
+            Err(e) => Err(SandboxError::Ipc(format!("OpenProcessToken failed: {e}"))),
+        }
     }
 
     fn verify_token_against_allowlists(
@@ -688,13 +754,104 @@ pub mod windows_pipe {
             );
         }
 
-        let (client_pid, process_token) = open_verified_pipe_process_token(pipe)?;
-        verify_token_against_allowlists(
-            process_token.raw(),
-            client_pid,
-            allowed_sids,
-            allowed_appcontainer_sids,
-        )
+        match open_verified_pipe_process_token(pipe)? {
+            ProcessTokenLookup::Found(client_pid, process_token) => {
+                verify_token_against_allowlists(
+                    process_token.raw(),
+                    client_pid,
+                    allowed_sids,
+                    allowed_appcontainer_sids,
+                )
+            }
+            ProcessTokenLookup::AccessDenied(client_pid) => Err(SandboxError::Ipc(format!(
+                "OpenProcessToken access denied for higher-integrity client PID {client_pid}"
+            ))),
+        }
+    }
+
+    /// Maximum wait (ms) for a higher-integrity client to send its first byte so
+    /// `ImpersonateNamedPipeClient` can verify its token when Mandatory Integrity Control
+    /// blocks `OpenProcessToken`.
+    const HIGH_IL_FIRST_BYTE_TIMEOUT_MS: u32 = 10_000;
+
+    /// Verifies a newly accepted pipe client, transparently handling Windows Mandatory Integrity
+    /// Control (MIC) when a higher-integrity client (e.g. elevated Administrator terminal/IDE)
+    /// connects to a Medium-IL server.
+    ///
+    /// Returns `(peer_identity, optional_prefetched_first_byte, strict_impersonation_completed)`.
+    fn verify_pipe_client_on_accept(
+        pipe: HANDLE,
+        allowed_sids: &[String],
+        allowed_appcontainer_sids: &[String],
+    ) -> Result<(PeerIdentity, Option<u8>, bool)> {
+        if let Some(impersonated_token) = try_open_impersonated_pipe_token(pipe)? {
+            let mut client_pid: u32 = 0;
+            let _ = unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) };
+            let peer = verify_token_against_allowlists(
+                impersonated_token.raw(),
+                client_pid,
+                allowed_sids,
+                allowed_appcontainer_sids,
+            )?;
+            return Ok((peer, None, true));
+        }
+
+        match open_verified_pipe_process_token(pipe)? {
+            ProcessTokenLookup::Found(client_pid, process_token) => {
+                let peer = verify_token_against_allowlists(
+                    process_token.raw(),
+                    client_pid,
+                    allowed_sids,
+                    allowed_appcontainer_sids,
+                )?;
+                Ok((peer, None, false))
+            }
+            ProcessTokenLookup::AccessDenied(client_pid) => {
+                // AppContainers always run at Low/AppContainer integrity, never higher than
+                // Medium-IL; `ERROR_ACCESS_DENIED` on `OpenProcessToken` can never come from an
+                // authorized AppContainer client.
+                if !allowed_appcontainer_sids.is_empty() {
+                    return Err(SandboxError::UnauthorizedClient {
+                        pid: client_pid,
+                        sid: "higher-integrity-non-appcontainer".into(),
+                    });
+                }
+
+                // Read 1 byte into a private stack buffer so Windows binds the client's security
+                // context to the pipe, then strictly authenticate via `ImpersonateNamedPipeClient`
+                // + `OpenThreadToken` BEFORE any byte is exposed to the application.
+                let mut first = [0u8; 1];
+                let n =
+                    overlapped_read_sync_timeout(pipe, &mut first, HIGH_IL_FIRST_BYTE_TIMEOUT_MS)
+                        .map_err(|e| {
+                        SandboxError::Ipc(format!(
+                            "failed reading initial byte for impersonation check: {e}"
+                        ))
+                    })?;
+                if n == 0 {
+                    return Err(SandboxError::Ipc(
+                        "client closed pipe before identity verification".into(),
+                    ));
+                }
+
+                match verify_pipe_client_impersonated_strict(
+                    pipe,
+                    allowed_sids,
+                    allowed_appcontainer_sids,
+                ) {
+                    Ok(mut peer) => {
+                        if peer.pid == 0 {
+                            peer.pid = client_pid;
+                        }
+                        Ok((peer, Some(first[0]), true))
+                    }
+                    Err(err) => {
+                        zeroize::Zeroize::zeroize(&mut first);
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     /// Strictly verifies the connected Named Pipe client using `ImpersonateNamedPipeClient` +
@@ -809,6 +966,14 @@ pub mod windows_pipe {
     }
 
     fn overlapped_read_sync(pipe: HANDLE, buf: &mut [u8]) -> std::io::Result<usize> {
+        overlapped_read_sync_timeout(pipe, buf, INFINITE)
+    }
+
+    fn overlapped_read_sync_timeout(
+        pipe: HANDLE,
+        buf: &mut [u8],
+        timeout_ms: u32,
+    ) -> std::io::Result<usize> {
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let event = OwnedHandle::new(ev_raw).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -829,7 +994,19 @@ pub mod windows_pipe {
         } {
             Ok(()) => Ok(read as usize),
             Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
-                let _ = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
+                let wait = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
+                if wait != WAIT_OBJECT_0 {
+                    // Cancel pending overlapped I/O and wait for completion BEFORE `overlapped`
+                    // and `buf` leave the stack to prevent kernel writes to freed stack memory.
+                    unsafe {
+                        let _ = CancelIoEx(pipe, Some(&overlapped));
+                        let _ = GetOverlappedResult(pipe, &overlapped, &mut read, true);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Named Pipe read timed out",
+                    ));
+                }
                 match unsafe { GetOverlappedResult(pipe, &overlapped, &mut read, false) } {
                     Ok(()) => Ok(read as usize),
                     Err(err) => {
@@ -896,6 +1073,7 @@ pub mod windows_pipe {
     pub struct WinNamedPipeStream {
         handle: Arc<OwnedHandle>,
         is_server_end: bool,
+        prefetched: Option<u8>,
         pending_impersonation_check: Option<FirstReadImpersonationCheck>,
         read_fut: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
         write_fut: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
@@ -906,6 +1084,7 @@ pub mod windows_pipe {
             Self {
                 handle: Arc::new(handle),
                 is_server_end: false,
+                prefetched: None,
                 pending_impersonation_check: None,
                 read_fut: None,
                 write_fut: None,
@@ -914,16 +1093,23 @@ pub mod windows_pipe {
 
         fn new_server(
             handle: OwnedHandle,
+            prefetched: Option<u8>,
+            strict_verified: bool,
             allowed_client_sids: Vec<String>,
             allowed_appcontainer_sids: Vec<String>,
         ) -> Self {
             Self {
                 handle: Arc::new(handle),
                 is_server_end: true,
-                pending_impersonation_check: Some(FirstReadImpersonationCheck {
-                    allowed_client_sids: Arc::new(allowed_client_sids),
-                    allowed_appcontainer_sids: Arc::new(allowed_appcontainer_sids),
-                }),
+                prefetched,
+                pending_impersonation_check: if strict_verified {
+                    None
+                } else {
+                    Some(FirstReadImpersonationCheck {
+                        allowed_client_sids: Arc::new(allowed_client_sids),
+                        allowed_appcontainer_sids: Arc::new(allowed_appcontainer_sids),
+                    })
+                },
                 read_fut: None,
                 write_fut: None,
             }
@@ -952,6 +1138,10 @@ pub mod windows_pipe {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
             if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(byte) = self.prefetched.take() {
+                buf.put_slice(&[byte]);
                 return Poll::Ready(Ok(()));
             }
             if self.read_fut.is_none() {
@@ -1065,12 +1255,30 @@ pub mod windows_pipe {
                 }
             };
 
+            let connected = tokio::task::spawn_blocking(move || {
+                connect_overlapped_blocking(&pending)?;
+                Ok::<OwnedHandle, SandboxError>(pending)
+            })
+            .await
+            .map_err(|e| SandboxError::Ipc(format!("accept task join error: {e}")))?;
+
+            // Immediately create the next listening instance BEFORE verifying the connected peer,
+            // so concurrent clients never hit ERROR_PIPE_BUSY and no squatter can claim the name.
+            {
+                let mut slot = self.next_instance.lock().await;
+                if slot.is_none() {
+                    *slot = Some(create_pipe_instance(&self.config, false)?);
+                }
+            }
+
+            let pending = connected?;
             let allowed = self.config.allowed_client_sids.clone();
             let allowed_ac = self.config.allowed_appcontainer_sids.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                connect_overlapped_blocking(&pending)?;
-                match verify_pipe_client_identity(pending.raw(), &allowed, &allowed_ac) {
-                    Ok(peer) => Ok((pending, peer)),
+                match verify_pipe_client_on_accept(pending.raw(), &allowed, &allowed_ac) {
+                    Ok((peer, prefetched, strict_verified)) => {
+                        Ok((pending, peer, prefetched, strict_verified))
+                    }
                     Err(err) => {
                         unsafe {
                             let _ = DisconnectNamedPipe(pending.raw());
@@ -1080,21 +1288,15 @@ pub mod windows_pipe {
                 }
             })
             .await
-            .map_err(|e| SandboxError::Ipc(format!("accept task join error: {e}")))?;
-
-            // Ensure a listening instance remains open so no squatter can hijack the pipe name.
-            {
-                let mut slot = self.next_instance.lock().await;
-                if slot.is_none() {
-                    *slot = Some(create_pipe_instance(&self.config, false)?);
-                }
-            }
+            .map_err(|e| SandboxError::Ipc(format!("verify task join error: {e}")))?;
 
             match outcome {
-                Ok((handle, peer)) => Ok(LocalConnection {
+                Ok((handle, peer, prefetched, strict_verified)) => Ok(LocalConnection {
                     peer,
                     stream: Box::new(WinNamedPipeStream::new_server(
                         handle,
+                        prefetched,
+                        strict_verified,
                         self.config.allowed_client_sids.clone(),
                         self.config.allowed_appcontainer_sids.clone(),
                     )),
@@ -1128,18 +1330,43 @@ pub mod windows_pipe {
 
             let handle = tokio::task::spawn_blocking(move || {
                 let path_w = to_wide_null(&endpoint_owned);
-                let raw = unsafe {
-                    CreateFileW(
-                        PCWSTR(path_w.as_ptr()),
-                        GENERIC_READ.0 | GENERIC_WRITE.0,
-                        FILE_SHARE_NONE,
-                        None,
-                        OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED,
-                        HANDLE::default(),
-                    )
+                let mut raw = None;
+                let mut last_err = None;
+                for attempt in 0..5 {
+                    match unsafe {
+                        CreateFileW(
+                            PCWSTR(path_w.as_ptr()),
+                            GENERIC_READ.0 | GENERIC_WRITE.0,
+                            FILE_SHARE_NONE,
+                            None,
+                            OPEN_EXISTING,
+                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                            HANDLE::default(),
+                        )
+                    } {
+                        Ok(h) => {
+                            raw = Some(h);
+                            break;
+                        }
+                        Err(e)
+                            if WIN32_ERROR::from_error(&e) == Some(ERROR_PIPE_BUSY)
+                                && attempt < 4 =>
+                        {
+                            let _ = unsafe { WaitNamedPipeW(PCWSTR(path_w.as_ptr()), 500) };
+                            last_err = Some(e);
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                .map_err(|e| SandboxError::Ipc(format!("CreateFileW pipe connect failed: {e}")))?;
+                let raw = raw.ok_or_else(|| {
+                    SandboxError::Ipc(format!(
+                        "CreateFileW pipe connect failed: {}",
+                        last_err.map(|e| e.to_string()).unwrap_or_default()
+                    ))
+                })?;
                 let handle = OwnedHandle::new(raw)?;
 
                 if !expected.is_empty() {
@@ -1147,12 +1374,33 @@ pub mod windows_pipe {
                     unsafe { GetNamedPipeServerProcessId(handle.raw(), &mut server_pid) }.map_err(
                         |e| SandboxError::Ipc(format!("GetNamedPipeServerProcessId failed: {e}")),
                     )?;
-                    let server_sid = query_process_token_sid(server_pid)?;
-                    if !verify_sid_against_allowlist(&server_sid, &expected)? {
-                        return Err(SandboxError::UnauthorizedClient {
-                            pid: server_pid,
-                            sid: server_sid,
-                        });
+                    if let Some(server_sid) = query_process_token_sid_or_access_denied(server_pid)?
+                    {
+                        if !verify_sid_against_allowlist(&server_sid, &expected)? {
+                            return Err(SandboxError::UnauthorizedClient {
+                                pid: server_pid,
+                                sid: server_sid,
+                            });
+                        }
+                    } else {
+                        // Lower-integrity client connecting to a higher-integrity server (e.g.
+                        // Medium-IL broker -> LocalSystem WFP helper, or AppContainer -> Medium-IL
+                        // broker): verify the kernel pipe object's Owner/Group SIDs instead.
+                        let (owner_sid, group_sid) =
+                            query_pipe_object_owner_and_group_sids(handle.raw())?;
+                        let owner_allowed = verify_sid_against_allowlist(&owner_sid, &expected)?;
+                        let local_system_default_owner = owner_sid
+                            .eq_ignore_ascii_case("S-1-5-32-544")
+                            && group_sid
+                                .as_deref()
+                                .is_some_and(|g| g.eq_ignore_ascii_case("S-1-5-18"))
+                            && verify_sid_against_allowlist("S-1-5-18", &expected)?;
+                        if !owner_allowed && !local_system_default_owner {
+                            return Err(SandboxError::UnauthorizedClient {
+                                pid: server_pid,
+                                sid: owner_sid,
+                            });
+                        }
                     }
                 }
                 Ok(handle)
@@ -1661,6 +1909,54 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, SandboxError::UnauthorizedClient { .. }));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_handles_concurrent_clients_with_sqos_identification() {
+        use super::windows_pipe::{WindowsNamedPipeClient, WindowsNamedPipeServer};
+        use std::sync::Arc;
+
+        let owner_sid = crate::paths::current_user_sid().unwrap();
+        let unique = uuid::Uuid::new_v4();
+        let pipe = format!(r"\\.\pipe\keeper-test-concurrent-{unique}");
+        let sddl = build_pipe_sddl(&owner_sid, &owner_sid).unwrap();
+        let cfg = PipeServerConfig::new(pipe.clone(), sddl, vec![owner_sid.clone()]).unwrap();
+        let server = Arc::new(WindowsNamedPipeServer::bind(cfg).unwrap());
+
+        let srv = Arc::clone(&server);
+        let accept_loop = tokio::spawn(async move {
+            for _ in 0..4 {
+                let mut conn = srv.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    conn.read_exact(&mut buf).await.unwrap();
+                    conn.write_all(&buf).await.unwrap();
+                });
+            }
+        });
+
+        let mut tasks = Vec::new();
+        for idx in 0u8..4 {
+            let ep = pipe.clone();
+            let sid = owner_sid.clone();
+            tasks.push(tokio::spawn(async move {
+                let client = WindowsNamedPipeClient {
+                    expected_server_sids: vec![sid],
+                };
+                let mut stream = client.connect(&ep).await.unwrap();
+                let payload = [b'p', b'i', b'n', b'0' + idx];
+                stream.write_all(&payload).await.unwrap();
+                let mut reply = [0u8; 4];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, payload);
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
+        accept_loop.await.unwrap();
     }
 
     #[cfg(unix)]

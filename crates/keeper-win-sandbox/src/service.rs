@@ -302,6 +302,7 @@ pub mod windows_scm {
 
     struct ScmContext {
         lifecycle: Arc<ServiceLifecycle>,
+        service_name: String,
         owner_sid: String,
         status_handle: parking_lot::Mutex<Option<usize>>,
     }
@@ -368,7 +369,7 @@ pub mod windows_scm {
         let Some(ctx) = ACTIVE_SCM.get().cloned() else {
             return;
         };
-        let name_w = to_wide_null(ctx.lifecycle.kind().service_name());
+        let name_w = to_wide_null(&ctx.service_name);
         let Ok(status_handle) = RegisterServiceCtrlHandlerExW(
             PCWSTR(name_w.as_ptr()),
             Some(service_ctrl_handler),
@@ -439,14 +440,29 @@ pub mod windows_scm {
         report_status(status_handle, SERVICE_STOPPED, exit_code, 0);
     }
 
-    /// Registers and runs the Windows Service Control Manager dispatch loop for `kind`.
+    /// Registers and runs the Windows Service Control Manager dispatch loop for `kind`
+    /// using its canonical SCM service name.
     pub fn run_windows_service_dispatcher(
         kind: KeeperServiceKind,
         owner_sid: String,
     ) -> Result<()> {
+        run_windows_service_dispatcher_named(kind, kind.service_name().to_owned(), owner_sid)
+    }
+
+    /// Registers and runs the Windows Service Control Manager dispatch loop for `kind`
+    /// using the exact SCM `service_name` registered with Windows (e.g. `KeeperWfpHelper`).
+    pub fn run_windows_service_dispatcher_named(
+        kind: KeeperServiceKind,
+        service_name: String,
+        owner_sid: String,
+    ) -> Result<()> {
         crate::ipc::validate_windows_sid(&owner_sid)?;
+        if service_name.trim().is_empty() || service_name.contains('\0') {
+            return Err(SandboxError::Service("invalid Windows service name".into()));
+        }
         let ctx = Arc::new(ScmContext {
             lifecycle: Arc::new(ServiceLifecycle::new(kind)),
+            service_name: service_name.clone(),
             owner_sid,
             status_handle: parking_lot::Mutex::new(None),
         });
@@ -454,7 +470,7 @@ pub mod windows_scm {
             .set(ctx)
             .map_err(|_| SandboxError::Service("SCM dispatcher already initialized".into()))?;
 
-        let mut name_w = to_wide_null(kind.service_name());
+        let mut name_w = to_wide_null(&service_name);
         let table = [
             SERVICE_TABLE_ENTRYW {
                 lpServiceName: PWSTR(name_w.as_mut_ptr()),

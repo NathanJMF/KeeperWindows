@@ -1,0 +1,5 @@
+# Statically link the MSVC C runtime (VCRUNTIME140 / UCRT) so KeeperWindows
+# binaries and Windows services run on clean Windows 10/11 machines without
+# requiring the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

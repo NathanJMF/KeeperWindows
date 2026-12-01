@@ -439,10 +439,10 @@ pub mod windows_paths {
     };
     use windows::Win32::Security::{
         AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorDacl,
-        GetTokenInformation, IsValidSid, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE,
-        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorOwner, GetTokenInformation, IsValidSid, TokenUser, ACCESS_ALLOWED_ACE,
+        ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, ReadFile,
@@ -565,7 +565,12 @@ pub mod windows_paths {
         sid_to_string(token_user.User.Sid)
     }
 
-    /// Applies a protected owner-only NTFS DACL (`D:P(A;[OICI;]FA;;;<OwnerSID>)`) to `path`.
+    /// Applies a protected owner-only NTFS owner + DACL
+    /// (`O:<OwnerSID>D:P(A;[OICI;]FA;;;<OwnerSID>)`) to `path`.
+    ///
+    /// Setting the explicit Owner SID ensures files created from an elevated Administrator
+    /// token (whose Windows default `TokenOwner` is `BUILTIN\Administrators`, `S-1-5-32-544`)
+    /// are still owned by the current user's canonical SID and pass owner-only verification.
     pub(super) fn apply_owner_only_dacl(path: &Path) -> Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -576,9 +581,9 @@ pub mod windows_paths {
 
         let owner_sid = current_process_user_sid()?;
         let sddl = if meta.is_dir() {
-            format!("D:P(A;OICI;FA;;;{owner_sid})")
+            format!("O:{owner_sid}D:P(A;OICI;FA;;;{owner_sid})")
         } else {
-            format!("D:P(A;;FA;;;{owner_sid})")
+            format!("O:{owner_sid}D:P(A;;FA;;;{owner_sid})")
         };
 
         let sddl_w = to_wide_null(&sddl);
@@ -598,6 +603,17 @@ pub mod windows_paths {
         })?;
         let _sd_guard = LocalSdGuard(sd);
 
+        let mut powner = PSID::default();
+        let mut owner_defaulted = BOOL(0);
+        unsafe { GetSecurityDescriptorOwner(sd, &mut powner, &mut owner_defaulted) }.map_err(
+            |e| SandboxError::InvalidPath(format!("GetSecurityDescriptorOwner failed: {e}")),
+        )?;
+        if powner.is_invalid() || powner.0.is_null() {
+            return Err(SandboxError::InvalidPath(
+                "owner-only SDDL produced an empty owner SID".into(),
+            ));
+        }
+
         let mut dacl_present = BOOL(0);
         let mut pdacl: *mut ACL = std::ptr::null_mut();
         let mut dacl_defaulted = BOOL(0);
@@ -616,8 +632,10 @@ pub mod windows_paths {
             SetNamedSecurityInfoW(
                 PCWSTR(path_w.as_ptr()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                PSID::default(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                powner,
                 PSID::default(),
                 Some(pdacl),
                 None,

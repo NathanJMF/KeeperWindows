@@ -9,6 +9,7 @@ use keeper_win_sandbox::{Result, SandboxError};
 
 struct CliArgs {
     kind: KeeperServiceKind,
+    service_name: String,
     owner_sid: String,
     foreground: bool,
 }
@@ -16,6 +17,7 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs> {
     let mut args = std::env::args().skip(1);
     let mut kind = KeeperServiceKind::Broker;
+    let mut service_name = kind.service_name().to_owned();
     let mut owner_sid: Option<String> = None;
     let mut foreground = false;
 
@@ -26,6 +28,7 @@ fn parse_args() -> Result<CliArgs> {
                     SandboxError::Service("--service requires a service name".into())
                 })?;
                 kind = KeeperServiceKind::from_str(&val)?;
+                service_name = val;
             }
             "--owner-sid" => {
                 let val = args.next().ok_or_else(|| {
@@ -48,6 +51,7 @@ fn parse_args() -> Result<CliArgs> {
 
     Ok(CliArgs {
         kind,
+        service_name,
         owner_sid,
         foreground,
     })
@@ -59,8 +63,9 @@ fn run_service() -> Result<()> {
     #[cfg(windows)]
     {
         if !cli.foreground {
-            return keeper_win_sandbox::service::windows_scm::run_windows_service_dispatcher(
+            return keeper_win_sandbox::service::windows_scm::run_windows_service_dispatcher_named(
                 cli.kind,
+                cli.service_name,
                 cli.owner_sid,
             );
         }
