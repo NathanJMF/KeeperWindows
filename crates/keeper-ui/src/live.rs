@@ -347,6 +347,7 @@ pub struct LiveWorkspaceService {
     modal_guard: Mutex<ReviewModalGuard>,
     notice: RwLock<Option<String>>,
     installation: RwLock<InstallationMetadata>,
+    last_update_advisory: RwLock<Option<ReleaseAdvisory>>,
     request_popups: AtomicBool,
 }
 
@@ -517,6 +518,7 @@ impl LiveWorkspaceService {
             modal_guard: Mutex::new(modal_guard),
             notice: RwLock::new(None),
             installation: RwLock::new(installation),
+            last_update_advisory: RwLock::new(None),
             request_popups: AtomicBool::new(request_popups),
         };
 
@@ -800,6 +802,33 @@ impl LiveWorkspaceService {
         let summary = build_vault_summary(&state.workspace, reg, self.has_saved_password(reg));
         *self.notice.write() = None;
         Ok(summary)
+    }
+
+    /// Synchronizes an unlocked vault snapshot after an owner-initiated edit WITHOUT treating
+    /// the fingerprint change as an external vault rewrite (which would rotate the vault-wide
+    /// `credential_epoch` and invalidate unrelated agent grants).
+    fn sync_owner_edit_snapshot(
+        &self,
+        vault_id: Uuid,
+        fingerprint: &str,
+        snapshot: OwnerSnapshot,
+    ) -> Result<(), ServiceError> {
+        {
+            let mut state = self.broker.scoped().lock_state();
+            if let Some(existing) = state.workspace.registry.get(vault_id).cloned() {
+                if !fingerprint.is_empty() && existing.fingerprint.as_deref() != Some(fingerprint) {
+                    let mut updated = existing;
+                    updated.fingerprint = Some(fingerprint.to_owned());
+                    state
+                        .workspace
+                        .registry
+                        .upsert(updated)
+                        .map_err(map_policy_err)?;
+                }
+            }
+        }
+        self.broker.scoped().sync_unlocked_vault(vault_id, snapshot);
+        Ok(())
     }
 
     fn collect_pending_reviews_locked(
@@ -1768,7 +1797,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
 
         let new_entry_id = outcome.id.to_string();
-        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
         self.get_entry_detail(&input.vault_id, &new_entry_id).await
     }
 
@@ -1790,6 +1819,18 @@ impl WorkspaceService for LiveWorkspaceService {
                 return Err(ServiceError::Validation("Entry title is required.".into()));
             }
         }
+
+        // Validate destination group BEFORE committing field edits so an invalid group cannot
+        // leave a partial commit.
+        let validated_target_group = if let Some(ref target_gid) = input.group_id {
+            let target_group_uuid = parse_uuid(target_gid, "Group")?;
+            if !snap.groups.iter().any(|g| g.id == target_group_uuid) {
+                return Err(ServiceError::NotFound(format!("Group {target_gid}")));
+            }
+            Some(target_group_uuid)
+        } else {
+            None
+        };
 
         let password = input
             .password
@@ -1825,8 +1866,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .await
             .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
 
-        if let Some(ref target_gid) = input.group_id {
-            let target_group_uuid = parse_uuid(target_gid, "Group")?;
+        if let Some(target_group_uuid) = validated_target_group {
             if target_group_uuid != existing.group_id {
                 let move_spec = VaultEditSpec::MoveEntry {
                     entry_id: entry_uuid,
@@ -1854,7 +1894,7 @@ impl WorkspaceService for LiveWorkspaceService {
             );
         }
 
-        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
         self.get_entry_detail(&input.vault_id, &input.entry_id)
             .await
     }
@@ -1874,7 +1914,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
-        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
         Ok(())
     }
 
@@ -1902,7 +1942,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
         let created_id = outcome.id.to_string();
-        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
 
         let groups = self.list_groups(&input.vault_id).await?;
         find_group_node_by_id(&groups, &created_id)
@@ -1924,7 +1964,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
-        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
         Ok(())
     }
 
@@ -1932,7 +1972,9 @@ impl WorkspaceService for LiveWorkspaceService {
         let advisory = fetch_latest_release_advisory(DEFAULT_RELEASES_API_URL)
             .await
             .map_err(|e| ServiceError::Conflict(e.to_string()))?;
-        self.check_updates_non_destructive(Some(&advisory))
+        let outcome = self.check_updates_non_destructive(Some(&advisory))?;
+        *self.last_update_advisory.write() = Some(advisory);
+        Ok(outcome)
     }
 
     async fn apply_update(
@@ -1943,16 +1985,43 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
-        download_and_launch_msi_update(
-            &self.config.data_dir,
-            &download_url,
-            expected_sha256.as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            crate::updates::UpdateError::Validation(msg) => ServiceError::Validation(msg),
-            other => ServiceError::Conflict(other.to_string()),
-        })
+        // Always source the authoritative download URL and mandatory SHA-256 digest from the
+        // backend-cached GitHub release advisory rather than trusting parameters from the UI.
+        let cached = self.last_update_advisory.read().clone().ok_or_else(|| {
+            ServiceError::Validation(
+                "Check for updates first before applying an update.".to_owned(),
+            )
+        })?;
+        let cached_url = cached.msi_download_url.ok_or_else(|| {
+            ServiceError::Validation(
+                "The latest release does not include a downloadable Windows MSI asset.".to_owned(),
+            )
+        })?;
+        let cached_sha = cached.sha256.ok_or_else(|| {
+            ServiceError::Validation(
+                "Refusing to install update without a verified SHA-256 checksum from the release."
+                    .to_owned(),
+            )
+        })?;
+        if !download_url.is_empty() && download_url != cached_url {
+            return Err(ServiceError::Validation(
+                "Requested update URL does not match the checked release advisory.".to_owned(),
+            ));
+        }
+        if let Some(ref ui_sha) = expected_sha256 {
+            if !ui_sha.eq_ignore_ascii_case(&cached_sha) {
+                return Err(ServiceError::Validation(
+                    "Requested update SHA-256 does not match the checked release advisory."
+                        .to_owned(),
+                ));
+            }
+        }
+        download_and_launch_msi_update(&self.config.data_dir, &cached_url, &cached_sha)
+            .await
+            .map_err(|e| match e {
+                crate::updates::UpdateError::Validation(msg) => ServiceError::Validation(msg),
+                other => ServiceError::Conflict(other.to_string()),
+            })
     }
 
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError> {
@@ -2704,22 +2773,62 @@ pub fn start_mcp_connect_bridge(
     let connect_endpoint =
         LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
 
-    // When installed via MSI, the OS-isolated `NT SERVICE\KeeperRunner` Windows service already
-    // owns `\\.\pipe\keeper-connect-<OwnerSID>` and stores per-profile bearer tokens inside a
-    // directory inaccessible to standard user-session agents. Do not spawn a duplicate user-session
-    // runner if the isolated service pipe is already active.
+    // When installed via MSI, the OS-isolated `NT SERVICE\KeeperRunner` Windows service owns
+    // `\\.\pipe\keeper-connect-<OwnerSID>` and stores per-profile bearer tokens inside a directory
+    // inaccessible to standard user-session agents. If the service is installed, wait briefly for
+    // its pipe to finish binding and NEVER silently downgrade to a user-session runner that would
+    // hijack the pipe name.
     #[cfg(windows)]
-    if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
-        tracing::info!(
-            endpoint = %connect_endpoint,
-            "Using OS-isolated KeeperRunner Windows service for MCP connect pipe"
-        );
-        return Ok(RunningMcpRunner {
-            connect_endpoint,
-            shutdown_signal: Arc::new((StdMutex::new(false), Condvar::new())),
-            child: Arc::new(StdMutex::new(None)),
-            supervisor: None,
-        });
+    {
+        let service_pipe_active =
+            keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint);
+        let service_installed = if service_pipe_active {
+            true
+        } else {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            let sc_exe = Path::new(&system_root).join("System32").join("sc.exe");
+            Command::new(sc_exe)
+                .args([
+                    "query",
+                    keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_NAME,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false)
+        };
+        if service_installed {
+            if !service_pipe_active {
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
+                        break;
+                    }
+                }
+            }
+            if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
+                tracing::info!(
+                    endpoint = %connect_endpoint,
+                    "Using OS-isolated KeeperRunner Windows service for MCP connect pipe"
+                );
+            } else {
+                tracing::warn!(
+                    endpoint = %connect_endpoint,
+                    "KeeperRunner Windows service is installed but pipe is not yet ready; refusing to downgrade to user-session runner"
+                );
+            }
+            return Ok(RunningMcpRunner {
+                connect_endpoint,
+                shutdown_signal: Arc::new((StdMutex::new(false), Condvar::new())),
+                child: Arc::new(StdMutex::new(None)),
+                supervisor: None,
+            });
+        }
     }
 
     start_mcp_connect_bridge_with_paths(

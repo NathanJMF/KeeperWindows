@@ -753,7 +753,6 @@ mod windows_exec {
     use crate::error::BrokerResult;
     use crate::scoped::{CommandOutcome, CommandRequest};
 
-    const LOCAL_SERVICE_SID: &str = "S-1-5-19";
     const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
     const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
     const FILE_SHARE_READ_FLAG: u32 = 0x0000_0001;
@@ -1403,11 +1402,7 @@ mod windows_exec {
                                 unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                             })?;
                             let client = WindowsNamedPipeClient {
-                                expected_server_sids: vec![
-                                    prep.owner_sid.clone(),
-                                    LOCAL_SYSTEM_SID.to_owned(),
-                                    LOCAL_SERVICE_SID.to_owned(),
-                                ],
+                                expected_server_sids: vec![LOCAL_SYSTEM_SID.to_owned()],
                             };
                             let helper = WfpHelperClient::new(client, &wfp_pipe);
                             let wfp_req = WfpHelperRequest::new_install(
@@ -1628,11 +1623,7 @@ mod windows_exec {
         if let Some(lease) = wfp_pipe_lease.take() {
             if !wfp_helper_crashed {
                 let client = WindowsNamedPipeClient {
-                    expected_server_sids: vec![
-                        lease.owner_sid.clone(),
-                        LOCAL_SYSTEM_SID.to_owned(),
-                        LOCAL_SERVICE_SID.to_owned(),
-                    ],
+                    expected_server_sids: vec![LOCAL_SYSTEM_SID.to_owned()],
                 };
                 let helper = WfpHelperClient::new(client, &lease.endpoint);
                 let revoke = WfpHelperRequest::new_revoke(

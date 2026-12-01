@@ -281,20 +281,27 @@ async fn handle_wfp_connection<B: WfpBackend + 'static>(
                         }
                     }
                 };
-                if let Some(ref mut rx) = shutdown_rx {
+                let broker_closed = if let Some(ref mut rx) = shutdown_rx {
                     tokio::select! {
-                        _ = wait_eof => {}
-                        _ = tokio::time::sleep(ttl) => {}
-                        _ = rx.changed() => {}
+                        _ = wait_eof => true,
+                        _ = tokio::time::sleep(ttl) => false,
+                        _ = rx.changed() => false,
                     }
                 } else {
                     tokio::select! {
-                        _ = wait_eof => {}
-                        _ = tokio::time::sleep(ttl) => {}
+                        _ = wait_eof => true,
+                        _ = tokio::time::sleep(ttl) => false,
                     }
+                };
+                // Close/drop the keepalive pipe BEFORE revoking WFP filters on TTL expiry or
+                // service shutdown so the broker's watcher detects EOF and terminates the
+                // AppContainer Job Object before any filter is lifted.
+                let _ = conn.shutdown().await;
+                drop(conn);
+                if !broker_closed {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 let _ = backend.revoke_lease(&lease_id);
-                let _ = conn.shutdown().await;
                 Ok(())
             } else {
                 // Schedule automatic lease revocation after bounded lifetime.

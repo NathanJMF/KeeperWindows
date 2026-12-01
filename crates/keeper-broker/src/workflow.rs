@@ -60,7 +60,7 @@ type PendingWorkflowKey = (String, Option<Uuid>);
 
 #[derive(Debug, Default)]
 struct WorkflowState {
-    workflows: HashMap<Uuid, WorkflowRecord>,
+    workflows: HashMap<(Uuid, Uuid), WorkflowRecord>,
     pending: HashSet<PendingWorkflowKey>,
     clock_offset: Duration,
 }
@@ -448,15 +448,16 @@ impl WorkflowAccess {
             }
         }
 
+        let workflow_key = (grant.id, manifest.id);
         // Check existing idempotent workflow state and enforce active + pending <= MAX_WORKFLOWS.
         let _pending_guard = {
             let mut ws = self.state.lock();
             ws.prune();
-            if let Some(existing) = ws.workflows.get(&manifest.id) {
+            if let Some(existing) = ws.workflows.get(&workflow_key) {
                 let stale = existing.credential_revision != curr_rev
                     || existing.generation != grant.generation;
                 if stale {
-                    ws.workflows.remove(&manifest.id);
+                    ws.workflows.remove(&workflow_key);
                 } else {
                     if existing.digest != digest {
                         return Err(proto_err(
@@ -700,7 +701,7 @@ impl WorkflowAccess {
             let mut ws = self.state.lock();
             let now = ws.now();
             ws.workflows.insert(
-                manifest.id,
+                (grant.id, manifest.id),
                 WorkflowRecord {
                     manifest,
                     digest,
@@ -731,7 +732,7 @@ impl WorkflowAccess {
         let (rec_snapshot, rem) = {
             let mut ws = self.state.lock();
             ws.prune();
-            let Some(rec) = ws.workflows.get(&wf_id) else {
+            let Some(rec) = ws.workflows.get(&(grant.id, wf_id)) else {
                 return Err(proto_err(
                     ErrorCode::WorkflowUnavailable,
                     "Workflow is missing or expired.",
@@ -789,7 +790,7 @@ impl WorkflowAccess {
         let (rec_snapshot, step) = {
             let mut ws = self.state.lock();
             ws.prune();
-            let Some(rec) = ws.workflows.get(&wf_id) else {
+            let Some(rec) = ws.workflows.get(&(grant.id, wf_id)) else {
                 return Err(proto_err(
                     ErrorCode::WorkflowUnavailable,
                     "Workflow is missing or expired.",
@@ -847,6 +848,7 @@ impl WorkflowAccess {
 
         let vault_id = rec_snapshot.manifest.vault;
         let entry_id = rec_snapshot.manifest.entry;
+        let grant_id = grant.id;
 
         match step.kind {
             WorkflowStepKind::Console => {
@@ -878,7 +880,7 @@ impl WorkflowAccess {
                         secrets_out,
                     )
                     .await?;
-                self.mark_step_done(wf_id, step_name, None);
+                self.mark_step_done(grant_id, wf_id, step_name, None);
                 Ok(res)
             }
             WorkflowStepKind::Guest => {
@@ -921,7 +923,7 @@ impl WorkflowAccess {
                         secrets_out,
                     )
                     .await?;
-                self.mark_step_done(wf_id, step_name, None);
+                self.mark_step_done(grant_id, wf_id, step_name, None);
                 Ok(res)
             }
             WorkflowStepKind::Write => {
@@ -1076,6 +1078,25 @@ impl WorkflowAccess {
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
             .await?;
+        // Re-verify live vault session and credential revision right after secret load and
+        // immediately before dispatching so a concurrent rotation cannot inject a new secret
+        // into a previously approved workflow write.
+        {
+            let st = self.scoped.lock_state();
+            if st.workspace.session(rec.manifest.vault).is_none()
+                || st
+                    .workspace
+                    .credential_revision(rec.manifest.vault, rec.manifest.entry)
+                    .as_deref()
+                    != Some(rec.credential_revision.as_str())
+            {
+                return Err(proto_err(
+                    ErrorCode::WorkflowUnavailable,
+                    "Workflow is unavailable because vault state or credentials changed.",
+                )
+                .into());
+            }
+        }
         self.scoped
             .check_params_against_secrets(raw_req, secrets_out)?;
         if !allow_username && !secret.username.is_empty() {
@@ -1108,7 +1129,12 @@ impl WorkflowAccess {
                         rec.pending_cert_pin.as_ref(),
                         res.certificate_fingerprint.as_deref(),
                     );
-                    if let Some(stored) = self.state.lock().workflows.get_mut(&rec.manifest.id) {
+                    if let Some(stored) = self
+                        .state
+                        .lock()
+                        .workflows
+                        .get_mut(&(rec.token_id, rec.manifest.id))
+                    {
                         stored.pending_cert_pin = None;
                     }
                 }
@@ -1172,7 +1198,7 @@ impl WorkflowAccess {
                     )?;
                 }
 
-                self.mark_step_done(rec.manifest.id, &step.name, captured_for_step);
+                self.mark_step_done(rec.token_id, rec.manifest.id, &step.name, captured_for_step);
 
                 if is_ack {
                     Ok(json!({
@@ -1271,9 +1297,15 @@ impl WorkflowAccess {
         }
     }
 
-    fn mark_step_done(&self, wf_id: Uuid, step_name: &str, captured: Option<CaptureValue>) {
+    fn mark_step_done(
+        &self,
+        token_id: Uuid,
+        wf_id: Uuid,
+        step_name: &str,
+        captured: Option<CaptureValue>,
+    ) {
         let mut ws = self.state.lock();
-        if let Some(rec) = ws.workflows.get_mut(&wf_id) {
+        if let Some(rec) = ws.workflows.get_mut(&(token_id, wf_id)) {
             rec.completed.insert(step_name.to_owned());
             if let Some(cap) = captured {
                 rec.captures.insert(step_name.to_owned(), cap);

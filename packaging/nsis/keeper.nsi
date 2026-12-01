@@ -137,6 +137,8 @@ Section "Keeper Core Binaries" SecCore
   SetOutPath "$COMMONAPPDATA\Keeper\bin"
   File "${BIN_DIR}\keeper-prompt.exe"
   CreateDirectory "$COMMONAPPDATA\Keeper\runner-profiles"
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /reset /Q'
+  Pop $0
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
   Pop $0
   ${If} $0 != "0"
@@ -194,6 +196,8 @@ Section "Keeper Core Binaries" SecCore
   ${EndIf}
 
   nsExec::ExecToLog '"$SYSDIR\sc.exe" sidtype ${RUNNER_SERVICE_NAME} unrestricted'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper\runner-profiles" /reset /Q'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper\runner-profiles" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${RUNNER_SERVICE_SID}:(OI)(CI)F"'
   Pop $0
@@ -290,8 +294,8 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files (top-down unlock)
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($$p) { & \"$SYSDIR\takeown.exe\" /F $$p 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-18\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-18:F\" /Q 2>$$null | Out-Null; if (Test-Path -LiteralPath $$p -PathType Container) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Unlock-Tree $$_.FullName } } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if (Test-Path -LiteralPath $$pd) { Unlock-Tree $$pd; Remove-Item -LiteralPath $$pd -Recurse -Force -ErrorAction SilentlyContinue }"'
+  ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files (reparse-safe admin unlock)
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($$p) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction SilentlyContinue; if (-not $$it -or (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Unlock-Tree $$_.FullName } } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if (Test-Path -LiteralPath $$pd) { Unlock-Tree $$pd; Remove-Item -LiteralPath $$pd -Recurse -Force -ErrorAction SilentlyContinue }"'
   Pop $0
 
   ; Remove registry keys

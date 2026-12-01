@@ -220,8 +220,18 @@ pub struct UpdateApplyOutcome {
     pub message: String,
 }
 
-/// Validates that an update API or asset URL strictly targets trusted KeeperWindows GitHub hosts.
+/// Validates that an initial update API or release asset URL strictly targets the
+/// `NathanJMF/KeeperWindows` GitHub repository over HTTPS (never arbitrary `githubusercontent.com`
+/// URLs from other repositories).
 pub fn validate_trusted_update_url(raw: &str) -> Result<Url, UpdateError> {
+    validate_update_url_with_mode(raw, false)
+}
+
+fn validate_trusted_redirect_url(raw: &str) -> Result<Url, UpdateError> {
+    validate_update_url_with_mode(raw, true)
+}
+
+fn validate_update_url_with_mode(raw: &str, allow_cdn_redirect: bool) -> Result<Url, UpdateError> {
     if raw.contains(LINUX_UPSTREAM_MARKER) {
         return Err(UpdateError::Validation(
             "Update URL must belong to KeeperWindows, not KeePassXCAgentAccess.".to_owned(),
@@ -250,7 +260,7 @@ pub fn validate_trusted_update_url(raw: &str) -> Result<Url, UpdateError> {
         "github.com" => path.starts_with("/NathanJMF/KeeperWindows/"),
         "objects.githubusercontent.com"
         | "release-assets.githubusercontent.com"
-        | "github-releases.githubusercontent.com" => true,
+        | "github-releases.githubusercontent.com" => allow_cdn_redirect,
         _ => false,
     };
     if !trusted {
@@ -306,13 +316,17 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<S
     None
 }
 
-/// Validates MSI file size, OLE Compound Document header, and optional SHA-256 digest.
+/// Validates MSI file size, OLE Compound Document header, and mandatory SHA-256 digest.
 ///
-/// Returns the computed lowercase SHA-256 hex digest on success.
-pub fn verify_msi_payload(
-    bytes: &[u8],
-    expected_sha256: Option<&str>,
-) -> Result<String, UpdateError> {
+/// Fails closed if `expected_sha256` is missing, malformed, or does not match the downloaded bytes.
+/// Returns the verified lowercase SHA-256 hex digest on success.
+pub fn verify_msi_payload(bytes: &[u8], expected_sha256: &str) -> Result<String, UpdateError> {
+    let expected = normalize_sha256_hex(expected_sha256).ok_or_else(|| {
+        UpdateError::Validation(
+            "A valid 64-character SHA-256 checksum is required before installing an update."
+                .to_owned(),
+        )
+    })?;
     if bytes.len() < MIN_MSI_BYTES {
         return Err(UpdateError::Validation(
             "Downloaded MSI package is unexpectedly small.".to_owned(),
@@ -329,15 +343,10 @@ pub fn verify_msi_payload(
         ));
     }
     let computed = hex::encode(Sha256::digest(bytes));
-    if let Some(raw_expected) = expected_sha256 {
-        let expected = normalize_sha256_hex(raw_expected).ok_or_else(|| {
-            UpdateError::Validation("Expected SHA-256 checksum is malformed.".to_owned())
-        })?;
-        if computed != expected {
-            return Err(UpdateError::Validation(format!(
-                "Downloaded MSI SHA-256 mismatch (expected {expected}, got {computed})."
-            )));
-        }
+    if computed != expected {
+        return Err(UpdateError::Validation(format!(
+            "Downloaded MSI SHA-256 mismatch (expected {expected}, got {computed})."
+        )));
     }
     Ok(computed)
 }
@@ -514,7 +523,7 @@ async fn https_get_trusted(
             let resolved = current
                 .join(location)
                 .map_err(|_| UpdateError::Validation("Invalid redirect URL.".to_owned()))?;
-            current = validate_trusted_update_url(resolved.as_str())?;
+            current = validate_trusted_redirect_url(resolved.as_str())?;
             continue;
         }
 
@@ -587,15 +596,21 @@ pub async fn fetch_latest_release_advisory(api_url: &str) -> Result<ReleaseAdvis
     Ok(advisory)
 }
 
-/// Downloads a KeeperWindows `.msi` release from a validated GitHub URL, verifies its MSI OLE
-/// header and SHA-256 checksum (fail-closed on mismatch), stores it in an owner-restricted
-/// `<data_dir>/updates/` directory, and launches `msiexec.exe /i <path> /passive` on Windows.
+/// Downloads a KeeperWindows `.msi` release from a validated GitHub repository URL, verifies its
+/// MSI OLE header and mandatory SHA-256 checksum (failing closed on missing/mismatched digest),
+/// stores it in an owner-restricted `<data_dir>/updates/` directory, and launches
+/// `msiexec.exe /i <path> /passive` on Windows.
 pub async fn download_and_launch_msi_update(
     data_dir: &Path,
     msi_url: &str,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<UpdateApplyOutcome, UpdateError> {
     validate_trusted_update_url(msi_url)?;
+    let _ = normalize_sha256_hex(expected_sha256).ok_or_else(|| {
+        UpdateError::Validation(
+            "A verified SHA-256 checksum is required before downloading an update.".to_owned(),
+        )
+    })?;
     let bytes = https_get_trusted(
         msi_url,
         "application/octet-stream",
@@ -784,7 +799,15 @@ pub fn load_or_init_installation(
         if parsed.install_dir.is_none() {
             parsed.install_dir = default_install_dir.map(str::to_owned);
         }
+        let running_version = env!("CARGO_PKG_VERSION");
+        let version_updated = parsed.installed_version != running_version;
+        if version_updated {
+            parsed.installed_version = running_version.to_owned();
+        }
         parsed.validate()?;
+        if version_updated {
+            let _ = save_installation(data_dir, &parsed);
+        }
         return Ok(parsed);
     }
 
@@ -931,7 +954,12 @@ mod tests {
             "https://github.com/NathanJMF/KeeperWindows/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi"
         )
         .is_ok());
+        // Initial URLs must be pinned to NathanJMF/KeeperWindows, NOT arbitrary githubusercontent URLs.
         assert!(validate_trusted_update_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_err());
+        assert!(validate_trusted_redirect_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
         )
         .is_ok());
@@ -959,16 +987,17 @@ mod tests {
         );
 
         assert_eq!(
-            verify_msi_payload(&fake_msi, Some(&good_hash)).unwrap(),
+            verify_msi_payload(&fake_msi, &good_hash).unwrap(),
             good_hash
         );
-        // Checksum mismatch must fail closed.
+        // Missing/empty or mismatched checksum must fail closed.
+        assert!(verify_msi_payload(&fake_msi, "").is_err());
         let wrong_hash = "f".repeat(64);
-        assert!(verify_msi_payload(&fake_msi, Some(&wrong_hash)).is_err());
+        assert!(verify_msi_payload(&fake_msi, &wrong_hash).is_err());
 
         // Non-MSI payload must fail closed even if hash matches.
         let bad_magic = vec![0x4D; 1024];
         let bad_magic_hash = hex::encode(Sha256::digest(&bad_magic));
-        assert!(verify_msi_payload(&bad_magic, Some(&bad_magic_hash)).is_err());
+        assert!(verify_msi_payload(&bad_magic, &bad_magic_hash).is_err());
     }
 }

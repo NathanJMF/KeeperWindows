@@ -730,6 +730,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                       {updateCheckResult.status === "update_available" &&
                         updateCheckResult.msi_download_url &&
+                        updateCheckResult.msi_sha256 &&
                         onApplyUpdate && (
                           <div>
                             <button

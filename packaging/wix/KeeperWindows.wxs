@@ -109,7 +109,7 @@
     <CustomAction
       Id="SetProgramDataAcl"
       Directory="KeeperProgramDataDir"
-      ExeCommand='[System64Folder]icacls.exe "." /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
+      ExeCommand='[System64Folder]cmd.exe /d /c "[System64Folder]icacls.exe . /reset /Q &amp;&amp; [System64Folder]icacls.exe . /inheritance:r /grant:r &quot;*S-1-5-18:(OI)(CI)F&quot; &quot;*S-1-5-32-544:(OI)(CI)F&quot; &quot;*S-1-5-32-545:(OI)(CI)RX&quot; &quot;*S-1-15-2-1:(OI)(CI)RX&quot;"'
       Execute="deferred"
       Impersonate="no"
       Return="check" />
@@ -119,7 +119,7 @@
     <CustomAction
       Id="SetRunnerProfilesAcl"
       Directory="KeeperRunnerProfilesDir"
-      ExeCommand='[System64Folder]icacls.exe "." /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897:(OI)(CI)F"'
+      ExeCommand='[System64Folder]cmd.exe /d /c "[System64Folder]icacls.exe . /reset /Q &amp;&amp; [System64Folder]icacls.exe . /inheritance:r /grant:r &quot;*S-1-5-18:(OI)(CI)F&quot; &quot;*S-1-5-32-544:(OI)(CI)F&quot; &quot;*S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897:(OI)(CI)F&quot;"'
       Execute="deferred"
       Impersonate="no"
       Return="check" />
@@ -147,11 +147,11 @@
 
     <!-- On full uninstall (not upgrade), completely remove C:\ProgramData\Keeper (including any
          NT SERVICE\KeeperRunner-owned token subdirectories with protected DACLs) and C:\Program Files\Keeper
-         using top-down ownership takeover so uninstall leaves zero remnants behind. -->
+         using reparse-point-safe top-down ownership takeover so uninstall leaves zero remnants behind. -->
     <CustomAction
       Id="CleanupProgramDataOnUninstall"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($p) [\{] &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-18&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; if (Test-Path -LiteralPath $p -PathType Container) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] Unlock-Tree $_.FullName [\}] [\}] [\}] ; $pd = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if ($pd -and (Test-Path -LiteralPath $pd)) [\{] Unlock-Tree $pd; Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue [\}] ; $inst = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($inst -and (Test-Path -LiteralPath $inst)) [\{] Remove-Item -LiteralPath $inst -Recurse -Force -ErrorAction SilentlyContinue [\}] ; exit 0"'
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($p) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if (-not $it -or (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0)) [\{] return [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-18&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] Unlock-Tree $_.FullName [\}] [\}] [\}] ; $pd = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if ($pd -and ((Split-Path -Leaf $pd) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $pd)) [\{] Unlock-Tree $pd; Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue [\}] ; $inst = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($inst -and ((Split-Path -Leaf $inst) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $inst)) [\{] Remove-Item -LiteralPath $inst -Recurse -Force -ErrorAction SilentlyContinue [\}] ; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
