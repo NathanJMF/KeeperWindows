@@ -1998,6 +1998,13 @@ mod tests {
             env.get("HTTPS_PROXY").map(String::as_str),
             Some("socks5h://u:tok@127.0.0.1:49201")
         );
+        let unique_keys: std::collections::BTreeSet<String> =
+            env.keys().map(|k| k.to_ascii_uppercase()).collect();
+        assert_eq!(
+            unique_keys.len(),
+            env.len(),
+            "Windows child environment keys must be unique ignoring ASCII case"
+        );
         assert!(!env.values().any(|v| v.contains("super-secret-pw")));
 
         // Verify UTF-16 env block is case-insensitively sorted and double-NUL terminated.

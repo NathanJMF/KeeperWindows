@@ -549,10 +549,10 @@ impl CommandSandboxSpec {
                     let uri = socks_proxy_uri.ok_or_else(|| {
                         SandboxError::Proxy("missing SOCKS5 proxy URI for HTTPS_PROXY mode".into())
                     })?;
+                    // Windows environment variable names are case-insensitive; emitting duplicate
+                    // upper/lowercase spellings breaks .NET and PowerShell child-process startup.
                     env.insert("HTTPS_PROXY".into(), uri.to_owned());
-                    env.insert("https_proxy".into(), uri.to_owned());
                     env.insert("ALL_PROXY".into(), uri.to_owned());
-                    env.insert("all_proxy".into(), uri.to_owned());
                 }
                 NetworkTransportSpec::ProxyCommandNamedPipe { pipe_endpoint } => {
                     env.insert("KEEPER_PROXY_PIPE".into(), pipe_endpoint.clone());
