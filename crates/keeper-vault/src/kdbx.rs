@@ -3089,10 +3089,14 @@ fn publish_temp_file(
     {
         let _ = preserve_permissions;
         let temp_path = staged.into_temp_path();
+        // Stamp owner-only ACL and explicit TokenUser Owner SID on the staged temp file BEFORE
+        // replacing so (a) it never sits on disk with inherited parent DACLs and (b) under an
+        // elevated Administrator token (default TokenOwner = BUILTIN\Administrators), ReplaceFileW
+        // preserves both the target's DACL and the canonical user Owner SID.
+        windows_restrict_file_to_owner(temp_path.as_ref())?;
         if target_path.exists() {
             windows_replace_file(target_path, temp_path.as_ref())?;
         } else {
-            windows_restrict_file_to_owner(temp_path.as_ref())?;
             windows_move_file_replace(temp_path.as_ref(), target_path)?;
             windows_restrict_file_to_owner(target_path)?;
         }
