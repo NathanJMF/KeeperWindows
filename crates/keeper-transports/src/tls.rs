@@ -400,11 +400,32 @@ pub struct HttpResponseData {
     pub certificate_fingerprint: Option<String>,
 }
 
+/// Maximum error response body bytes read and scrubbed on non-2xx HTTPS responses.
+pub const MAX_HTTP_ERROR_BODY_BYTES: usize = 4096;
+
 /// Executes a single HTTPS request with pinned-leaf verification, strict timeout,
 /// decompression/size limits, and zero redirect following.
 pub async fn execute_pinned_https(
     spec: HttpRequestSpec,
     trust: &TlsTrustOptions,
+) -> Result<HttpResponseData, TransportError> {
+    execute_pinned_https_mode(spec, trust, false).await
+}
+
+/// Executes a single HTTPS request like [`execute_pinned_https`], but returns non-2xx
+/// responses (including 302/303 with `Location` header) as [`HttpResponseData`] without
+/// following redirects. Used by browser sign-in to inspect `302`/`303` `Location` headers.
+pub async fn execute_pinned_https_raw_status(
+    spec: HttpRequestSpec,
+    trust: &TlsTrustOptions,
+) -> Result<HttpResponseData, TransportError> {
+    execute_pinned_https_mode(spec, trust, true).await
+}
+
+async fn execute_pinned_https_mode(
+    spec: HttpRequestSpec,
+    trust: &TlsTrustOptions,
+    allow_non_2xx: bool,
 ) -> Result<HttpResponseData, TransportError> {
     let origin = Destination {
         scheme: Scheme::Https,
@@ -415,15 +436,19 @@ pub async fn execute_pinned_https(
     .url();
 
     let timeout_dur = spec.timeout_duration;
-    timeout(timeout_dur, execute_pinned_https_inner(spec, &origin, trust))
-        .await
-        .map_err(|_| TransportError::Timeout)?
+    timeout(
+        timeout_dur,
+        execute_pinned_https_inner(spec, &origin, trust, allow_non_2xx),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout)?
 }
 
 async fn execute_pinned_https_inner(
     spec: HttpRequestSpec,
     origin: &str,
     trust: &TlsTrustOptions,
+    allow_non_2xx: bool,
 ) -> Result<HttpResponseData, TransportError> {
     let (tls, presented_fp) = connect_tls_stream(
         origin,
@@ -499,12 +524,29 @@ async fn execute_pinned_https_inner(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // Never follow redirects (3xx) and reject non-2xx HTTP statuses.
-    if (300..400).contains(&status) || !(200..300).contains(&status) {
+    // Never follow redirects (3xx) and reject non-2xx HTTP statuses unless raw status mode is enabled.
+    if !allow_non_2xx && ((300..400).contains(&status) || !(200..300).contains(&status)) {
         if response.headers().contains_key(LOCATION) {
             tracing::debug!(status, "refusing to follow HTTPS redirect");
         }
-        return Err(TransportError::HttpStatus(status));
+        let err_raw = read_truncated_body(response.into_body(), MAX_HTTP_ERROR_BODY_BYTES).await;
+        let err_decoded = decompress_truncated_error_body(
+            &err_raw,
+            &content_encoding,
+            MAX_HTTP_ERROR_BODY_BYTES,
+        );
+        let text = String::from_utf8_lossy(&err_decoded);
+        let scrubbed = keeper_core::scrub::scrub_error_text(
+            &text,
+            std::iter::empty::<&str>(),
+            keeper_core::scrub::DEFAULT_SCRUB_MAX_LEN,
+        );
+        let body = if scrubbed.is_empty() {
+            None
+        } else {
+            Some(scrubbed)
+        };
+        return Err(TransportError::HttpStatus { status, body });
     }
 
     if spec.discard_body {
@@ -588,6 +630,60 @@ async fn read_bounded_body(
         }
     }
     Ok(out)
+}
+
+async fn read_truncated_body(mut body: Incoming, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < max_bytes {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                if let Some(chunk) = frame.data_ref() {
+                    let take = (max_bytes - out.len()).min(chunk.len());
+                    out.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn decompress_truncated_error_body(raw: &[u8], content_encoding: &str, max_bytes: usize) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let enc = content_encoding.trim();
+    if enc.is_empty() || enc == "identity" {
+        return raw[..raw.len().min(max_bytes)].to_vec();
+    }
+    if enc == "gzip" || enc == "x-gzip" {
+        let mut decoder = GzDecoder::new(BoundedSink::new(max_bytes));
+        let _ = decoder.write_all(raw);
+        let _ = decoder.flush();
+        let buf = std::mem::take(&mut decoder.sink_mut().buf);
+        if !buf.is_empty() {
+            return buf;
+        }
+    } else if enc == "deflate" {
+        let mut zlib_dec = ZlibDecoder::new(BoundedSink::new(max_bytes));
+        let _ = zlib_dec.write_all(raw);
+        let _ = zlib_dec.flush();
+        let buf = std::mem::take(&mut zlib_dec.sink_mut().buf);
+        if !buf.is_empty() {
+            return buf;
+        }
+        let mut raw_dec = DeflateDecoder::new(BoundedSink::new(max_bytes));
+        let _ = raw_dec.write_all(raw);
+        let _ = raw_dec.flush();
+        let buf2 = std::mem::take(&mut raw_dec.sink_mut().buf);
+        if !buf2.is_empty() {
+            return buf2;
+        }
+    }
+    Vec::new()
 }
 
 struct BoundedSink {

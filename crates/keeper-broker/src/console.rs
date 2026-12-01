@@ -1,14 +1,18 @@
 //! Interactive remote console coordinator (`console_open`, `console_view`, `console_input`,
-//! `console_wait`, `console_close`) backed by [`keeper_transports::contract::TransportBackend`] with bounded active slots,
-//! reuse permits, PNG size/signature validation, and automatic background session reaper.
+//! `console_close`) backed by [`keeper_transports::contract::TransportBackend`] with bounded active
+//! slots, reuse permits, PNG size/signature validation, and automatic background session reaper.
 
+use keeper_core::contracts::{ConsoleInputEvent, ConsoleOpenDescriptor, validate_console_inputs};
 use keeper_core::origin::Destination;
 use keeper_core::protocol::{CONSOLE_SECONDS, ErrorCode, MAX_CONSOLE_REUSE_MINUTES};
-use keeper_core::usage::{CredentialUse, UsageDescriptor};
-use keeper_policy::{Attribution, BeginActivity, FinishActivity, Grant, GrantStore, now_unix_secs};
+use keeper_core::usage::CredentialUse;
+use keeper_policy::{
+    Attribution, BeginActivity, FinishActivity, Grant, GrantStore, GuestAutoApprovalKey,
+    ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
+};
 use keeper_transports::contract::{
     ConsoleCloseRequest, ConsoleInputRequest, ConsoleOpenRequest, ConsoleViewRequest,
-    ConsoleWaitRequest, SecretMaterial,
+    SecretMaterial,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -36,7 +40,7 @@ const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ConsolePermitKey {
     token_id: Uuid,
-    generation: u64,
+    revocation_generation: u64,
     uid: i64,
     os_sid: Option<String>,
     vault_id: Uuid,
@@ -172,7 +176,6 @@ impl ConsoleAccess {
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         let env = self.scoped.parse_and_check_request(req_val, ctx).await?;
-        secrets_out.extend(env.secrets.clone());
 
         let _ = self.scoped.charge_rate_limit(
             &ctx.caller,
@@ -228,11 +231,13 @@ impl ConsoleAccess {
                     vault_id,
                     entry_id,
                     req_desc,
+                    req_val,
                     if has_reuse {
                         Some(reuse_minutes.unwrap_or(0))
                     } else {
                         None
                     },
+                    false,
                     ctx,
                     &env.attribution,
                     secrets_out,
@@ -282,20 +287,25 @@ impl ConsoleAccess {
                     self.scoped
                         .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
                 let console_id = req_uuid_field(env.obj, "console")?;
-                let events = env
+                let raw_events = env
                     .obj
                     .get("events")
                     .and_then(Value::as_array)
-                    .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "events must be a JSON array."))?
-                    .clone();
-                if events.is_empty() || events.len() > 64 {
-                    return Err(proto_err(
-                        ErrorCode::InvalidRequest,
-                        "events must contain between 1 and 64 input items.",
-                    )
-                    .into());
-                }
-                self.input_console(&grant, &ctx.caller, console_id, events)
+                    .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "events must be a JSON array."))?;
+                let parsed_events: Vec<ConsoleInputEvent> =
+                    serde_json::from_value(Value::Array(raw_events.clone())).map_err(|e| {
+                        proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!("Invalid console input event: {e}"),
+                        )
+                    })?;
+                validate_console_inputs(&parsed_events)
+                    .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+                let normalized_events: Vec<Value> = parsed_events
+                    .into_iter()
+                    .map(|ev| serde_json::to_value(ev).unwrap_or(Value::Null))
+                    .collect();
+                self.input_console(&grant, &ctx.caller, console_id, normalized_events)
                     .await
             }
             "console_close" => {
@@ -325,33 +335,28 @@ impl ConsoleAccess {
         vault_id: Uuid,
         entry_id: Uuid,
         descriptor: Value,
+        raw_req: &Value,
         reuse_minutes: Option<u64>,
+        approved_step: bool,
         ctx: &BrokerRequestContext,
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        let usage: UsageDescriptor = serde_json::from_value(descriptor.clone()).map_err(|e| {
-            proto_err(
-                ErrorCode::InvalidRequest,
-                format!("Invalid console descriptor: {e}"),
-            )
-        })?;
-        usage.validate()?;
-        let UsageDescriptor::HttpsResults {
-            ref origin,
-            ref certificate_sha256,
-            ..
-        } = usage
-        else {
-            return Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "console_open requires an https_results descriptor.",
-            )
-            .into());
-        };
-        let origin_url = Destination::parse_https_origin(origin)?.url();
-        let requested_pin = certificate_sha256.clone();
-        let needs_https_body = crate::scoped::usage_requests_https_body(&usage, false);
+        let parsed: ConsoleOpenDescriptor =
+            serde_json::from_value(descriptor.clone()).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid console descriptor: {e}"),
+                )
+            })?;
+        let validated = parsed
+            .validate()
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        let origin_url = Destination::parse_https_origin(&validated.origin)?.url();
+        let requested_pin = validated.certificate_sha256.clone();
+        let needs_https_body = true;
+        let normalized_descriptor = serde_json::to_value(&validated)
+            .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid console descriptor."))?;
 
         {
             let mut cs = self.state.lock();
@@ -365,7 +370,15 @@ impl ConsoleAccess {
             }
         }
 
-        let (reg_name, current_rev, mut pinned_certs, prompt_cert, expected_pins) = {
+        let (
+            reg_name,
+            current_rev,
+            mut pinned_certs,
+            prompt_cert,
+            expected_pins,
+            console_reuse_enabled,
+            console_first_auto,
+        ) = {
             let mut st = self.scoped.lock_state();
             if st.workspace.session(vault_id).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
@@ -385,7 +398,7 @@ impl ConsoleAccess {
             });
             if !allowed {
                 return Err(proto_err(
-                    ErrorCode::Declined,
+                    ErrorCode::Ineligible,
                     "Token does not approve console access for this entry/origin.",
                 )
                 .into());
@@ -443,7 +456,7 @@ impl ConsoleAccess {
                         fp,
                     );
                     expected = auto_pins;
-                    if auto_ok {
+                    if auto_ok || approved_step {
                         st.grants.trust_result_certificate(
                             grant.id,
                             grant.generation,
@@ -463,7 +476,27 @@ impl ConsoleAccess {
                     expected = pins;
                 }
             }
-            (reg_name, rev, pins_vec, need_cert_prompt, expected)
+
+            let reuse_enabled = st
+                .workspace
+                .guest_auto_approval_enabled(GuestAutoApprovalKey::ConsoleOpen);
+            let first_auto = reuse_enabled
+                && need_cert_prompt.is_none()
+                && !st.workspace.requires_review(ReviewActionKey::UseHttps)
+                && !st.workspace.requires_review(ReviewActionKey::ReadResults)
+                && st
+                    .workspace
+                    .scoped_auto_approval_enabled(ScopedAutoApprovalKey::GuestFirstUse);
+
+            (
+                reg_name,
+                rev,
+                pins_vec,
+                need_cert_prompt,
+                expected,
+                reuse_enabled,
+                first_auto,
+            )
         };
 
         if let Some(fp) = prompt_cert {
@@ -517,24 +550,30 @@ impl ConsoleAccess {
 
         let permit_key = ConsolePermitKey {
             token_id: grant.id,
-            generation: grant.generation,
+            revocation_generation: grant.revocation_generation,
             uid: ctx.caller.uid,
             os_sid: ctx.caller.os_sid.clone(),
             vault_id,
             entry_id,
             origin: origin_url.clone(),
         };
-        let mut reuse_expires_in: Option<i64> = {
+        let mut reuse_expires_in: Option<i64> = if console_reuse_enabled {
             let mut cs = self.state.lock();
             let _ = cs.collect_expired();
             let now = cs.now();
             cs.permits
                 .get(&permit_key)
                 .map(|p| p.expires_at.saturating_duration_since(now).as_secs() as i64)
+        } else {
+            None
         };
 
-        if reuse_expires_in.is_none() {
-            let req_mins = reuse_minutes.unwrap_or(0) as u32;
+        if !approved_step && !console_first_auto && reuse_expires_in.is_none() {
+            let req_mins = if console_reuse_enabled {
+                reuse_minutes.unwrap_or(0) as u32
+            } else {
+                0
+            };
             let approval_res = self
                 .scoped
                 .request_owner_approval(
@@ -563,20 +602,24 @@ impl ConsoleAccess {
                 );
                 return Err(err);
             }
-            if let Some(mins) = reuse_minutes {
-                let ttl_secs = (mins * 60) as i64;
-                let mut cs = self.state.lock();
-                if mins > 0 && cs.permits.len() < MAX_REUSABLE_CONSOLES {
-                    let now = cs.now();
-                    cs.permits.insert(
-                        permit_key,
-                        ConsolePermit {
-                            expires_at: now + Duration::from_secs(mins * 60),
-                        },
-                    );
+            if console_reuse_enabled {
+                if let Some(mins) = reuse_minutes {
+                    let ttl_secs = (mins * 60) as i64;
+                    let mut cs = self.state.lock();
+                    if mins > 0 && cs.permits.len() < MAX_REUSABLE_CONSOLES {
+                        let now = cs.now();
+                        cs.permits.insert(
+                            permit_key,
+                            ConsolePermit {
+                                expires_at: now + Duration::from_secs(mins * 60),
+                            },
+                        );
+                    }
+                    reuse_expires_in = Some(ttl_secs);
                 }
-                reuse_expires_in = Some(ttl_secs);
             }
+        } else if console_reuse_enabled && reuse_minutes.is_some() && reuse_expires_in.is_none() {
+            reuse_expires_in = Some((reuse_minutes.unwrap_or(0) * 60) as i64);
         }
 
         {
@@ -589,6 +632,7 @@ impl ConsoleAccess {
             .scoped
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
+        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
 
         let console_uuid = Uuid::new_v4();
         let console_uuid_str = uuid_str(console_uuid);
@@ -600,7 +644,7 @@ impl ConsoleAccess {
                 origin: origin_url,
                 certificate_sha256: requested_pin,
                 pinned_certificates: pinned_certs,
-                descriptor,
+                descriptor: normalized_descriptor,
                 reuse_minutes,
                 session_key: Some(tok_str),
                 secret,
@@ -766,32 +810,6 @@ impl ConsoleAccess {
             "height": height,
             "png_base64": b64,
             "scale": scale,
-        }))
-    }
-
-    /// Waits on console framebuffer changes using [`keeper_transports::contract::TransportBackend::console_wait`].
-    pub async fn console_wait(
-        &self,
-        grant: &Grant,
-        caller: &CallerIdentity,
-        console_id: Uuid,
-        timeout_secs: u64,
-    ) -> BrokerResult<Value> {
-        let sess = self.lookup_owned_console(grant, caller, console_id)?;
-        let resp = self
-            .scoped
-            .transport_backend()
-            .console_wait(ConsoleWaitRequest {
-                console_id: sess.transport_id,
-                timeout_secs: timeout_secs.clamp(1, keeper_core::protocol::MAX_WAIT_SECONDS),
-            })
-            .await?;
-        let width = resp.width.clamp(1, 2048);
-        let height = resp.height.clamp(1, 1536);
-        Ok(json!({
-            "width": width,
-            "height": height,
-            "changed": resp.changed.unwrap_or(false),
         }))
     }
 

@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use keeper_core::json_guard::{parse_strict_json_bytes, validate_json_value, RESULT_MAX_DEPTH};
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::UPLOAD_LIMIT;
-use keeper_core::scrub::forbidden_variants;
+use keeper_core::scrub::{forbidden_variants, scrub_error_text, DEFAULT_SCRUB_MAX_LEN};
 use keeper_core::usage::{
     HttpMethod, HttpsAuth, ResultProjection, ResultsLogin, ResultsRequest, HTTPS_BODY_LIMIT,
     MAX_RESULT_COLUMNS,
@@ -51,6 +51,7 @@ const FORBIDDEN_RESULT_HEADERS: &[&str] = &[
 #[derive(Debug, Clone)]
 struct CachedSession {
     captured: BTreeMap<String, Zeroizing<String>>,
+    login_private: Vec<Zeroizing<String>>,
     expires_at: Instant,
     last_used_seq: u64,
 }
@@ -78,6 +79,8 @@ impl Default for SessionLoginCache {
     }
 }
 
+type CachedLoginPair = (BTreeMap<String, Zeroizing<String>>, Vec<Zeroizing<String>>);
+
 impl SessionLoginCache {
     /// Creates a [`SessionLoginCache`] with fixed non-sliding `ttl` and bounded `max_entries`.
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
@@ -90,6 +93,10 @@ impl SessionLoginCache {
 
     /// Looks up valid non-expired captured session tokens for `cache_key`.
     pub fn get(&self, cache_key: &str) -> Option<BTreeMap<String, Zeroizing<String>>> {
+        self.get_with_private(cache_key).map(|(c, _)| c)
+    }
+
+    pub(crate) fn get_with_private(&self, cache_key: &str) -> Option<CachedLoginPair> {
         let now = Instant::now();
         let mut guard = self.inner.lock();
         guard.entries.retain(|_, v| v.expires_at > now);
@@ -97,13 +104,22 @@ impl SessionLoginCache {
         let seq = guard.seq;
         if let Some(entry) = guard.entries.get_mut(cache_key) {
             entry.last_used_seq = seq;
-            return Some(entry.captured.clone());
+            return Some((entry.captured.clone(), entry.login_private.clone()));
         }
         None
     }
 
     /// Inserts or refreshes captured session tokens under `cache_key`, evicting LRU if full.
     pub fn insert(&self, cache_key: String, captured: BTreeMap<String, Zeroizing<String>>) {
+        self.insert_with_private(cache_key, captured, Vec::new());
+    }
+
+    pub(crate) fn insert_with_private(
+        &self,
+        cache_key: String,
+        captured: BTreeMap<String, Zeroizing<String>>,
+        login_private: Vec<Zeroizing<String>>,
+    ) {
         let now = Instant::now();
         let mut guard = self.inner.lock();
         guard.entries.retain(|_, v| v.expires_at > now);
@@ -123,6 +139,7 @@ impl SessionLoginCache {
             cache_key,
             CachedSession {
                 captured,
+                login_private,
                 expires_at: now + self.ttl,
                 last_used_seq: seq,
             },
@@ -208,36 +225,40 @@ pub(crate) async fn execute_https_results_internal(
     });
 
     let mut used_cache = false;
-    let mut captured: BTreeMap<String, Zeroizing<String>> =
-        if let Some(ref key) = cache_id {
-            if let Some(hit) = cache.get(key) {
-                used_cache = true;
-                hit
-            } else {
-                let fresh = perform_login_if_needed(
-                    &dest_origin,
-                    expected_pin.as_deref(),
-                    parsed_desc.login.as_ref(),
-                    &request.secret,
-                    trust,
-                )
-                .await?;
-                if let Some(ref creds) = fresh {
-                    cache.insert(key.clone(), creds.clone());
-                }
-                fresh.unwrap_or_default()
-            }
+    let (mut captured, mut login_private): (
+        BTreeMap<String, Zeroizing<String>>,
+        Vec<Zeroizing<String>>,
+    ) = if let Some(ref key) = cache_id {
+        if let Some(hit) = cache.get_with_private(key) {
+            used_cache = true;
+            hit
         } else {
-            perform_login_if_needed(
+            let fresh = perform_login_if_needed(
                 &dest_origin,
                 expected_pin.as_deref(),
                 parsed_desc.login.as_ref(),
                 &request.secret,
                 trust,
+                extra_forbidden,
             )
-            .await?
-            .unwrap_or_default()
-        };
+            .await?;
+            if let Some((ref creds, ref privs)) = fresh {
+                cache.insert_with_private(key.clone(), creds.clone(), privs.clone());
+            }
+            fresh.unwrap_or_default()
+        }
+    } else {
+        perform_login_if_needed(
+            &dest_origin,
+            expected_pin.as_deref(),
+            parsed_desc.login.as_ref(),
+            &request.secret,
+            trust,
+            extra_forbidden,
+        )
+        .await?
+        .unwrap_or_default()
+    };
 
     let spec = build_resource_request_spec(
         &dest_origin,
@@ -251,24 +272,29 @@ pub(crate) async fn execute_https_results_internal(
 
     let resp = match execute_pinned_https(spec, trust).await {
         Ok(resp) => resp,
-        Err(TransportError::HttpStatus(code @ (401 | 403))) if used_cache => {
+        Err(TransportError::HttpStatus {
+            status: code @ (401 | 403),
+            body: err_body,
+        }) if used_cache => {
             if let Some(ref key) = cache_id {
                 cache.remove(key);
             }
             // Refresh expired session once and retry if safe (or re-issued auth).
-            if let Some(fresh) = perform_login_if_needed(
+            if let Some((fresh, fresh_priv)) = perform_login_if_needed(
                 &dest_origin,
                 expected_pin.as_deref(),
                 parsed_desc.login.as_ref(),
                 &request.secret,
                 trust,
+                extra_forbidden,
             )
             .await?
             {
                 if let Some(ref key) = cache_id {
-                    cache.insert(key.clone(), fresh.clone());
+                    cache.insert_with_private(key.clone(), fresh.clone(), fresh_priv.clone());
                 }
                 captured = fresh;
+                login_private = fresh_priv;
                 let retry_spec = build_resource_request_spec(
                     &dest_origin,
                     expected_pin,
@@ -278,14 +304,85 @@ pub(crate) async fn execute_https_results_internal(
                     &request.secret,
                     &captured,
                 )?;
-                execute_pinned_https(retry_spec, trust).await?
+                match execute_pinned_https(retry_spec, trust).await {
+                    Ok(r) => r,
+                    Err(TransportError::HttpStatus { status, body }) => {
+                        let all_extra: Vec<Zeroizing<String>> = extra_forbidden
+                            .iter()
+                            .chain(login_private.iter())
+                            .cloned()
+                            .collect();
+                        let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+                        let scrubbed = body
+                            .as_deref()
+                            .map(|b| {
+                                scrub_error_text(
+                                    b,
+                                    forbidden.iter().map(|z| z.as_str()),
+                                    DEFAULT_SCRUB_MAX_LEN,
+                                )
+                            })
+                            .filter(|s| !s.is_empty());
+                        return Err(TransportError::HttpStatus {
+                            status,
+                            body: scrubbed,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
-                return Err(TransportError::HttpStatus(code));
+                let all_extra: Vec<Zeroizing<String>> = extra_forbidden
+                    .iter()
+                    .chain(login_private.iter())
+                    .cloned()
+                    .collect();
+                let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+                let scrubbed = err_body
+                    .as_deref()
+                    .map(|b| {
+                        scrub_error_text(
+                            b,
+                            forbidden.iter().map(|z| z.as_str()),
+                            DEFAULT_SCRUB_MAX_LEN,
+                        )
+                    })
+                    .filter(|s| !s.is_empty());
+                return Err(TransportError::HttpStatus {
+                    status: code,
+                    body: scrubbed,
+                });
             }
+        }
+        Err(TransportError::HttpStatus { status, body }) => {
+            let all_extra: Vec<Zeroizing<String>> = extra_forbidden
+                .iter()
+                .chain(login_private.iter())
+                .cloned()
+                .collect();
+            let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+            let scrubbed = body
+                .as_deref()
+                .map(|b| {
+                    scrub_error_text(
+                        b,
+                        forbidden.iter().map(|z| z.as_str()),
+                        DEFAULT_SCRUB_MAX_LEN,
+                    )
+                })
+                .filter(|s| !s.is_empty());
+            return Err(TransportError::HttpStatus {
+                status,
+                body: scrubbed,
+            });
         }
         Err(err) => return Err(err),
     };
 
+    let all_extra: Vec<Zeroizing<String>> = extra_forbidden
+        .iter()
+        .chain(login_private.iter())
+        .cloned()
+        .collect();
     let payload = build_projected_payload(
         resp.status,
         &resp.headers,
@@ -293,7 +390,7 @@ pub(crate) async fn execute_https_results_internal(
         parsed_desc.result.as_ref(),
         &request.secret,
         &captured,
-        extra_forbidden,
+        &all_extra,
     )?;
 
     Ok(HttpsResultResponse {
@@ -374,7 +471,7 @@ fn resolve_combined_pin(
     pinned_certificates: &[(String, String)],
 ) -> Result<Option<String>, TransportError> {
     let merged_explicit = match (req_pin, desc_pin) {
-        (Some(a), Some(b)) if a.trim().to_ascii_lowercase() != b.trim().to_ascii_lowercase() => {
+        (Some(a), Some(b)) if !a.trim().eq_ignore_ascii_case(b.trim()) => {
             return Err(TransportError::InvalidUsage(
                 "conflicting certificate_sha256 pins between request and descriptor".to_string(),
             ));
@@ -509,7 +606,8 @@ async fn perform_login_if_needed(
     login: Option<&ResultsLogin>,
     secret: &SecretMaterial,
     trust: &TlsTrustOptions,
-) -> Result<Option<BTreeMap<String, Zeroizing<String>>>, TransportError> {
+    extra_forbidden: &[Zeroizing<String>],
+) -> Result<Option<(BTreeMap<String, Zeroizing<String>>, Vec<Zeroizing<String>>)>, TransportError> {
     let Some(login) = login else {
         return Ok(None);
     };
@@ -579,16 +677,40 @@ async fn perform_login_if_needed(
         discard_body: false,
     };
 
-    let resp = execute_pinned_https(spec, trust).await?;
+    let resp = match execute_pinned_https(spec, trust).await {
+        Ok(r) => r,
+        Err(TransportError::HttpStatus { status, body }) => {
+            let forbidden = build_forbidden_set(secret, &empty_cap, extra_forbidden);
+            let scrubbed = body
+                .as_deref()
+                .map(|b| {
+                    scrub_error_text(
+                        b,
+                        forbidden.iter().map(|z| z.as_str()),
+                        DEFAULT_SCRUB_MAX_LEN,
+                    )
+                })
+                .filter(|s| !s.is_empty());
+            return Err(TransportError::HttpStatus {
+                status,
+                body: scrubbed,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let mut login_private: Vec<Zeroizing<String>> = Vec::new();
+    harvest_private_response_headers(&resp.headers, &resp.set_cookies, &mut login_private)?;
 
     let mut json_parsed: Option<Value> = None;
     let mut captured = BTreeMap::new();
     for (cap_name, target) in &login.capture {
         let extracted = if let Some(hdr_name) = target.strip_prefix("header:") {
             let key = hdr_name.trim().to_ascii_lowercase();
-            resp.headers.get(&key).cloned().ok_or_else(|| {
-                TransportError::AuthFailed
-            })?
+            resp.headers
+                .get(&key)
+                .cloned()
+                .ok_or(TransportError::AuthFailed)?
         } else if let Some(cookie_name) = target.strip_prefix("cookie:") {
             extract_cookie_value(&resp.set_cookies, cookie_name.trim())
                 .ok_or(TransportError::AuthFailed)?
@@ -614,7 +736,150 @@ async fn perform_login_if_needed(
         captured.insert(cap_name.clone(), Zeroizing::new(extracted));
     }
 
-    Ok(Some(captured))
+    // Harvest private strings from the login JSON response body into forbidden set
+    // (matching Linux `result_delivery.py:_private_strings`).
+    if json_parsed.is_none() && !resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+        if let Ok(val) = parse_strict_json_bytes(&resp.body, RESULT_MAX_DEPTH) {
+            json_parsed = Some(val);
+        }
+    }
+    if let Some(ref doc) = json_parsed {
+        harvest_private_json_strings(doc, &mut login_private)?;
+    }
+
+    Ok(Some((captured, login_private)))
+}
+
+fn harvest_private_response_headers(
+    headers: &BTreeMap<String, String>,
+    set_cookies: &[String],
+    out: &mut Vec<Zeroizing<String>>,
+) -> Result<(), TransportError> {
+    let mut count = 0usize;
+    let mut total_size = 0usize;
+    for sc in set_cookies {
+        count += 1;
+        total_size += sc.len();
+        if count > 16 || total_size > 16_384 {
+            return Err(TransportError::TooLarge);
+        }
+        if let Some(pair) = sc.split(';').next() {
+            if let Some((_, val)) = pair.split_once('=') {
+                let trimmed = val.trim();
+                if trimmed.len() >= 12 {
+                    out.push(Zeroizing::new(trimmed.to_owned()));
+                }
+            }
+        }
+    }
+    for key in ["authorization", "proxy-authenticate", "www-authenticate"] {
+        if let Some(val) = headers.get(key) {
+            count += 1;
+            total_size += val.len();
+            if count > 16 || total_size > 16_384 {
+                return Err(TransportError::TooLarge);
+            }
+            if val.len() >= 8 {
+                out.push(Zeroizing::new(val.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_private_login_key(key: Option<&str>) -> bool {
+    let Some(k) = key else {
+        return false;
+    };
+    let normalized: String = k
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    const PRIVATE_TOKENS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "ticket",
+        "cookie",
+        "csrf",
+        "auth",
+        "key",
+        "session",
+        "credential",
+        "bearer",
+        "jwt",
+        "otp",
+        "totp",
+        "pin",
+    ];
+    PRIVATE_TOKENS.iter().any(|tok| normalized.contains(tok))
+}
+
+fn is_login_secret_candidate(value: &str, key: Option<&str>) -> bool {
+    if is_private_login_key(key) {
+        return true;
+    }
+    if value.len() < 8 {
+        return false;
+    }
+    let lowered = value.trim().to_ascii_lowercase();
+    if matches!(
+        lowered.as_str(),
+        "ok" | "true" | "false" | "null" | "none" | "success" | "succeeded" | "active" | "pending"
+    ) {
+        return false;
+    }
+    if lowered
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return false;
+    }
+    true
+}
+
+fn harvest_private_json_strings(
+    doc: &Value,
+    out: &mut Vec<Zeroizing<String>>,
+) -> Result<(), TransportError> {
+    fn visit(
+        val: &Value,
+        key: Option<&str>,
+        out: &mut Vec<Zeroizing<String>>,
+        total: &mut usize,
+    ) -> Result<(), TransportError> {
+        match val {
+            Value::String(s) if !s.is_empty() => {
+                if !is_login_secret_candidate(s, key) {
+                    return Ok(());
+                }
+                if s.len() > 4096 || out.len() >= 128 {
+                    return Err(TransportError::TooLarge);
+                }
+                *total = total.saturating_add(s.len());
+                if *total > 65_536 {
+                    return Err(TransportError::TooLarge);
+                }
+                out.push(Zeroizing::new(s.clone()));
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    visit(v, Some(k.as_str()), out, total)?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, key, out, total)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut total = 0usize;
+    visit(doc, None, out, &mut total)
 }
 
 fn extract_cookie_value(set_cookies: &[String], target_name: &str) -> Option<String> {
@@ -1001,10 +1266,11 @@ fn build_projected_payload(
         None
     };
 
-    if status == 204 || (body.is_empty() && projection.is_none()) {
+    if status == 204 || body.iter().all(|b| b.is_ascii_whitespace()) {
         let mut obj = Map::new();
-        obj.insert("outcome".to_string(), Value::String("acknowledged".to_string()));
+        obj.insert("outcome".to_string(), Value::String("succeeded".to_string()));
         obj.insert("http_status".to_string(), json!(status));
+        obj.insert("data".to_string(), Value::Array(Vec::new()));
         if let Some(hdrs) = exported_headers {
             obj.insert("headers".to_string(), Value::Object(hdrs));
         }
@@ -1075,7 +1341,9 @@ fn project_json_result(doc: &Value, proj: &ResultProjection) -> Result<Value, Tr
             ));
         }
         return match target {
-            Value::Object(_) => Ok(Value::Object(project_object_columns(target, cols)?)),
+            Value::Object(_) => Ok(Value::Array(vec![Value::Object(project_object_columns(
+                target, cols,
+            )?)])),
             Value::Array(items) => {
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
@@ -1096,21 +1364,14 @@ fn project_json_result(doc: &Value, proj: &ResultProjection) -> Result<Value, Tr
     }
 
     if let Some(scalar_col) = &proj.scalar {
-        let val = match target {
-            Value::Object(_) => extract_dotted_field(target, scalar_col).unwrap_or(Value::Null),
-            scalar if scalar_col.is_empty() => scalar.clone(),
-            _ => {
-                return Err(TransportError::Unavailable(
-                    "result.scalar projection requires a JSON object".to_string(),
-                ));
-            }
-        };
-        if !is_json_scalar(&val) {
+        if !is_json_scalar(target) {
             return Err(TransportError::Unavailable(
-                "result.scalar field resolved to non-scalar JSON value".to_string(),
+                "result.scalar target resolved to non-scalar JSON value".to_string(),
             ));
         }
-        return Ok(val);
+        let mut row = Map::new();
+        row.insert(scalar_col.clone(), target.clone());
+        return Ok(Value::Array(vec![Value::Object(row)]));
     }
 
     if is_json_scalar(target) {

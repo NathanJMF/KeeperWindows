@@ -95,9 +95,7 @@ pub struct DiscoveryResponse {
 }
 
 fn casefold(text: &str) -> String {
-    text.replace('ß', "ss")
-        .replace('ẞ', "ss")
-        .to_lowercase()
+    text.replace(['ß', 'ẞ'], "ss").to_lowercase()
 }
 
 /// Persistent pre-grant vault catalog backed by `discovery.json` (`discovery.py:DiscoveryCatalog`).

@@ -250,7 +250,9 @@ pub fn require_mouse_decisions(
     }
 
     if guard.decided_ids.contains(request_id) {
-        return Err(ReviewSecurityError::DuplicateRequestId(request_id.to_string()));
+        return Err(ReviewSecurityError::DuplicateRequestId(
+            request_id.to_string(),
+        ));
     }
 
     let active = guard
@@ -376,7 +378,9 @@ mod tests {
             require_mouse_decisions(&mut guard, &valid_mouse_input("req-100", "approve"), 2_100);
         assert_eq!(
             replay,
-            Err(ReviewSecurityError::DuplicateRequestId("req-100".to_string()))
+            Err(ReviewSecurityError::DuplicateRequestId(
+                "req-100".to_string()
+            ))
         );
     }
 
@@ -427,7 +431,9 @@ mod tests {
         keyboard_type.pointer_type = "keyboard".to_string();
         assert_eq!(
             require_mouse_decisions(&mut guard, &keyboard_type, 1_100),
-            Err(ReviewSecurityError::NonPointerOrigin("keyboard".to_string()))
+            Err(ReviewSecurityError::NonPointerOrigin(
+                "keyboard".to_string()
+            ))
         );
 
         let mut right_click = valid_mouse_input("req-3", "approve");
@@ -475,13 +481,28 @@ mod tests {
 
     #[test]
     fn navigation_allowlist_blocks_external_urls_and_script_schemes() {
-        assert!(is_allowed_navigation_url("tauri://localhost/index.html", false));
-        assert!(is_allowed_navigation_url("https://tauri.localhost/index.html?mode=review", false));
-        assert!(is_allowed_navigation_url("http://localhost:1420/index.html", true));
-        assert!(!is_allowed_navigation_url("http://localhost:1420/index.html", false));
+        assert!(is_allowed_navigation_url(
+            "tauri://localhost/index.html",
+            false
+        ));
+        assert!(is_allowed_navigation_url(
+            "https://tauri.localhost/index.html?mode=review",
+            false
+        ));
+        assert!(is_allowed_navigation_url(
+            "http://localhost:1420/index.html",
+            true
+        ));
+        assert!(!is_allowed_navigation_url(
+            "http://localhost:1420/index.html",
+            false
+        ));
         assert!(!is_allowed_navigation_url("https://example.com", true));
         assert!(!is_allowed_navigation_url("javascript:alert(1)", true));
-        assert!(!is_allowed_navigation_url("file:///C:/Windows/win.ini", true));
+        assert!(!is_allowed_navigation_url(
+            "file:///C:/Windows/win.ini",
+            true
+        ));
         assert!(!is_allowed_navigation_url("data:text/html,<script>", true));
     }
 }

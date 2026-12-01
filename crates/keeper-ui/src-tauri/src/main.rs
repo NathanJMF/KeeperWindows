@@ -16,10 +16,10 @@ use std::time::Duration;
 use keeper_ui::{
     is_allowed_navigation_url, spawn_session_lock_watcher, start_broker_server,
     start_mcp_connect_bridge, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
-    ClipboardCopyReceipt, EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode,
-    LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService, PendingReviewItem,
-    ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer, RunningMcpRunner,
-    SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, EntryDetail, EntryRow, GrantRow,
+    GrantStatus, GroupNode, LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService,
+    PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer,
+    RunningMcpRunner, SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
 };
 use parking_lot::Mutex;
 use tauri::{
@@ -199,18 +199,30 @@ async fn unlock_vault(
 }
 
 #[tauri::command]
-async fn lock_vault(
-    state: State<'_, AppState>,
-    vault_id: String,
-) -> Result<VaultSummary, String> {
+async fn lock_vault(state: State<'_, AppState>, vault_id: String) -> Result<VaultSummary, String> {
     state.service.lock_vault(&vault_id).await.map_err(map_err)
 }
 
 #[tauri::command]
-async fn lock_all_vaults(
+async fn forget_saved_password(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+    vault_id: String,
+) -> Result<VaultSummary, String> {
+    let summary = state
+        .service
+        .forget_saved_password(&vault_id)
+        .await
+        .map_err(map_err)?;
+    if let Ok(status) = state.service.get_status().await {
+        sync_tray_from_status(&app, &state, &status);
+    }
+    let _ = app.emit("workspace:refresh", &());
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn lock_all_vaults(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.service.lock_all_vaults().await.map_err(map_err)?;
     if let Ok(status) = state.service.get_status().await {
         sync_tray_from_status(&app, &state, &status);
@@ -391,7 +403,11 @@ async fn set_agent_paused(
     state: State<'_, AppState>,
     paused: bool,
 ) -> Result<AgentStatusDto, String> {
-    let status = state.service.set_agent_paused(paused).await.map_err(map_err)?;
+    let status = state
+        .service
+        .set_agent_paused(paused)
+        .await
+        .map_err(map_err)?;
     sync_tray_from_status(&app, &state, &status);
     Ok(status)
 }
@@ -516,10 +532,7 @@ async fn submit_review_decision(
 }
 
 #[tauri::command]
-async fn close_review_modal(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn close_review_modal(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.service.close_review_modal().await.map_err(map_err)?;
     if let Some(review_win) = app.get_webview_window("review") {
         let _ = review_win.hide();
@@ -538,11 +551,30 @@ async fn update_settings(
     state: State<'_, AppState>,
     patch: SettingsUpdateDto,
 ) -> Result<AccessSettingsDto, String> {
-    let updated = state.service.update_settings(patch).await.map_err(map_err)?;
+    let updated = state
+        .service
+        .update_settings(patch)
+        .await
+        .map_err(map_err)?;
     if let Ok(status) = state.service.get_status().await {
         sync_tray_from_status(&app, &state, &status);
     }
     Ok(updated)
+}
+
+#[tauri::command]
+async fn install_client_integration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<ClientIntegrationInstallResult, String> {
+    let result = state
+        .service
+        .install_client_integration(&client_id)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(result)
 }
 
 #[tauri::command]
@@ -625,7 +657,8 @@ fn prewarm_review_window(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let status_item = MenuItem::with_id(app, "status", "Status: Initializing…", false, None::<&str>)?;
+    let status_item =
+        MenuItem::with_id(app, "status", "Status: Initializing…", false, None::<&str>)?;
     let open_item = MenuItem::with_id(app, "open", "Open Keeper", true, None::<&str>)?;
     let pause_item = MenuItem::with_id(
         app,
@@ -640,7 +673,14 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
-        &[&status_item, &sep1, &open_item, &pause_item, &sep2, &quit_item],
+        &[
+            &status_item,
+            &sep1,
+            &open_item,
+            &pause_item,
+            &sep2,
+            &quit_item,
+        ],
     )?;
 
     {
@@ -662,7 +702,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<AppState>();
                     if let Ok(current) = state.service.get_status().await {
-                        if let Ok(next) = state.service.set_agent_paused(!current.agent_paused).await {
+                        if let Ok(next) =
+                            state.service.set_agent_paused(!current.agent_paused).await
+                        {
                             sync_tray_from_status(&app_handle, &state, &next);
                         }
                     }
@@ -710,6 +752,28 @@ async fn shutdown_backend(app: &AppHandle) {
     }
 }
 
+fn next_popup_review_id(
+    review_ids: &[String],
+    seen_reviews: &mut HashSet<String>,
+    popups_enabled: bool,
+    desktop_locked: bool,
+    modal_active: bool,
+) -> Option<String> {
+    if !popups_enabled {
+        for id in review_ids {
+            seen_reviews.insert(id.clone());
+        }
+        return None;
+    }
+    if desktop_locked || modal_active {
+        return None;
+    }
+    review_ids
+        .iter()
+        .find(|id| !seen_reviews.contains(*id))
+        .cloned()
+}
+
 fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
@@ -733,8 +797,13 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
             let Ok(status) = state.service.get_status().await else {
                 continue;
             };
-            let Ok(reviews) = state.service.list_pending_reviews().await else {
-                continue;
+            let reviews = if status.pending_count == 0 {
+                Vec::new()
+            } else {
+                let Ok(items) = state.service.list_pending_reviews().await else {
+                    continue;
+                };
+                items
             };
             let review_ids: Vec<String> = reviews.iter().map(|r| r.request_id.clone()).collect();
             let current_ids: HashSet<String> = review_ids.iter().cloned().collect();
@@ -755,32 +824,56 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
                 last_snapshot = Some(snapshot);
             }
 
-            let popups_enabled = state
-                .service
-                .get_settings()
-                .await
-                .map(|s| s.request_popups)
-                .unwrap_or(false);
-            if popups_enabled {
-                let mut popped_one = false;
-                for review in &reviews {
-                    if seen_reviews.insert(review.request_id.clone()) && !popped_one {
-                        if let Ok(opened) =
-                            state.service.open_review_modal(&review.request_id).await
-                        {
-                            push_review_window(&app, &opened);
-                            popped_one = true;
-                        }
-                    }
-                }
-            } else {
-                for review in &reviews {
-                    seen_reviews.insert(review.request_id.clone());
+            let popups_enabled = state.service.request_popups_enabled();
+            let modal_active = state.service.has_active_review_modal();
+            if let Some(request_id) = next_popup_review_id(
+                &review_ids,
+                &mut seen_reviews,
+                popups_enabled,
+                status.desktop_locked,
+                modal_active,
+            ) {
+                if let Ok(opened) = state.service.open_review_modal(&request_id).await {
+                    seen_reviews.insert(request_id);
+                    push_review_window(&app, &opened);
                 }
             }
         }
     });
     stop_tx
+}
+
+fn report_fatal_startup_error(title: &str, detail: &str) {
+    tracing::error!("{title}: {detail}");
+    eprintln!("{title}: {detail}");
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                hwnd: *mut c_void,
+                text: *const u16,
+                caption: *const u16,
+                utype: u32,
+            ) -> i32;
+        }
+
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let detail_w: Vec<u16> = detail.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                detail_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }
 
 fn main() {
@@ -799,16 +892,24 @@ fn main() {
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
             }
-            let live = Arc::new(
-                LiveWorkspaceService::open(config)
-                    .expect("failed to initialize live Keeper workspace"),
-            );
+            let live = match LiveWorkspaceService::open(config) {
+                Ok(svc) => Arc::new(svc),
+                Err(err) => {
+                    report_fatal_startup_error(
+                        "Keeper Failed to Start",
+                        &format!(
+                            "Keeper could not initialize its local workspace:\n\n{err}\n\nCheck permissions on your local Keeper data folder and try again."
+                        ),
+                    );
+                    std::process::exit(1);
+                }
+            };
             let svc: Arc<dyn WorkspaceService> = live.clone();
             (svc, Some(live))
         };
     let app_state = AppState::new(service, live_service);
 
-    let app = tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
@@ -897,6 +998,7 @@ fn main() {
             copy_entry_totp,
             unlock_vault,
             lock_vault,
+            forget_saved_password,
             lock_all_vaults,
             unlock_all_vaults,
             add_vault,
@@ -915,14 +1017,78 @@ fn main() {
             close_review_modal,
             get_settings,
             update_settings,
+            install_client_integration,
             set_desktop_locked,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Keeper Tauri desktop application");
+    {
+        Ok(app) => app,
+        Err(err) => {
+            report_fatal_startup_error(
+                "Keeper Desktop Initialization Error",
+                &format!("Keeper could not initialize its desktop runtime (WebView2):\n\n{err}"),
+            );
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             tauri::async_runtime::block_on(shutdown_backend(app_handle));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poller_queues_simultaneous_reviews_and_respects_active_modal_and_lock() {
+        let mut seen = HashSet::new();
+        let reviews = vec!["usage:1".to_owned(), "usage:2".to_owned()];
+
+        // Desktop locked: never pops and never drops reviews into `seen`.
+        assert_eq!(
+            next_popup_review_id(&reviews, &mut seen, true, true, false),
+            None
+        );
+        assert!(seen.is_empty());
+
+        // Unlocked and no active modal: pops ONLY the first review.
+        let first = next_popup_review_id(&reviews, &mut seen, true, false, false);
+        assert_eq!(first.as_deref(), Some("usage:1"));
+        // Caller marks seen only after opening modal succeeds.
+        seen.insert(first.unwrap());
+
+        // While first modal is active: second review must NOT clobber it and must NOT be dropped.
+        assert_eq!(
+            next_popup_review_id(&reviews, &mut seen, true, false, true),
+            None
+        );
+        assert!(!seen.contains("usage:2"));
+
+        // Once first modal closes: second simultaneous review pops immediately!
+        let second = next_popup_review_id(&reviews, &mut seen, true, false, false);
+        assert_eq!(second.as_deref(), Some("usage:2"));
+        seen.insert(second.unwrap());
+
+        // Nothing left unseen.
+        assert_eq!(
+            next_popup_review_id(&reviews, &mut seen, true, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn poller_marks_reviews_seen_when_popups_disabled() {
+        let mut seen = HashSet::new();
+        let reviews = vec!["grant:1".to_owned(), "grant:2".to_owned()];
+        assert_eq!(
+            next_popup_review_id(&reviews, &mut seen, false, false, false),
+            None
+        );
+        assert!(seen.contains("grant:1"));
+        assert!(seen.contains("grant:2"));
+    }
 }

@@ -5,10 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::ErrorCode;
 use keeper_core::usage::{
     validate_credential_permissions, CredentialUse, EditOperation, EditRequest, MAX_ORIGINS,
 };
+use keeper_core::ScopedAutoApprovalKey;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -189,6 +191,91 @@ impl Item {
             && self.action.is_none()
             && self.edits.is_empty()
             && self.uses.is_empty()
+        {
+            return Err(PolicyError::Validation(
+                "Grant item must request at least one permission.".to_owned(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Validates an incoming incremental `mode: "add"` item before merging with an existing grant's
+    /// scope. Defers companion-use invariants (such as `https_body` requiring `https`/`https_results`
+    /// and `ssh_sudo` requiring `ssh_exec`) and missing-origins checks until after merge so adding
+    /// `https_body` or `ssh_sudo` onto an existing entry grant succeeds seamlessly.
+    pub fn validated_for_add(mut self) -> PolicyResult<Self> {
+        let target_count = usize::from(self.entry.is_some())
+            + usize::from(self.label.is_some())
+            + usize::from(self.group.is_some());
+        if target_count != 1 {
+            return Err(PolicyError::Validation(
+                "Grant item must target exactly one of entry, label, or group.".to_owned(),
+            ));
+        }
+        if self.vault.is_none() && (self.entry.is_some() || self.group.is_some()) {
+            return Err(PolicyError::Validation(
+                "Entry or group target requires a vault UUID.".to_owned(),
+            ));
+        }
+        if let Some(ref lbl) = self.label {
+            validate_label(lbl, 160)?;
+        }
+        if let Some(ref act) = self.action {
+            validate_action_id(act)?;
+        }
+        if (self.username || self.url || self.notes) && !self.metadata {
+            return Err(PolicyError::Validation(
+                "Optional entry metadata fields require metadata permission.".to_owned(),
+            ));
+        }
+        if self.group.is_some() && (self.metadata || self.action.is_some()) {
+            return Err(PolicyError::Validation(
+                "Group items cannot hold entry metadata or action permissions.".to_owned(),
+            ));
+        }
+        self.edits = validate_edit_list(&self.edits, self.group.is_some())?;
+
+        let mut use_set = BTreeSet::new();
+        for u in &self.uses {
+            if !use_set.insert(*u) {
+                return Err(PolicyError::Validation(
+                    "duplicate credential use in grant item".to_owned(),
+                ));
+            }
+        }
+        if self.group.is_some() && (!use_set.is_empty() || !self.origins.is_empty()) {
+            return Err(PolicyError::Validation(
+                "Credential use permissions belong to individual entries.".to_owned(),
+            ));
+        }
+        if self.origins.len() > MAX_ORIGINS {
+            return Err(PolicyError::Validation(
+                "Choose at most 16 approved destinations.".to_owned(),
+            ));
+        }
+        let mut normalized_origins = BTreeSet::new();
+        for raw_origin in &self.origins {
+            let dest =
+                Destination::parse_origin(raw_origin, &[Scheme::Https, Scheme::Ssh, Scheme::Tcp])
+                    .map_err(|_| {
+                        PolicyError::Validation(format!(
+                            "Invalid approved destination: {raw_origin}"
+                        ))
+                    })?;
+            if !normalized_origins.insert(dest.url()) {
+                return Err(PolicyError::Validation(
+                    "Approved destinations must be unique.".to_owned(),
+                ));
+            }
+        }
+        self.uses = use_set.into_iter().collect();
+        self.origins = normalized_origins.into_iter().collect();
+
+        if !self.metadata
+            && self.action.is_none()
+            && self.edits.is_empty()
+            && self.uses.is_empty()
+            && self.origins.is_empty()
         {
             return Err(PolicyError::Validation(
                 "Grant item must request at least one permission.".to_owned(),
@@ -1063,41 +1150,59 @@ impl GrantStore {
     ) -> PolicyResult<GrantStatus> {
         let attribution = attribution
             .validated()
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
         if req.mode == ChangeMode::Add && req.change_id.is_none() {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some("mode 'add' requires a change_id for an existing token.".to_owned()),
+            ));
         }
         if req.change_id.is_none() && (req.identity.is_none() || req.project.is_none()) {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some("New token enrollment requires both identity and project.".to_owned()),
+            ));
         }
         let identity = req
             .identity
             .as_deref()
             .map(|id| validate_label(id, 160).map(|s| s.trim().to_owned()))
             .transpose()
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
         if identity.as_deref().is_some_and(str::is_empty) {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some("Token identity cannot be blank.".to_owned()),
+            ));
         }
         let project = req
             .project
             .as_deref()
             .map(|p| validate_label(p, 160))
             .transpose()
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
 
         if req.items.is_empty() || req.items.len() > MAX_ITEMS {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!("Provide between 1 and {MAX_ITEMS} permission items.")),
+            ));
         }
         let mut items = Vec::with_capacity(req.items.len());
         let mut seen_items = BTreeSet::new();
         for raw_item in req.items {
-            let item = raw_item
-                .validated()
-                .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+            let item = if req.mode == ChangeMode::Add {
+                raw_item.validated_for_add()
+            } else {
+                raw_item.validated()
+            }
+            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
             let serialized = serde_json::to_string(&item).unwrap_or_default();
             if !seen_items.insert(serialized) {
-                return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+                return Err(PolicyError::protocol(
+                    ErrorCode::InvalidRequest,
+                    Some("Duplicate permission item in request.".to_owned()),
+                ));
             }
             items.push(item);
         }
@@ -1332,7 +1437,7 @@ impl GrantStore {
             if let Some(idx) = pos {
                 merged[idx] = merge_pair(&merged[idx], &item)?;
             } else {
-                merged.push(item);
+                merged.push(item.validated()?);
             }
             Ok(())
         };
@@ -1356,7 +1461,7 @@ impl GrantStore {
             add_item(as_item)?;
         }
         for item in incoming_items {
-            add_item(item.clone().validated()?)?;
+            add_item(item.clone().validated_for_add()?)?;
         }
         if merged.len() > MAX_ITEMS {
             return Err(PolicyError::Validation(format!(
@@ -2023,15 +2128,15 @@ impl GrantStore {
         let vault_str = uuid_text(vault);
         let entry_str = uuid_text(entry);
         let token_str = uuid_text(token.id);
-        if removed.is_empty() && !may_restore {
-            if current.released_entries.contains(&target)
-                || !activity.has_provision(&token_str, &vault_str, &entry_str)?
-            {
-                return Ok(ReleaseResult {
-                    status: "released".to_owned(),
-                    cancelled_change: false,
-                });
-            }
+        if removed.is_empty()
+            && !may_restore
+            && (current.released_entries.contains(&target)
+                || !activity.has_provision(&token_str, &vault_str, &entry_str)?)
+        {
+            return Ok(ReleaseResult {
+                status: "released".to_owned(),
+                cancelled_change: false,
+            });
         }
 
         let remaining: Vec<Scope> = current
@@ -2705,8 +2810,10 @@ impl GrantStore {
         let required = [CredentialUse::Https, CredentialUse::HttpsResults];
         let (pins, trusted, first_pin, changed_pin) =
             Self::pin_status(record, vault, entry, revision, origin, fingerprint, false, &required);
-        let auto_pin = (first_pin && workspace.scoped_auto_approval_enabled("tls_first_pin"))
-            || (changed_pin && workspace.scoped_auto_approval_enabled("tls_cert_repin"));
+        let auto_pin = (first_pin
+            && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::TlsFirstPin))
+            || (changed_pin
+                && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::TlsCertRepin));
         (pins, trusted, auto_pin)
     }
 
@@ -2779,8 +2886,10 @@ impl GrantStore {
         let required = [CredentialUse::SshExec, CredentialUse::SshSftp];
         let (pins, trusted, first_pin, changed_pin) =
             Self::pin_status(record, vault, entry, revision, origin, fingerprint, true, &required);
-        let auto_pin = (first_pin && workspace.scoped_auto_approval_enabled("ssh_first_pin"))
-            || (changed_pin && workspace.scoped_auto_approval_enabled("ssh_key_repin"));
+        let auto_pin = (first_pin
+            && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::SshFirstPin))
+            || (changed_pin
+                && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::SshKeyRepin));
         (pins, trusted, auto_pin)
     }
 

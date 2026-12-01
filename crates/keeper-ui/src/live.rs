@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use keeper_broker::scoped::{BrokerState, SandboxCommandRunner, ScopedBroker};
 use keeper_broker::server::{BrokerServer, BrokerServerConfig, BrokerService};
-use keeper_broker::vault_provider::{InProcessKdbxProvider, VaultSecretProvider, VaultWorkerProvider};
+use keeper_broker::vault_provider::{
+    InProcessKdbxProvider, VaultSecretProvider, VaultWorkerProvider,
+};
 use keeper_core::scrub::{scrub_error_text, DEFAULT_SCRUB_MAX_LEN};
 use keeper_core::totp::{compute_totp, entry_totp, generate_totp, TotpAlgorithm, TotpConfig};
 use keeper_core::usage::{CredentialUse, PasswordSource};
@@ -34,9 +36,9 @@ use keeper_vault::{
 use keeper_win_sandbox::ipc::mock_pipe::UnixLocalTransportServer;
 #[cfg(windows)]
 use keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeServer;
+use keeper_win_sandbox::ipc::LocalTransportServer;
 #[cfg(windows)]
 use keeper_win_sandbox::ipc::{build_connect_pipe_sddl, validate_pipe_path, PipeServerConfig};
-use keeper_win_sandbox::ipc::LocalTransportServer;
 #[cfg(windows)]
 use keeper_win_sandbox::keyring::windows_keyring::WinCredDpapiKeyring;
 use keeper_win_sandbox::keyring::{InMemoryKeyring, KeyringBackend};
@@ -54,19 +56,18 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::security::{
-    require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind,
-    ReviewModalGuard,
+    require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind, ReviewModalGuard,
 };
 use crate::service::{
-    current_epoch_ms, current_epoch_secs, format_lifespan, sync_option_metadata,
-    AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto, ClipboardCopyReceipt,
-    CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow,
-    ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, PendingReviewItem, PermissionDiffDto,
-    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
-    ScopeRow, ServiceError, SettingsUpdateDto, UsageSummaryDto, VaultSummary, WorkspaceService,
-    MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
+    current_epoch_ms, current_epoch_secs, format_lifespan, sync_option_metadata, AccessSettingsDto,
+    ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
+    ClipboardCopyReceipt, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail,
+    EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, PendingReviewItem,
+    PermissionDiffDto, ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto,
+    ReviewResourceDto, ScopeRow, ServiceError, SettingsUpdateDto, UsageSummaryDto, VaultSummary,
+    WorkspaceService, MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
 };
-use crate::setup::build_windows_client_setup;
+use crate::setup::{build_windows_client_setup, install_client_integration};
 use crate::updates::{
     evaluate_update_non_destructive, load_or_init_installation, save_installation,
     InstallationMetadata, ReleaseAdvisory, UpdateCheckOutcome,
@@ -120,9 +121,9 @@ impl LiveWorkspaceConfig {
                     .join("Local")
                     .join("Keeper");
             }
-            return std::env::current_dir()
+            std::env::current_dir()
                 .unwrap_or_else(|_| PathBuf::from("."))
-                .join("keeper-data");
+                .join("keeper-data")
         }
         #[cfg(not(windows))]
         {
@@ -130,7 +131,10 @@ impl LiveWorkspaceConfig {
                 return PathBuf::from(xdg).join("keeper");
             }
             if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                return PathBuf::from(home).join(".local").join("share").join("keeper");
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("keeper");
             }
             std::env::current_dir()
                 .unwrap_or_else(|_| PathBuf::from("."))
@@ -143,7 +147,7 @@ impl LiveWorkspaceConfig {
         #[cfg(windows)]
         {
             let _ = data_dir;
-            current_windows_user_sid()
+            keeper_win_sandbox::current_user_sid()
                 .ok()
                 .and_then(|sid| keeper_win_sandbox::ipc::broker_pipe_path(&sid).ok())
                 .unwrap_or_else(|| DEFAULT_WINDOWS_BROKER_ENDPOINT.to_owned())
@@ -162,9 +166,8 @@ impl LiveWorkspaceConfig {
         #[cfg(windows)]
         {
             let _ = data_dir;
-            let sid = current_windows_user_sid().map_err(|e| {
-                ServiceError::Conflict(format!("Failed to resolve user SID: {e}"))
-            })?;
+            let sid = keeper_win_sandbox::current_user_sid()
+                .map_err(|e| ServiceError::Conflict(format!("Failed to resolve user SID: {e}")))?;
             keeper_win_sandbox::ipc::connect_pipe_path(&sid).map_err(|e| {
                 ServiceError::Conflict(format!("Failed to build connect pipe path: {e}"))
             })
@@ -348,14 +351,7 @@ impl LiveWorkspaceService {
     /// keyring + Win32 clipboard + WTS/input-desktop probe on Windows; in-memory/Unix test
     /// backends on non-Windows).
     pub fn open(config: LiveWorkspaceConfig) -> Result<Self, ServiceError> {
-        Self::open_with_options(
-            config,
-            LiveVaultMode::default(),
-            None,
-            None,
-            None,
-            false,
-        )
+        Self::open_with_options(config, LiveVaultMode::default(), None, None, None, false)
     }
 
     /// Opens a live workspace backed by [`InProcessKdbxProvider`] and mockable sandbox helpers,
@@ -364,9 +360,8 @@ impl LiveWorkspaceService {
         config: LiveWorkspaceConfig,
         session_monitor: Option<Arc<dyn SessionLockMonitor>>,
     ) -> Result<Self, ServiceError> {
-        let monitor = session_monitor.unwrap_or_else(|| {
-            Arc::new(MockSessionLockMonitor::new(SessionLockState::Unlocked))
-        });
+        let monitor = session_monitor
+            .unwrap_or_else(|| Arc::new(MockSessionLockMonitor::new(SessionLockState::Unlocked)));
         Self::open_with_options(
             config,
             LiveVaultMode::InProcess,
@@ -468,7 +463,8 @@ impl LiveWorkspaceService {
             config.approval_timeout,
             config.approval_capacity,
         ));
-        let transport = transport_override.unwrap_or_else(|| Arc::new(DefaultTransportBackend::default()));
+        let transport =
+            transport_override.unwrap_or_else(|| Arc::new(DefaultTransportBackend::default()));
         let command_runner = Arc::new(SandboxCommandRunner);
 
         let broker = BrokerService::new(
@@ -584,33 +580,21 @@ impl LiveWorkspaceService {
             credential_nonces: BTreeMap::new(),
         };
         let mut state = self.broker.scoped().lock_state();
-        state.workspace.registry.upsert(reg).map_err(map_policy_err)?;
+        state
+            .workspace
+            .registry
+            .upsert(reg)
+            .map_err(map_policy_err)?;
         let saved = state
             .workspace
             .registry
             .get(vault_id)
             .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
-        Ok(build_vault_summary(&state.workspace, saved, self.has_saved_password(saved)))
-    }
-
-    /// Removes any saved keyring credential for `vault_id`.
-    pub fn forget_saved_password(&self, vault_id: &str) -> Result<(), ServiceError> {
-        let uuid = parse_uuid(vault_id, "Vault")?;
-        let mut state = self.broker.scoped().lock_state();
-        let Some(ref kr) = self.keyring else {
-            return Ok(());
-        };
-        let kr_ref = Arc::clone(kr);
-        state
-            .workspace
-            .registry
-            .forget_keyring_item(uuid, |item_id| {
-                kr_ref
-                    .remove(item_id)
-                    .map_err(|e| PolicyError::Keyring(e.to_string()))
-            })
-            .map_err(map_policy_err)?;
-        Ok(())
+        Ok(build_vault_summary(
+            &state.workspace,
+            saved,
+            self.has_saved_password(saved),
+        ))
     }
 
     /// Returns `true` if Keeper currently owns an unexpired clipboard copy.
@@ -639,24 +623,86 @@ impl LiveWorkspaceService {
     }
 
     fn has_saved_password(&self, reg: &Registration) -> bool {
-        if !self.config.use_keyring {
-            return false;
-        }
-        let Some(ref item_id) = reg.item else {
-            return false;
-        };
-        let Some(ref kr) = self.keyring else {
-            return false;
-        };
-        kr.retrieve(item_id).is_ok()
+        self.config.use_keyring && self.keyring.is_some() && reg.item.is_some()
     }
 
-    fn copy_is_current_predicate(&self, vault_id: Uuid) -> impl Fn() -> bool + Send + Sync + 'static {
+    async fn entry_has_password(&self, vault_id: Uuid, entry_id: Uuid) -> bool {
+        match &self.vault_driver {
+            VaultDriver::InProcess { provider } => provider
+                .with_vault(vault_id, |vault| {
+                    Ok(vault
+                        .entry_password(entry_id)
+                        .map(|pw| !pw.is_empty())
+                        .unwrap_or(false))
+                })
+                .unwrap_or(false),
+            VaultDriver::Worker { provider, .. } => match provider
+                .get_secret(vault_id, entry_id, SecretPurpose::Password)
+                .await
+            {
+                Ok(SecretPayload::Password { password, .. }) => {
+                    !password.into_zeroizing().is_empty()
+                }
+                _ => false,
+            },
+        }
+    }
+
+    async fn entries_have_password(
+        &self,
+        vault_id: Uuid,
+        entry_ids: &[Uuid],
+    ) -> HashMap<Uuid, bool> {
+        if entry_ids.is_empty() {
+            return HashMap::new();
+        }
+        match &self.vault_driver {
+            VaultDriver::InProcess { provider } => provider
+                .with_vault(vault_id, |vault| {
+                    let mut map = HashMap::with_capacity(entry_ids.len());
+                    for &entry_id in entry_ids {
+                        let present = vault
+                            .entry_password(entry_id)
+                            .map(|pw| !pw.is_empty())
+                            .unwrap_or(false);
+                        map.insert(entry_id, present);
+                    }
+                    Ok(map)
+                })
+                .unwrap_or_default(),
+            VaultDriver::Worker { provider, .. } => {
+                let mut map = HashMap::with_capacity(entry_ids.len());
+                for &entry_id in entry_ids {
+                    let present = match provider
+                        .get_secret(vault_id, entry_id, SecretPurpose::Password)
+                        .await
+                    {
+                        Ok(SecretPayload::Password { password, .. }) => {
+                            !password.into_zeroizing().is_empty()
+                        }
+                        _ => false,
+                    };
+                    map.insert(entry_id, present);
+                }
+                map
+            }
+        }
+    }
+
+    fn copy_is_current_predicate(
+        &self,
+        vault_id: Uuid,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
         let broker = self.broker.clone();
         let desktop_locked = Arc::clone(&self.desktop_locked);
         move || {
             !desktop_locked.load(Ordering::SeqCst)
-                && broker.scoped().lock_state().workspace.owner_session(vault_id).is_some()
+                && broker
+                    .scoped()
+                    .lock_state()
+                    .workspace
+                    .owner_session(vault_id)
+                    .is_some()
         }
     }
 
@@ -722,7 +768,11 @@ impl LiveWorkspaceService {
             state
                 .workspace
                 .registry
-                .commit_registration_with_keyring(updated_reg, Some(&item_id), retire_old.as_deref())
+                .commit_registration_with_keyring(
+                    updated_reg,
+                    Some(&item_id),
+                    retire_old.as_deref(),
+                )
                 .map_err(map_policy_err)?;
         }
 
@@ -748,21 +798,34 @@ impl LiveWorkspaceService {
         Ok(summary)
     }
 
-    fn collect_pending_reviews_locked(&self, state: &mut BrokerState) -> Result<Vec<PendingReviewItem>, ServiceError> {
+    fn collect_pending_reviews_locked(
+        &self,
+        state: &mut BrokerState,
+    ) -> Result<Vec<PendingReviewItem>, ServiceError> {
         let now_secs = current_epoch_secs();
         let now_ms = current_epoch_ms();
         let now_f64 = now_unix_secs();
-        let paused = state.workspace.paused;
-        let can_resume = self.broker_enabled.load(Ordering::SeqCst);
-        let all_locked_vaults = locked_vault_names(&state.workspace);
-
         let grants_snapshot = state
             .grants
             .rows(&state.workspace, &state.activity, now_f64)
             .map_err(map_policy_err)?;
+        self.collect_pending_reviews_from_grants(state, &grants_snapshot, now_secs, now_ms, now_f64)
+    }
+
+    fn collect_pending_reviews_from_grants(
+        &self,
+        state: &BrokerState,
+        grants_snapshot: &[Grant],
+        now_secs: i64,
+        now_ms: i64,
+        now_f64: f64,
+    ) -> Result<Vec<PendingReviewItem>, ServiceError> {
+        let paused = state.workspace.paused;
+        let can_resume = self.broker_enabled.load(Ordering::SeqCst);
+        let all_locked_vaults = locked_vault_names(&state.workspace);
 
         let mut items = Vec::new();
-        for grant in &grants_snapshot {
+        for grant in grants_snapshot {
             if grant.status == PolicyGrantStatus::Pending {
                 items.push(build_access_review_item(
                     grant,
@@ -787,22 +850,21 @@ impl LiveWorkspaceService {
                 }
             }
 
-            if matches!(grant.status, PolicyGrantStatus::Active | PolicyGrantStatus::Disabled) {
+            if matches!(
+                grant.status,
+                PolicyGrantStatus::Active | PolicyGrantStatus::Disabled
+            ) {
                 if let Some(ext) = grant.pending_extension() {
                     items.push(build_extension_review_item(
-                        grant,
-                        ext,
-                        paused,
-                        can_resume,
-                        now_secs,
-                        now_f64,
+                        grant, ext, paused, can_resume, now_secs, now_f64,
                     ));
                 }
             }
         }
 
-        let edit_records = EditPolicy::rows(&state.workspace, &state.grants, &state.activity, now_f64)
-            .map_err(map_policy_err)?;
+        let edit_records =
+            EditPolicy::rows(&state.workspace, &state.grants, &state.activity, now_f64)
+                .map_err(map_policy_err)?;
         for rec in edit_records {
             if rec.status == "pending" {
                 items.push(build_edit_review_item(
@@ -817,20 +879,25 @@ impl LiveWorkspaceService {
 
         for ticket in self.broker.scoped().approvals().pending() {
             items.push(build_usage_review_item(
-                &ticket,
-                paused,
-                can_resume,
-                now_secs,
-                now_ms,
+                &ticket, paused, can_resume, now_secs, now_ms,
             ));
         }
 
-        items.sort_by(|a, b| b.requested_at.cmp(&a.requested_at).then_with(|| a.request_id.cmp(&b.request_id)));
+        items.sort_by(|a, b| {
+            b.requested_at
+                .cmp(&a.requested_at)
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
         Ok(items)
     }
 
-    fn compute_status_from_state(&self, state: &mut BrokerState) -> Result<AgentStatusDto, ServiceError> {
+    fn compute_status_from_state(
+        &self,
+        state: &mut BrokerState,
+    ) -> Result<AgentStatusDto, ServiceError> {
         self.clipboard.check();
+        let now_secs = current_epoch_secs();
+        let now_ms = current_epoch_ms();
         let now_f64 = now_unix_secs();
         let grants = state
             .grants
@@ -848,7 +915,9 @@ impl LiveWorkspaceService {
             .iter()
             .filter(|reg| state.workspace.owner_session(reg.id).is_some())
             .count();
-        let pending_count = self.collect_pending_reviews_locked(state)?.len();
+        let pending_count = self
+            .collect_pending_reviews_from_grants(state, &grants, now_secs, now_ms, now_f64)?
+            .len();
         let paused = state.workspace.paused;
         let base_desc = if paused {
             "Agent access paused"
@@ -878,7 +947,8 @@ impl LiveWorkspaceService {
 
     fn current_settings_dto(&self, state: &BrokerState) -> AccessSettingsDto {
         let s = &state.workspace.settings;
-        let setup_bundle = build_windows_client_setup(self.config.install_dir.as_deref(), None, None);
+        let setup_bundle =
+            build_windows_client_setup(self.config.install_dir.as_deref(), None, None);
         let mut dto = AccessSettingsDto {
             request_popups: self.request_popups.load(Ordering::SeqCst),
             agent_paused: state.workspace.paused,
@@ -910,13 +980,17 @@ impl LiveWorkspaceService {
             mcp_command: setup_bundle.paths.keeper_connect_exe,
             mcp_json_snippet: setup_bundle.mcp_json_snippet,
             codex_toml_snippet: setup_bundle.codex_toml_snippet,
+            vscode_mcp_json_snippet: setup_bundle.vscode_mcp_json_snippet,
             agent_clients: setup_bundle.clients,
         };
         sync_option_metadata(&mut dto);
         dto
     }
 
-    async fn ensure_unlocked_snapshot(&self, vault_id: &str) -> Result<(Uuid, OwnerSnapshot), ServiceError> {
+    async fn ensure_unlocked_snapshot(
+        &self,
+        vault_id: &str,
+    ) -> Result<(Uuid, OwnerSnapshot), ServiceError> {
         let uuid = parse_uuid(vault_id, "Vault")?;
         let is_locked = {
             let state = self.broker.scoped().lock_state();
@@ -938,7 +1012,13 @@ impl LiveWorkspaceService {
         Ok((uuid, snap))
     }
 
-    fn build_grant_row_from_state(&self, state: &BrokerState, grant: &Grant, now_secs: i64, now_f64: f64) -> GrantRow {
+    fn build_grant_row_from_state(
+        &self,
+        state: &BrokerState,
+        grant: &Grant,
+        now_secs: i64,
+        now_f64: f64,
+    ) -> GrantRow {
         let mut any_cred_changed = false;
         let scopes: Vec<ScopeRow> = grant
             .scope
@@ -984,8 +1064,12 @@ impl LiveWorkspaceService {
         }
 
         let status = map_policy_grant_status(grant.status);
-        let (pending_review_id, pending_review_kind) = if grant.status == PolicyGrantStatus::Pending {
-            (Some(format!("grant:{}", grant.id)), Some(ReviewKind::AccessRequest))
+        let (pending_review_id, pending_review_kind) = if grant.status == PolicyGrantStatus::Pending
+        {
+            (
+                Some(format!("grant:{}", grant.id)),
+                Some(ReviewKind::AccessRequest),
+            )
         } else if let Some(ch) = grant.pending_change() {
             (
                 Some(format!("change:{}:{}", grant.id, ch.id)),
@@ -1003,13 +1087,25 @@ impl LiveWorkspaceService {
         let display_status = match status {
             GrantStatus::Pending => "Pending".to_owned(),
             GrantStatus::Active => {
-                if any_cred_changed {
-                    "Credentials Changed".to_owned()
+                if grant.pending_change().is_some() {
+                    "Permission Change Pending".to_owned()
+                } else if grant.pending_extension().is_some() {
+                    "Extension Pending".to_owned()
+                } else if any_cred_changed {
+                    "Credential Changed".to_owned()
+                } else if grant.workflow.is_some() {
+                    "Workflow Only".to_owned()
                 } else {
                     "Active".to_owned()
                 }
             }
-            GrantStatus::Disabled => "Disabled".to_owned(),
+            GrantStatus::Disabled => {
+                if grant.pending_extension().is_some() {
+                    "Extension Pending".to_owned()
+                } else {
+                    "Disabled".to_owned()
+                }
+            }
             GrantStatus::Expired => "Expired".to_owned(),
             GrantStatus::Removed => "Removed".to_owned(),
             GrantStatus::Denied => "Denied".to_owned(),
@@ -1097,9 +1193,9 @@ impl WorkspaceService for LiveWorkspaceService {
         if is_locked {
             return Ok(Vec::new());
         }
-        let (_, snap) = self.ensure_unlocked_snapshot(vault_id).await?;
+        let (vault_uuid, snap) = self.ensure_unlocked_snapshot(vault_id).await?;
         let needle = query.unwrap_or("").trim().to_ascii_lowercase();
-        let rows = snap
+        let filtered: Vec<_> = snap
             .entries
             .into_iter()
             .filter(|e| match group_id {
@@ -1116,18 +1212,26 @@ impl WorkspaceService for LiveWorkspaceService {
                     || e.url.to_ascii_lowercase().contains(&needle)
                     || folder.to_ascii_lowercase().contains(&needle)
             })
-            .map(|e| EntryRow {
-                id: e.id.to_string(),
-                vault_id: vault_id.to_owned(),
-                group_id: e.group_id.to_string(),
-                group_path: e.group_path,
-                title: e.title,
-                username: e.username,
-                url: e.url,
-                created_at: e.created,
-                modified_at: e.modified,
-                has_password: true,
-                has_totp: e.has_totp,
+            .collect();
+        let entry_ids: Vec<Uuid> = filtered.iter().map(|e| e.id).collect();
+        let pw_presence = self.entries_have_password(vault_uuid, &entry_ids).await;
+        let rows = filtered
+            .into_iter()
+            .map(|e| {
+                let has_password = pw_presence.get(&e.id).copied().unwrap_or(false);
+                EntryRow {
+                    id: e.id.to_string(),
+                    vault_id: vault_id.to_owned(),
+                    group_id: e.group_id.to_string(),
+                    group_path: e.group_path,
+                    title: e.title,
+                    username: e.username,
+                    url: e.url,
+                    created_at: e.created,
+                    modified_at: e.modified,
+                    has_password,
+                    has_totp: e.has_totp,
+                }
             })
             .collect();
         Ok(rows)
@@ -1158,6 +1262,7 @@ impl WorkspaceService for LiveWorkspaceService {
             None
         };
 
+        let has_password = self.entry_has_password(vault_uuid, entry_uuid).await;
         let actions = {
             let state = self.broker.scoped().lock_state();
             collect_entry_actions(&state.workspace, vault_uuid, entry_uuid)
@@ -1174,7 +1279,7 @@ impl WorkspaceService for LiveWorkspaceService {
             notes: entry.notes,
             created_at: entry.created,
             modified_at: entry.modified,
-            has_password: true,
+            has_password,
             has_totp: entry.has_totp,
             totp_remaining_seconds,
             custom_attribute_keys: entry.custom_attribute_keys,
@@ -1404,7 +1509,47 @@ impl WorkspaceService for LiveWorkspaceService {
             .registry
             .get(vault_uuid)
             .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
-        Ok(build_vault_summary(&state.workspace, reg, self.has_saved_password(reg)))
+        Ok(build_vault_summary(
+            &state.workspace,
+            reg,
+            self.has_saved_password(reg),
+        ))
+    }
+
+    async fn forget_saved_password(&self, vault_id: &str) -> Result<VaultSummary, ServiceError> {
+        let uuid = parse_uuid(vault_id, "Vault")?;
+        let mut state = self.broker.scoped().lock_state();
+        if state.workspace.registry.get(uuid).is_none() {
+            return Err(ServiceError::NotFound(format!("Vault {vault_id}")));
+        }
+        if let Some(ref kr) = self.keyring {
+            let kr_ref = Arc::clone(kr);
+            state
+                .workspace
+                .registry
+                .forget_keyring_item(uuid, |item_id| {
+                    kr_ref
+                        .remove(item_id)
+                        .map_err(|e| PolicyError::Keyring(e.to_string()))
+                })
+                .map_err(map_policy_err)?;
+        } else {
+            state
+                .workspace
+                .registry
+                .forget_keyring_item(uuid, |_| Ok(()))
+                .map_err(map_policy_err)?;
+        }
+        let reg = state
+            .workspace
+            .registry
+            .get(uuid)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
+        Ok(build_vault_summary(
+            &state.workspace,
+            reg,
+            self.has_saved_password(reg),
+        ))
     }
 
     async fn lock_all_vaults(&self) -> Result<(), ServiceError> {
@@ -1488,7 +1633,10 @@ impl WorkspaceService for LiveWorkspaceService {
         {
             let state = self.broker.scoped().lock_state();
             for existing in state.workspace.registry.registrations() {
-                let is_dup = match (&candidate_canon, std::fs::canonicalize(&existing.target.database).ok()) {
+                let is_dup = match (
+                    &candidate_canon,
+                    std::fs::canonicalize(&existing.target.database).ok(),
+                ) {
                     (Some(a), Some(b)) => a == &b,
                     _ => {
                         #[cfg(windows)]
@@ -1596,10 +1744,10 @@ impl WorkspaceService for LiveWorkspaceService {
             grants,
             activity,
         } = &mut *state;
-        let records = grants.rows(workspace, activity, now_f64).map_err(map_policy_err)?;
-        drop(state);
+        let records = grants
+            .rows(workspace, activity, now_f64)
+            .map_err(map_policy_err)?;
 
-        let state = self.broker.scoped().lock_state();
         let rows: Vec<GrantRow> = records
             .iter()
             .map(|g| self.build_grant_row_from_state(&state, g, now_secs, now_f64))
@@ -1721,24 +1869,60 @@ impl WorkspaceService for LiveWorkspaceService {
         &self,
         filter: &ActivityFilter,
     ) -> Result<Vec<ActivityRow>, ServiceError> {
+        const DEFAULT_ACTIVITY_LIMIT: usize = 1_000;
+        let has_filter = [
+            filter.vault.as_deref(),
+            filter.group.as_deref(),
+            filter.key.as_deref(),
+            filter.identity.as_deref(),
+            filter.model.as_deref(),
+            filter.chat.as_deref(),
+            filter.action.as_deref(),
+            filter.outcome.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| !s.trim().is_empty());
+
         let state = self.broker.scoped().lock_state();
         let q = ActivityQueryFilter {
             model: filter.model.as_deref().unwrap_or("").trim(),
             chat: filter.chat.as_deref().unwrap_or("").trim(),
-            action: filter.action.as_deref().unwrap_or("").trim(),
-            outcome: filter.outcome.as_deref().unwrap_or("").trim(),
-            vault: filter.vault.as_deref().unwrap_or("").trim(),
+            action: "",
+            outcome: "",
+            vault: "",
             agent: filter.identity.as_deref().unwrap_or("").trim(),
-            limit: None,
+            limit: if has_filter {
+                None
+            } else {
+                Some(DEFAULT_ACTIVITY_LIMIT)
+            },
         };
         let rows = state.activity.rows(&q).map_err(map_policy_err)?;
         let mapped: Vec<ActivityRow> = rows
             .into_iter()
             .map(|r| map_policy_activity_row(r, &state.workspace))
             .filter(|row| {
-                matches_opt(&filter.vault, &[row.vault_name.as_deref(), row.vault_id.as_deref()])
-                    && matches_opt(&filter.group, &[row.group_name.as_deref(), row.group_id.as_deref()])
-                    && matches_opt(&filter.key, &[row.entry_title.as_deref(), row.entry_id.as_deref()])
+                matches_opt(
+                    &filter.vault,
+                    &[row.vault_name.as_deref(), row.vault_id.as_deref()],
+                ) && matches_opt(
+                    &filter.group,
+                    &[row.group_name.as_deref(), row.group_id.as_deref()],
+                ) && matches_opt(
+                    &filter.key,
+                    &[row.entry_title.as_deref(), row.entry_id.as_deref()],
+                ) && matches_opt(
+                    &filter.action,
+                    &[
+                        Some(row.action.as_str()),
+                        row.destination.as_deref(),
+                        row.note.as_deref(),
+                    ],
+                ) && matches_opt(
+                    &filter.outcome,
+                    &[Some(row.outcome.as_str()), row.detail.as_deref()],
+                )
             })
             .collect();
         Ok(mapped)
@@ -1762,9 +1946,12 @@ impl WorkspaceService for LiveWorkspaceService {
                 .ok_or_else(|| ServiceError::NotFound(format!("Pending review {request_id}")))?
         };
         let now_ms = current_epoch_ms();
-        self.modal_guard
-            .lock()
-            .open_modal(request_id.to_owned(), item.kind, now_ms, item.expires_at_ms)?;
+        self.modal_guard.lock().open_modal(
+            request_id.to_owned(),
+            item.kind,
+            now_ms,
+            item.expires_at_ms,
+        )?;
         Ok(item)
     }
 
@@ -1835,7 +2022,10 @@ impl WorkspaceService for LiveWorkspaceService {
                         .map_err(map_broker_err)?;
                 }
             }
-            ParsedReviewId::Change { token_id, change_id } => {
+            ParsedReviewId::Change {
+                token_id,
+                change_id,
+            } => {
                 if approved {
                     let choices = {
                         let state = self.broker.scoped().lock_state();
@@ -1886,8 +2076,7 @@ impl WorkspaceService for LiveWorkspaceService {
             } => {
                 if approved {
                     let owner_pw = input.owner_password.as_ref().map(|s| s.as_str().to_owned());
-                    let forbidden: Vec<&str> =
-                        owner_pw.iter().map(String::as_str).collect();
+                    let forbidden: Vec<&str> = owner_pw.iter().map(String::as_str).collect();
                     self.broker
                         .scoped()
                         .approve_edit(token_id, request_id, owner_pw.clone())
@@ -1903,7 +2092,11 @@ impl WorkspaceService for LiveWorkspaceService {
                 }
             }
             ParsedReviewId::Usage { ticket_id } => {
-                let resolved = self.broker.scoped().approvals().resolve(ticket_id, approved);
+                let resolved = self
+                    .broker
+                    .scoped()
+                    .approvals()
+                    .resolve(ticket_id, approved);
                 if !resolved {
                     return Err(ServiceError::NotFound(format!(
                         "Approval ticket {ticket_id}"
@@ -1914,7 +2107,10 @@ impl WorkspaceService for LiveWorkspaceService {
 
         let status = self.get_status().await?;
         let message = if approved {
-            format!("Approved {} ({}).", pending_item.title, pending_item.identity)
+            format!(
+                "Approved {} ({}).",
+                pending_item.title, pending_item.identity
+            )
         } else {
             format!("Denied {} ({}).", pending_item.title, pending_item.identity)
         };
@@ -1955,7 +2151,7 @@ impl WorkspaceService for LiveWorkspaceService {
             ws.set_review_usage(val).map_err(map_policy_err)?;
         }
         if let Some((key, enabled)) = patch.toggle_review_action {
-            ws.set_review_action(&key, enabled)
+            ws.set_review_action(&key, !enabled)
                 .map_err(map_policy_err)?;
         }
         if let Some((key, enabled)) = patch.toggle_guest_action {
@@ -2013,28 +2209,60 @@ impl WorkspaceService for LiveWorkspaceService {
         Ok(self.current_settings_dto(&state))
     }
 
+    async fn install_client_integration(
+        &self,
+        client_id: &str,
+    ) -> Result<ClientIntegrationInstallResult, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        install_client_integration(
+            client_id,
+            self.config.install_dir.as_deref(),
+            Some(&self.config.data_dir),
+        )
+    }
+
     async fn set_desktop_locked(&self, locked: bool) -> Result<AgentStatusDto, ServiceError> {
         self.desktop_locked.store(locked, Ordering::SeqCst);
         self.modal_guard.lock().set_desktop_locked(locked);
         if locked {
             self.clipboard.clear();
+            let _ = self.broker.scoped().set_paused(true, false);
             self.lock_all_vaults().await?;
         } else {
-            let (unlock_on_unlock, resume_on_unlock) = {
+            let (unlock_on_unlock, should_resume) = {
                 let state = self.broker.scoped().lock_state();
+                let persisted_paused = state
+                    .workspace
+                    .access_store
+                    .read()
+                    .map(|s| s.agent_paused)
+                    .unwrap_or(state.workspace.settings.agent_paused);
+                let should_resume = state.workspace.settings.resume_on_desktop_unlock
+                    && !persisted_paused
+                    && self.broker_enabled.load(Ordering::SeqCst);
                 (
                     state.workspace.settings.unlock_on_desktop_unlock,
-                    state.workspace.settings.resume_on_desktop_unlock,
+                    should_resume,
                 )
             };
             if unlock_on_unlock {
                 let _ = self.unlock_all_vaults().await;
             }
-            if resume_on_unlock {
+            if should_resume {
                 let _ = self.broker.scoped().set_paused(false, false);
             }
         }
         self.get_status().await
+    }
+
+    fn has_active_review_modal(&self) -> bool {
+        self.modal_guard.lock().active().is_some()
+    }
+
+    fn request_popups_enabled(&self) -> bool {
+        self.request_popups.load(Ordering::SeqCst)
     }
 }
 
@@ -2077,7 +2305,7 @@ pub fn bind_default_transport_server(
     {
         validate_pipe_path(endpoint)
             .map_err(|e| ServiceError::Validation(format!("Invalid Windows pipe path: {e}")))?;
-        let owner_sid = current_windows_user_sid()
+        let owner_sid = keeper_win_sandbox::current_user_sid()
             .map_err(|e| ServiceError::Conflict(format!("Failed to resolve user SID: {e}")))?;
         let sddl = build_connect_pipe_sddl(&owner_sid)
             .map_err(|e| ServiceError::Conflict(format!("Failed to build pipe SDDL: {e}")))?;
@@ -2113,10 +2341,7 @@ pub fn start_broker_server(
     let endpoint = service.config().broker_endpoint.clone();
     let listener = bind_default_transport_server(&endpoint)?;
     Ok(start_broker_server_with_listener(
-        service,
-        listener,
-        None,
-        endpoint,
+        service, listener, None, endpoint,
     ))
 }
 
@@ -2236,7 +2461,8 @@ pub fn start_mcp_connect_bridge(
 
     let broker_endpoint = service.config().broker_endpoint.clone();
     let project_profiles_dir = service.config().data_dir.join("project-profiles");
-    let connect_endpoint = LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
+    let connect_endpoint =
+        LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
     start_mcp_connect_bridge_with_paths(
         runner_exe,
         broker_endpoint,
@@ -2504,7 +2730,11 @@ fn compute_totp_code(
     settings: Option<&TotpSettings>,
 ) -> Result<Zeroizing<String>, ServiceError> {
     if let Some(cfg) = settings {
-        if !totp_secret.trim().to_ascii_lowercase().starts_with("otpauth://") {
+        if !totp_secret
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("otpauth://")
+        {
             let algo = cfg
                 .algorithm
                 .parse::<TotpAlgorithm>()
@@ -2541,7 +2771,10 @@ fn build_vault_summary(
         Some(snap) => (
             snap.entries.len(),
             snap.groups.len(),
-            snap.recycle_bin.as_ref().map(|r| r.enabled).unwrap_or(false),
+            snap.recycle_bin
+                .as_ref()
+                .map(|r| r.enabled)
+                .unwrap_or(false),
         ),
         None => (0, 0, false),
     };
@@ -2623,11 +2856,9 @@ fn map_dto_grant_status(status: GrantStatus) -> Result<PolicyGrantStatus, Servic
         GrantStatus::Active => Ok(PolicyGrantStatus::Active),
         GrantStatus::Disabled => Ok(PolicyGrantStatus::Disabled),
         GrantStatus::Removed => Ok(PolicyGrantStatus::Removed),
-        GrantStatus::Pending | GrantStatus::Expired | GrantStatus::Denied => {
-            Err(ServiceError::Validation(format!(
-                "Cannot transition grant directly to {status:?}."
-            )))
-        }
+        GrantStatus::Pending | GrantStatus::Expired | GrantStatus::Denied => Err(
+            ServiceError::Validation(format!("Cannot transition grant directly to {status:?}.")),
+        ),
     }
 }
 
@@ -2755,7 +2986,11 @@ fn candidate_id_for_choice(resource_idx: usize, choice: &Choice) -> String {
         "res:{}:vault:{}:target:{}",
         resource_idx,
         choice.scope.vault,
-        choice.scope.entry.or(choice.scope.group).unwrap_or(Uuid::nil())
+        choice
+            .scope
+            .entry
+            .or(choice.scope.group)
+            .unwrap_or(Uuid::nil())
     )
 }
 
@@ -2809,7 +3044,11 @@ fn build_access_review_item(
                 url: ch.url.clone(),
             })
             .collect();
-        let selected_candidate_id = candidates.first().map(|c| c.id.clone());
+        let selected_candidate_id = if candidates.len() == 1 {
+            candidates.first().map(|c| c.id.clone())
+        } else {
+            None
+        };
         let label = item
             .label
             .clone()
@@ -3139,12 +3378,14 @@ fn parse_review_request_id(request_id: &str) -> Result<ParsedReviewId, ServiceEr
             request_id: parse_uuid(rid, "Edit request")?,
         }),
         ["usage", id_str] => {
-            let ticket_id = id_str.parse::<i64>().map_err(|_| {
-                ServiceError::NotFound(format!("Approval ticket {request_id}"))
-            })?;
+            let ticket_id = id_str
+                .parse::<i64>()
+                .map_err(|_| ServiceError::NotFound(format!("Approval ticket {request_id}")))?;
             Ok(ParsedReviewId::Usage { ticket_id })
         }
-        _ => Err(ServiceError::NotFound(format!("Pending review {request_id}"))),
+        _ => Err(ServiceError::NotFound(format!(
+            "Pending review {request_id}"
+        ))),
     }
 }
 
@@ -3159,12 +3400,14 @@ fn resolve_grant_choices(
         .get(token_id)
         .ok_or_else(|| ServiceError::NotFound(format!("Grant {token_id}")))?;
     let items = match change_id {
-        Some(cid) => &record
-            .change
-            .as_ref()
-            .filter(|ch| ch.id == cid && ch.status == ChangeStatus::Pending)
-            .ok_or_else(|| ServiceError::NotFound(format!("Permission change {cid}")))?
-            .items,
+        Some(cid) => {
+            &record
+                .change
+                .as_ref()
+                .filter(|ch| ch.id == cid && ch.status == ChangeStatus::Pending)
+                .ok_or_else(|| ServiceError::NotFound(format!("Permission change {cid}")))?
+                .items
+        }
         None => &record.items,
     };
 
@@ -3213,8 +3456,13 @@ fn resolve_grant_choices(
                         "Selected resource candidate `{sel}` is invalid."
                     ))
                 })?
-        } else {
+        } else if group.len() == 1 {
             group.into_iter().next().expect("checked non-empty").1
+        } else {
+            return Err(ServiceError::Validation(
+                "Choose a matching entry or group for each ambiguous resource before approving."
+                    .into(),
+            ));
         };
         chosen.push(picked);
     }
@@ -3232,10 +3480,89 @@ fn matches_opt(needle: &Option<String>, candidates: &[Option<&str>]) -> bool {
         .any(|val| val.to_ascii_lowercase().contains(&q))
 }
 
-fn map_policy_activity_row(
-    row: keeper_policy::ActivityRow,
-    workspace: &Workspace,
-) -> ActivityRow {
+const EDIT_ACTIVITY_STAGES: [&str; 4] = ["Request edit", "Apply edit", "Deny edit", "Cancel edit"];
+
+const TOKEN_LIFECYCLE_EVENTS: [&str; 12] = [
+    "Request token",
+    "Approve token",
+    "Deny token",
+    "Disable token",
+    "Re-enable token",
+    "Remove token",
+    "Request token permissions",
+    "Approve token permissions",
+    "Deny token permissions",
+    "Request token extension",
+    "Extend token",
+    "Deny token extension",
+];
+
+fn edit_reference_from_scope<'a>(scope: Option<&'a str>, prefix: &str) -> Option<&'a str> {
+    for part in scope?.split(" · ") {
+        if let Some(rest) = part.strip_prefix(prefix) {
+            let trimmed = rest.trim();
+            if Uuid::parse_str(trimmed).is_ok() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn classify_activity_group(row: &keeper_policy::ActivityRow) -> (String, String) {
+    let (stage, operation) = match row.action.split_once(" · ") {
+        Some((s, op)) => (s, op),
+        None => (row.action.as_str(), ""),
+    };
+
+    if let Some(tok) = row.token.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(wf) = row.workflow_id.as_deref().filter(|s| !s.is_empty()) {
+            return (format!("workflow:{tok}:{wf}"), "Workflow".to_owned());
+        }
+        if EDIT_ACTIVITY_STAGES.contains(&stage) || row.edit_request_id.is_some() {
+            if let Some(edit_id) = row
+                .edit_request_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| edit_reference_from_scope(row.scope.as_deref(), "Edit request "))
+            {
+                let title = if !operation.is_empty() {
+                    operation.to_owned()
+                } else {
+                    "Edit request".to_owned()
+                };
+                return (format!("edit:{tok}:{edit_id}"), title);
+            }
+        }
+        if TOKEN_LIFECYCLE_EVENTS.contains(&row.action.as_str()) {
+            return (format!("token:{tok}"), "Access token".to_owned());
+        }
+    }
+
+    let comparable = row.action == "Discover resources"
+        || (row.token.as_deref().is_some_and(|s| !s.is_empty())
+            && (row.action == "List vaults"
+                || (row.action == "List entries" && row.vault_id.is_some())
+                || (stage == "Use password"
+                    && row.vault_id.is_some()
+                    && row.entry.is_some()
+                    && row.destination.is_some())));
+    if comparable {
+        let key = format!(
+            "operation:{}:{}:{}:{}:{}",
+            row.token.as_deref().unwrap_or(""),
+            row.action,
+            row.vault_id.as_deref().unwrap_or(""),
+            row.entry.as_deref().unwrap_or(""),
+            row.destination.as_deref().unwrap_or(""),
+        );
+        return (key, row.action.clone());
+    }
+
+    (format!("event:{}", row.id), row.action.clone())
+}
+
+fn map_policy_activity_row(row: keeper_policy::ActivityRow, workspace: &Workspace) -> ActivityRow {
     let vault_id_str = row.vault_id.clone();
     let vault_name = row.vault.clone().or_else(|| {
         vault_id_str
@@ -3263,20 +3590,7 @@ fn map_policy_activity_row(
     }
     .to_owned();
 
-    let group_key = if let Some(ref edit_id) = row.edit_request_id {
-        format!("edit:{edit_id}")
-    } else if let Some(ref tok) = row.token {
-        format!("token:{tok}")
-    } else {
-        format!("event:{}", row.id)
-    };
-    let group_title = if row.edit_request_id.is_some() {
-        "Edit request".to_owned()
-    } else if row.token.is_some() && row.destination.is_none() {
-        "Access token".to_owned()
-    } else {
-        row.action.clone()
-    };
+    let (group_key, group_title) = classify_activity_group(&row);
 
     ActivityRow {
         id: row.id,
@@ -3321,127 +3635,6 @@ fn current_effective_uid() -> std::io::Result<u32> {
     #[cfg(not(target_os = "linux"))]
     {
         Ok(0)
-    }
-}
-
-#[cfg(windows)]
-fn current_windows_user_sid() -> anyhow::Result<String> {
-    use std::ffi::c_void;
-
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut c_void,
-        attributes: u32,
-    }
-
-    #[repr(C)]
-    struct TokenUser {
-        user: SidAndAttributes,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(object: *mut c_void) -> i32;
-        fn GetLastError() -> u32;
-        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process_handle: *mut c_void,
-            desired_access: u32,
-            token_handle: *mut *mut c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token_handle: *mut c_void,
-            token_information_class: u32,
-            token_information: *mut c_void,
-            token_information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    struct HandleGuard(*mut c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct LocalFreeGuard(*mut c_void);
-    impl Drop for LocalFreeGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
-    }
-
-    unsafe {
-        let mut token = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            anyhow::bail!("OpenProcessToken failed with Win32 error {}", GetLastError());
-        }
-        let _token_guard = HandleGuard(token);
-
-        let mut needed: u32 = 0;
-        let ok = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
-        if ok == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-            anyhow::bail!(
-                "GetTokenInformation size probe failed with Win32 error {}",
-                GetLastError()
-            );
-        }
-        if (needed as usize) < std::mem::size_of::<TokenUser>() {
-            anyhow::bail!("GetTokenInformation returned invalid buffer size");
-        }
-
-        let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            buf.as_mut_ptr().cast::<c_void>(),
-            needed,
-            &mut needed,
-        ) == 0
-        {
-            anyhow::bail!(
-                "GetTokenInformation(TokenUser) failed with Win32 error {}",
-                GetLastError()
-            );
-        }
-
-        let token_user = &*(buf.as_ptr().cast::<TokenUser>());
-        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(token_user.user.sid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
-            anyhow::bail!(
-                "ConvertSidToStringSidW failed with Win32 error {}",
-                GetLastError()
-            );
-        }
-        let _wide_guard = LocalFreeGuard(wide_ptr.cast::<c_void>());
-
-        let mut len = 0usize;
-        while *wide_ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(wide_ptr, len);
-        let sid = String::from_utf16(slice)?;
-        keeper_win_sandbox::ipc::validate_windows_sid(&sid)?;
-        Ok(sid)
     }
 }
 

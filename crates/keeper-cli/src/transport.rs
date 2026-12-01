@@ -97,9 +97,11 @@ impl LocalPipeClient {
     #[cfg(windows)]
     pub fn windows_pipe(expected_server_sids: Vec<String>) -> Self {
         Self::new(
-            Arc::new(keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeClient {
-                expected_server_sids,
-            }),
+            Arc::new(
+                keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeClient {
+                    expected_server_sids,
+                },
+            ),
             EndpointKind::NamedPipe,
         )
     }
@@ -179,12 +181,7 @@ impl MockCliTransport {
     /// Creates an in-memory mock transport and its server-side stream acceptor.
     pub fn channel() -> (Self, MockTransportAcceptor) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (
-            Self { tx },
-            MockTransportAcceptor {
-                rx: Mutex::new(rx),
-            },
-        )
+        (Self { tx }, MockTransportAcceptor { rx: Mutex::new(rx) })
     }
 }
 
@@ -267,9 +264,9 @@ async fn read_ndjson_frame_async<S: AsyncTransportStream + ?Sized>(
 fn decode_response_frame(frame: &[u8]) -> Result<Value, CliError> {
     let payload = validate_ndjson_frame(frame, RESPONSE_LIMIT).map_err(|err| match err {
         FrameError::TooLarge { .. } => CliError::protocol(ErrorCode::TooLarge, None),
-        FrameError::InvalidFrame(_)
-        | FrameError::TrailingData
-        | FrameError::Serialize(_) => CliError::protocol(ErrorCode::InvalidResponse, None),
+        FrameError::InvalidFrame(_) | FrameError::TrailingData | FrameError::Serialize(_) => {
+            CliError::protocol(ErrorCode::InvalidResponse, None)
+        }
         FrameError::UnexpectedEof | FrameError::Io(_) => {
             CliError::protocol(ErrorCode::Unavailable, None)
         }
@@ -303,8 +300,8 @@ pub async fn send_broker_request(
     let effective_deadline =
         deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(CLIENT_TIMEOUT));
 
-    let connect_limit = remaining_duration(effective_deadline, bounded)?
-        .min(Duration::from_secs(REQUEST_TIMEOUT));
+    let connect_limit =
+        remaining_duration(effective_deadline, bounded)?.min(Duration::from_secs(REQUEST_TIMEOUT));
     let mut stream = match tokio::time::timeout(connect_limit, transport.connect(endpoint)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => return Err(err),
@@ -354,9 +351,7 @@ pub async fn send_broker_request(
 #[cfg(test)]
 mod tests {
     use keeper_win_sandbox::ipc::mock_pipe::MockPipeServer;
-    use keeper_win_sandbox::ipc::{
-        broker_pipe_path, build_pipe_sddl, PipeServerConfig,
-    };
+    use keeper_win_sandbox::ipc::{broker_pipe_path, build_pipe_sddl, PipeServerConfig};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 

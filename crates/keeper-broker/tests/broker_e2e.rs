@@ -86,17 +86,34 @@ impl TransportBackend for MockTransport {
         &self,
         request: HttpsResultRequest,
     ) -> Result<HttpsResultResponse, TransportError> {
-        let is_poll = request
+        let req_path = request
             .descriptor
-            .get("status_poll")
-            .and_then(Value::as_bool)
-            == Some(true);
-        let has_cmd = request.descriptor.get("command").is_some();
+            .get("request")
+            .and_then(|r| r.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let req_pid = request
+            .descriptor
+            .get("request")
+            .and_then(|r| r.get("query"))
+            .and_then(|q| q.get("pid"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         self.https_results.lock().push(request);
-        if *self.guest_acknowledged.lock() && has_cmd && !is_poll {
+        if req_path == "/guest/exec" {
             return Ok(HttpsResultResponse {
-                status: 202,
-                payload: json!({ "acknowledged": true }),
+                status: 200,
+                payload: json!({ "data": [{ "job_id": 4242 }] }),
+                certificate_fingerprint: None,
+            });
+        }
+        if req_path == "/guest/status" {
+            return Ok(HttpsResultResponse {
+                status: 200,
+                payload: json!({
+                    "data": [{ "exited": 1, "pid": req_pid.unwrap_or_default(), "out": "Linux guest 6.8" }]
+                }),
                 certificate_fingerprint: None,
             });
         }
@@ -126,8 +143,12 @@ impl TransportBackend for MockTransport {
     ) -> Result<AccountProvisionResponse, TransportError> {
         self.provisions.lock().push(request);
         Ok(AccountProvisionResponse {
-            generated_password: Zeroizing::new("Provisioned!Pass#9988".to_owned()),
-            payload: json!({ "http_status": 201 }),
+            generated_password: Zeroizing::new(String::new()),
+            payload: json!({
+                "outcome": "succeeded",
+                "http_status": 201,
+                "data": [{ "id": "acct-99" }]
+            }),
         })
     }
 
@@ -155,11 +176,12 @@ impl TransportBackend for MockTransport {
             request.secret.password.as_str()
         );
         Ok(SshResultResponse {
-            exit_code: 0,
+            exit_code: Some(0),
             stdout: secret_echo,
             stderr: String::new(),
             bytes: None,
             host_key_fingerprint: self.expected_ssh_host_fp.lock().clone(),
+            truncated: false,
         })
     }
 
@@ -169,11 +191,12 @@ impl TransportBackend for MockTransport {
     ) -> Result<SshResultResponse, TransportError> {
         self.ssh_uploads.lock().push(request);
         Ok(SshResultResponse {
-            exit_code: 0,
+            exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
             bytes: None,
             host_key_fingerprint: None,
+            truncated: false,
         })
     }
 
@@ -188,11 +211,12 @@ impl TransportBackend for MockTransport {
             .clone()
             .unwrap_or_else(|| b"downloaded line 1\n".to_vec());
         Ok(SshResultResponse {
-            exit_code: 0,
+            exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
             bytes: Some(bytes),
             host_key_fingerprint: None,
+            truncated: false,
         })
     }
 
@@ -288,6 +312,7 @@ impl TransportBackend for MockTransport {
         Ok(BrowserFormResponse {
             url: request.url,
             forms: Vec::new(),
+            element_id_count: None,
         })
     }
 }
@@ -673,7 +698,8 @@ async fn enrollment_details_extend_release_list_and_cross_caller_isolation() {
         .await;
     assert_eq!(lv["vaults"][0]["name"], "TestVault");
 
-    let le = h
+    // Requesting unauthorized `notes` fails closed with `ineligible` (Linux parity).
+    let le_notes_denied = h
         .service
         .dispatch(
             json!({
@@ -681,6 +707,21 @@ async fn enrollment_details_extend_release_list_and_cross_caller_isolation() {
                 "operation": "list_entries",
                 "token": tok,
                 "fields": ["username", "url", "notes"]
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(le_notes_denied["error"], "ineligible");
+
+    let le = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "list_entries",
+                "token": tok,
+                "fields": ["username", "url"],
+                "include_reviewed": true
             }),
             h.ctx(),
         )
@@ -832,7 +873,7 @@ async fn rate_limits_48_and_240_pools_log_sqlite_and_audit_failure_fails_closed(
     let dir_as_db = cfg.join("dir_as_sqlite");
     std::fs::create_dir_all(&dir_as_db).unwrap();
     let bad_activity = ActivityStore::new(dir_as_db);
-    let grants = keeper_policy::GrantStore::load_only(&cfg.join("tokens.json")).unwrap();
+    let grants = keeper_policy::GrantStore::load_only(cfg.join("tokens.json")).unwrap();
     let bad_broker = ScopedBroker::new(
         ws,
         grants,
@@ -923,6 +964,12 @@ async fn use_password_bound_action_https_results_provision_write_status_and_edit
         },
         {
             "vault": h.vault_id.to_string(),
+            "entry": h.acct_entry_id.to_string(),
+            "uses": ["https_results", "https_body"],
+            "origins": ["https://api.example.com"]
+        },
+        {
+            "vault": h.vault_id.to_string(),
             "group": h.group_id.to_string(),
             "edits": ["create_entry"]
         }
@@ -1004,15 +1051,21 @@ async fn use_password_bound_action_https_results_provision_write_status_and_edit
         )
         .await;
     approver.await.unwrap();
-    assert_eq!(prov_res["outcome"], "succeeded");
+    assert_eq!(prov_res["outcome"], "succeeded", "prov_res: {prov_res}");
     assert_eq!(prov_res["http_status"], 201);
+    assert_eq!(prov_res["data"], json!([{ "id": "acct-99" }]));
 
-    // Verify provisioned password was written to real KDBX4 entry!
-    let updated_pw = h
+    // Linux parity: non-destructive account provisioning reads existing KDBX4 password without overwriting it!
+    let unchanged_pw = h
         .vault_provider
         .with_vault(h.vault_id, |v| v.entry_password(h.acct_entry_id))
         .unwrap();
-    assert_eq!(updated_pw.as_str(), "Provisioned!Pass#9988");
+    assert_eq!(unchanged_pw.as_str(), "InitialTemp#00");
+    let last_prov = h.transport.provisions.lock().last().unwrap().clone();
+    assert_eq!(
+        last_prov.account_secret.as_ref().unwrap().password.as_str(),
+        "InitialTemp#00"
+    );
 
     // Check write_status for the receipt.
     let ws = h
@@ -1134,7 +1187,7 @@ async fn ssh_sudo_invariant_tofu_pin_mismatch_upload_download_and_reuse() {
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_sudo["error"], "declined");
+    assert_eq!(denied_sudo["error"], "ineligible");
 
     // Token B with ssh_exec + ssh_sudo + ssh_sftp and sudo_entry.
     let tok = sha256_hex(b"tok-ssh-full-123456");
@@ -1157,6 +1210,14 @@ async fn ssh_sudo_invariant_tofu_pin_mismatch_upload_download_and_reuse() {
         ]),
     )
     .await;
+
+    // Enable ssh_reuse so reuse permits are issued when approved with reuse_minutes.
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::SshReuse, true)
+            .unwrap();
+    }
 
     // Trigger TOFU pin prompt on first ssh_exec, then retry with pinned key and reuse_minutes=5!
     let pin1 = "a".repeat(64);
@@ -1280,11 +1341,35 @@ async fn console_guest_and_workflow_end_to_end() {
     .await;
 
     let console_req = json!({
-        "type": "https_results",
         "origin": "https://api.example.com",
-        "request": { "path": "/console", "auth": "bearer", "method": "GET" },
-        "result": { "path": "", "columns": ["id"] }
+        "login": {
+            "path": "/api/login",
+            "method": "POST",
+            "json": { "username": "{{username}}", "password": "{{password}}" },
+            "capture": { "sid": "/data/ticket" }
+        },
+        "connect": {
+            "path": "/api/vncproxy",
+            "method": "POST",
+            "auth": "session",
+            "headers": { "Authorization": "Bearer {{session.sid}}" },
+            "capture": { "port": "/data/port", "ticket": "/data/ticket" }
+        },
+        "socket": {
+            "path": "/websockify",
+            "headers": { "Cookie": "PVEAuthCookie={{session.sid}}" },
+            "query": { "port": "{{session.port}}", "vncticket": "{{session.ticket}}" },
+            "password": "{{session.ticket}}"
+        }
     });
+
+    // Enable console_open reuse permits so reuse_minutes is issued.
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_guest_auto_approval(keeper_policy::GuestAutoApprovalKey::ConsoleOpen, true)
+            .unwrap();
+    }
 
     // Console open -> view status_only -> view image -> input -> close -> expire.
     let app_c = h.spawn_auto_approver(true);
@@ -1348,7 +1433,7 @@ async fn console_guest_and_workflow_end_to_end() {
                 "operation": "console_input",
                 "token": tok,
                 "console": console_id,
-                "events": [{ "type": "key", "code": "Enter" }]
+                "events": [{ "key": "Enter" }, { "text": "ls" }, { "x": 10, "y": 20 }]
             }),
             h.ctx(),
         )
@@ -1384,8 +1469,7 @@ async fn console_guest_and_workflow_end_to_end() {
         .await;
     assert_eq!(after_close["error"], "console_closed");
 
-    // Guest run (acknowledged) -> guest_status (polled data) -> guest_release.
-    *h.transport.guest_acknowledged.lock() = true;
+    // Guest run (multiline command + Linux GuestWorkflowDescriptor) -> live guest_status poll -> guest_release.
     let guest_rec = Uuid::new_v4();
     let app_g = h.spawn_auto_approver(true);
     let grun = h
@@ -1397,21 +1481,28 @@ async fn console_guest_and_workflow_end_to_end() {
                 "token": tok,
                 "entry": h.entry_id.to_string(),
                 "receipt": guest_rec.to_string(),
-                "command": "uname -a",
+                "command": "uname -a\nid",
                 "workflow": {
-                    "type": "https_results",
                     "origin": "https://api.example.com",
-                    "approve_write_once": true,
-                    "request": { "path": "/guest/exec", "auth": "bearer", "method": "POST" },
-                    "result": { "path": "", "columns": ["id"] }
+                    "body_type": "json",
+                    "command_field": "command",
+                    "job_query": "pid",
+                    "submit": {
+                        "request": { "path": "/guest/exec", "auth": "bearer", "method": "POST" },
+                        "job_path": "/data/pid"
+                    },
+                    "poll": {
+                        "request": { "path": "/guest/status", "auth": "bearer", "method": "GET" },
+                        "result": { "path": "/data", "columns": ["exited", "pid", "out"] }
+                    }
                 }
             }),
             h.ctx(),
         )
         .await;
     app_g.await.unwrap();
-    assert_eq!(grun["id"], guest_rec.to_string());
-    assert_eq!(grun["outcome"], "acknowledged");
+    assert_eq!(grun["id"], guest_rec.to_string(), "grun: {grun}");
+    assert_eq!(grun["outcome"], "succeeded");
     assert!(grun.get("reuse_expires_in").is_none());
 
     let gstat = h
@@ -1426,8 +1517,9 @@ async fn console_guest_and_workflow_end_to_end() {
             h.ctx(),
         )
         .await;
-    assert_eq!(gstat["outcome"], "succeeded");
-    assert!(gstat["data"].as_array().is_some());
+    assert_eq!(gstat["outcome"], "succeeded", "gstat: {gstat}");
+    assert_eq!(gstat["data"][0]["pid"], "4242");
+    assert_eq!(gstat["data"][0]["out"], "Linux guest 6.8");
 
     let grel = h
         .service
@@ -1497,10 +1589,26 @@ async fn console_guest_and_workflow_end_to_end() {
                             "kind": "guest",
                             "command": "tail {create_job}",
                             "request": {
-                                "path": "/jobs/{create_job}/guest",
-                                "auth": "bearer",
-                                "method": "POST",
-                                "json": { "job_id": { "$from": "create_job" } }
+                                "body_type": "json",
+                                "command_field": "command",
+                                "job_query": "pid",
+                                "submit": {
+                                    "request": {
+                                        "path": "/jobs/{create_job}/guest",
+                                        "auth": "bearer",
+                                        "method": "POST",
+                                        "json": { "job_id": { "$from": "create_job" } }
+                                    },
+                                    "job_path": "/data/pid"
+                                },
+                                "poll": {
+                                    "request": {
+                                        "path": "/jobs/{create_job}/status",
+                                        "auth": "bearer",
+                                        "method": "GET"
+                                    },
+                                    "result": { "path": "/data", "columns": ["exited"] }
+                                }
                             }
                         }
                     ]
@@ -1540,8 +1648,8 @@ async fn console_guest_and_workflow_end_to_end() {
         .await;
     assert_eq!(step1["outcome"], "succeeded");
 
-    // Step 2 guest substitutes `{create_job}` -> `42` and `{ "$from": "create_job" }` -> `42`.
-    let app_step2 = h.spawn_auto_approver(true);
+    // Step 2 guest substitutes `{create_job}` -> `42` and `{ "$from": "create_job" }` -> `42`
+    // WITHOUT any second owner approval prompt (approved_step bypass!).
     let step2 = h
         .service
         .dispatch(
@@ -1555,12 +1663,11 @@ async fn console_guest_and_workflow_end_to_end() {
             h.ctx(),
         )
         .await;
-    app_step2.await.unwrap();
     assert_eq!(step2["outcome"], "succeeded", "step2: {step2}");
     let last_req = h.transport.https_results.lock().last().unwrap().clone();
-    assert_eq!(last_req.descriptor["command"], "tail 42");
     assert_eq!(last_req.descriptor["request"]["path"], "/jobs/42/guest");
     assert_eq!(last_req.descriptor["request"]["json"]["job_id"], 42);
+    assert_eq!(last_req.descriptor["request"]["json"]["command"], "tail 42");
 }
 
 #[tokio::test]
@@ -1774,10 +1881,26 @@ async fn console_view_defaults_image_and_rejects_contradictory_flags() {
                 "token": tok,
                 "entry": h.entry_id.to_string(),
                 "request": {
-                    "type": "https_results",
                     "origin": "https://api.example.com",
-                    "request": { "path": "/console", "auth": "bearer", "method": "GET" },
-                    "result": { "path": "", "columns": ["id"] }
+                    "login": {
+                        "path": "/api/login",
+                        "method": "POST",
+                        "json": { "username": "{{username}}", "password": "{{password}}" },
+                        "capture": { "sid": "/data/ticket" }
+                    },
+                    "connect": {
+                        "path": "/api/vncproxy",
+                        "method": "POST",
+                        "auth": "session",
+                        "headers": { "Authorization": "Bearer {{session.sid}}" },
+                        "capture": { "port": "/data/port", "ticket": "/data/ticket" }
+                    },
+                    "socket": {
+                        "path": "/websockify",
+                        "headers": { "Cookie": "PVEAuthCookie={{session.sid}}" },
+                        "query": { "port": "{{session.port}}", "vncticket": "{{session.ticket}}" },
+                        "password": "{{session.ticket}}"
+                    }
                 }
             }),
             h.ctx(),
@@ -1991,6 +2114,11 @@ async fn custom_attributes_and_all_six_entry_fields_and_bound_saved_actions() {
             "action": "bearer_api",
             "uses": ["https", "https_body", "https_results"],
             "origins": ["https://api.example.com"]
+        }, {
+            "vault": h.vault_id.to_string(),
+            "entry": h.acct_entry_id.to_string(),
+            "uses": ["https_body", "https_results"],
+            "origins": ["https://api.example.com"]
         }]),
     )
     .await;
@@ -2165,7 +2293,7 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_login["error"], "declined", "denied_login: {denied_login}");
+    assert_eq!(denied_login["error"], "ineligible", "denied_login: {denied_login}");
 
     let denied_tmpl = h
         .service
@@ -2190,7 +2318,7 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_tmpl["error"], "declined", "denied_tmpl: {denied_tmpl}");
+    assert_eq!(denied_tmpl["error"], "ineligible", "denied_tmpl: {denied_tmpl}");
 
     let denied_guest = h
         .service
@@ -2203,22 +2331,29 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
                 "receipt": Uuid::new_v4().to_string(),
                 "command": "uname",
                 "workflow": {
-                    "type": "https_results",
                     "origin": "https://api.example.com",
-                    "approve_write_once": true,
-                    "request": {
-                        "path": "/guest/exec",
-                        "auth": "template",
-                        "method": "POST",
-                        "headers": { "X-Otp": "{{totp}}" }
+                    "body_type": "json",
+                    "command_field": "command",
+                    "job_query": "pid",
+                    "submit": {
+                        "request": {
+                            "path": "/guest/exec",
+                            "auth": "template",
+                            "method": "POST",
+                            "headers": { "X-Otp": "{{totp}}" }
+                        },
+                        "job_path": "/data/pid"
                     },
-                    "result": { "path": "", "columns": ["id"] }
+                    "poll": {
+                        "request": { "path": "/guest/status", "auth": "bearer", "method": "GET" },
+                        "result": { "path": "/data", "columns": ["exited"] }
+                    }
                 }
             }),
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_guest["error"], "declined", "denied_guest: {denied_guest}");
+    assert_eq!(denied_guest["error"], "ineligible", "denied_guest: {denied_guest}");
 
     let denied_wf = h
         .service
@@ -2248,9 +2383,9 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_wf["error"], "declined", "denied_wf: {denied_wf}");
+    assert_eq!(denied_wf["error"], "ineligible", "denied_wf: {denied_wf}");
 
-    // 2. NetworkedCommand binary upload works WITHOUT `https_body` and passes `input_bytes`.
+    // 2. NetworkedCommand binary upload works WITHOUT `https_body`, uses Socks5HttpsProxy for https://, and passes `input_bytes`.
     let upload_bytes = b"networked-command-stdin-\x00\x01\xff".to_vec();
     let mut upload_ctx = h.ctx();
     upload_ctx.upload = Some(upload_bytes.clone());
@@ -2283,7 +2418,9 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         recorded_net.input_bytes.as_ref().map(|z| z.as_slice()),
         Some(upload_bytes.as_slice())
     );
-    assert!(recorded_net.spec.validate(false).is_ok());
+    assert!(recorded_net.spec.requires_wfp());
+    assert!(recorded_net.spec.validate(true).is_ok());
+    assert!(recorded_net.spec.validate(false).is_err());
 
     // 3. Unused binary upload on `local_command` is rejected with `invalid_request`.
     let mut bad_upload_ctx = h.ctx();
@@ -2338,4 +2475,334 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         let proto = err.into_protocol_error(&[]);
         assert_eq!(proto.error, keeper_core::protocol::ErrorCode::Unavailable);
     }
+}
+
+#[tokio::test]
+async fn linux_parity_security_hardening_and_auto_approval_regression() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+
+    // 1. P0-1: Unauthenticated secret-guessing oracle MUST fail with `token_required` (NOT `invalid_request`)
+    // even when a request parameter contains the real vault password!
+    let oracle_probe = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https",
+                    "url": "https://api.example.com/probe",
+                    "auth": "bearer",
+                    "method": "POST",
+                    "json": { "guess": h.entry_password }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        oracle_probe["error"], "token_required",
+        "unauthenticated oracle probe leaked secret check: {oracle_probe}"
+    );
+
+    // 2. Bearer-token echo inside request parameters is rejected with `invalid_request`.
+    let tok = sha256_hex(b"tok-hardening-regression-123456");
+    let token_echo = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "discover",
+                "token": tok,
+                "query": tok
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(token_echo["error"], "invalid_request", "token_echo: {token_echo}");
+
+    // 3. `discover` logs an Activity audit row.
+    let disc = h
+        .service
+        .dispatch(json!({ "version": 1, "operation": "discover" }), h.ctx())
+        .await;
+    assert!(disc["vaults"].is_array());
+    {
+        let st = h.service.scoped().lock_state();
+        let recent = st
+            .activity
+            .rows(&keeper_policy::ActivityQueryFilter::default())
+            .unwrap();
+        assert!(
+            recent.iter().any(|r| r.action == "Discover vaults"),
+            "missing Discover vaults activity row"
+        );
+    }
+
+    // 4. `list_entries(fields: ["notes"])` scrubs entry password embedded in notes!
+    let secret_pw = h.entry_password.clone();
+    h.vault_provider
+        .with_vault_mut(h.vault_id, |v| {
+            let spec = keeper_vault::VaultEditSpec::UpdateEntry {
+                entry_id: h.entry_id,
+                title: None,
+                username: None,
+                url: None,
+                notes: Some(format!("Line 1\nPassword is {secret_pw} here\nLine 3")),
+                password: None,
+                generate_password: false,
+            };
+            let _ = v.apply_edit_in_memory(&spec, false)?;
+            Ok(())
+        })
+        .unwrap();
+
+    h.enroll_and_approve(
+        &tok,
+        "hardening-agent",
+        json!([
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "metadata": true,
+                "notes": true,
+                "uses": ["https_results", "ssh_exec", "ssh_sftp"],
+                "origins": ["https://api.example.com", "ssh://ssh.example.com:22"]
+            },
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.sudo_entry_id.to_string(),
+                "uses": ["ssh_exec", "ssh_sudo"],
+                "origins": ["ssh://ssh.example.com:22"]
+            }
+        ]),
+    )
+    .await;
+
+    let le = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "list_entries",
+                "token": tok,
+                "fields": ["notes"]
+            }),
+            h.ctx(),
+        )
+        .await;
+    let notes = le["entries"][0]["notes"].as_str().unwrap();
+    assert!(!notes.contains(&h.entry_password), "password leaked in notes: {notes}");
+    assert!(notes.contains("[REDACTED]"));
+    assert!(notes.contains('\n'), "multiline notes should preserve newlines");
+
+    // 5. `list_vaults` respects `requires_review(ReviewActionKey::ListVaults)` and logs Activity.
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::ListVaults, true)
+            .unwrap();
+    }
+    let app_lv = h.spawn_auto_approver(true);
+    let lv = h
+        .service
+        .dispatch(
+            json!({ "version": 1, "operation": "list_vaults", "token": tok }),
+            h.ctx(),
+        )
+        .await;
+    app_lv.await.unwrap();
+    assert_eq!(lv["vaults"][0]["name"], "TestVault");
+    {
+        let st = h.service.scoped().lock_state();
+        let recent = st
+            .activity
+            .rows(&keeper_policy::ActivityQueryFilter::default())
+            .unwrap();
+        assert!(recent.iter().any(|r| r.action == "List vaults"));
+    }
+
+    // 6. Incremental `request_access(mode: "add")` adding `https_body` onto existing `https_results` entry works!
+    let add_change = Uuid::new_v4();
+    let add_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": tok,
+                "request": {
+                    "mode": "add",
+                    "change_id": add_change.to_string(),
+                    "items": [{
+                        "vault": h.vault_id.to_string(),
+                        "entry": h.entry_id.to_string(),
+                        "uses": ["https_body"],
+                        "origins": ["https://api.example.com"]
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(add_res["status"], "pending", "incremental mode=add failed: {add_res}");
+
+    // 7. SSH: separate `sudo_entry` authorized even though primary entry ONLY has `ssh_exec` (no `ssh_sudo`),
+    // AND `SHA256:<b64>` OpenSSH host-key fingerprint accepted, AND `ssh_download(base64)` rejects secret bytes!
+    let host_fp_hex = "a".repeat(64);
+    let raw_fp_bytes = vec![0xaa; 32];
+    let openssh_fp = format!("SHA256:{}", base64_no_pad(&raw_fp_bytes));
+    *h.transport.expected_ssh_host_fp.lock() = Some(host_fp_hex.clone());
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseSsh, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseSshSftp, false)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::SshFirstPin, true)
+            .unwrap();
+    }
+    let ssh_sudo_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_exec",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "host_key_sha256": openssh_fp,
+                "command": "whoami",
+                "sudo": true,
+                "sudo_entry": h.sudo_entry_id.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(ssh_sudo_res["outcome"], "succeeded", "ssh_sudo_res: {ssh_sudo_res}");
+
+    // ssh_download(base64) containing vault password MUST be rejected!
+    *h.transport.ssh_download_bytes.lock() =
+        Some(format!("prefix {} suffix", h.entry_password).into_bytes());
+    let b64_leak = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_download",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "remote_path": "/etc/secret",
+                "encoding": "base64"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(b64_leak["error"], "invalid_response", "b64_leak: {b64_leak}");
+
+    // 8. Unordered independent workflow steps + `ScopedAutoApprovalKey::Workflow` auto-approval!
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseHttps, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::ReadResults, false)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::Workflow, true)
+            .unwrap();
+    }
+    let wf_id = Uuid::new_v4();
+    let wf_req = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok,
+                "request": {
+                    "id": wf_id.to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [
+                        {
+                            "name": "step_a",
+                            "kind": "write",
+                            "request": { "path": "/a", "auth": "bearer", "method": "POST" },
+                            "result": { "path": "", "columns": ["id"] }
+                        },
+                        {
+                            "name": "step_b",
+                            "kind": "write",
+                            "request": { "path": "/b", "auth": "bearer", "method": "POST" },
+                            "result": { "path": "", "columns": ["id"] }
+                        }
+                    ]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(wf_req["id"], wf_id.to_string(), "auto-approved workflow failed: {wf_req}");
+
+    // Run step_b BEFORE step_a (independent steps can run in any order!).
+    let run_b = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_run",
+                "token": tok,
+                "workflow": wf_id.to_string(),
+                "step": "step_b"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(run_b["outcome"], "succeeded", "unordered step_b failed: {run_b}");
+
+    // 9. Queueing `request_access` and `extend_access` succeeds while paused (only execution blocked).
+    h.service.scoped().set_paused(true, false).unwrap();
+    let paused_ext = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "extend_access",
+                "token": tok,
+                "days": 5
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(paused_ext["status"], "pending", "paused extend_access: {paused_ext}");
+    h.service.scoped().set_paused(false, false).unwrap();
+}
+
+fn base64_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
 }

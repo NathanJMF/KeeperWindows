@@ -14,8 +14,8 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::security::{
-    require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind,
-    ReviewModalGuard, ReviewSecurityError, ValidatedReviewDecision,
+    require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind, ReviewModalGuard,
+    ReviewSecurityError, ValidatedReviewDecision,
 };
 
 /// Default token lifespan in days matching Linux `DEFAULT_TOKEN_LIFESPAN_DAYS`.
@@ -350,11 +350,25 @@ pub struct ToggleOptionMeta {
 /// Agent integration setup card displayed in Settings -> Connect an Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentClientSnippetDto {
+    pub id: String,
     pub key: String,
     pub label: String,
     pub skill_path: String,
     pub mcp_path: Option<String>,
     pub installed: bool,
+    pub configured: bool,
+    pub skill_installed: bool,
+    pub mcp_configured: bool,
+}
+
+/// Outcome returned after installing or verifying a client's Keeper skill and MCP integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientIntegrationInstallResult {
+    pub client_id: String,
+    pub configured: bool,
+    pub skill_installed: bool,
+    pub mcp_configured: bool,
+    pub message: String,
 }
 
 /// Complete Settings DTO mirroring `access.json`, `desktop-notifications.json`, and client setup.
@@ -390,6 +404,7 @@ pub struct AccessSettingsDto {
     pub mcp_command: String,
     pub mcp_json_snippet: String,
     pub codex_toml_snippet: String,
+    pub vscode_mcp_json_snippet: String,
     pub agent_clients: Vec<AgentClientSnippetDto>,
 }
 
@@ -478,6 +493,7 @@ pub trait WorkspaceService: Send + Sync {
         remember: bool,
     ) -> Result<VaultSummary, ServiceError>;
     async fn lock_vault(&self, vault_id: &str) -> Result<VaultSummary, ServiceError>;
+    async fn forget_saved_password(&self, vault_id: &str) -> Result<VaultSummary, ServiceError>;
     async fn lock_all_vaults(&self) -> Result<(), ServiceError>;
     async fn unlock_all_vaults(&self) -> Result<Vec<VaultSummary>, ServiceError>;
     async fn add_vault(
@@ -516,7 +532,17 @@ pub trait WorkspaceService: Send + Sync {
         &self,
         patch: SettingsUpdateDto,
     ) -> Result<AccessSettingsDto, ServiceError>;
+    async fn install_client_integration(
+        &self,
+        client_id: &str,
+    ) -> Result<ClientIntegrationInstallResult, ServiceError>;
     async fn set_desktop_locked(&self, locked: bool) -> Result<AgentStatusDto, ServiceError>;
+    fn has_active_review_modal(&self) -> bool {
+        false
+    }
+    fn request_popups_enabled(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -540,18 +566,10 @@ struct RawMockGroup {
     path: Vec<String>,
 }
 
+#[derive(Default)]
 struct MockClipboardBuffer {
     value: Option<Zeroizing<String>>,
     expires_at_epoch: Option<i64>,
-}
-
-impl Default for MockClipboardBuffer {
-    fn default() -> Self {
-        Self {
-            value: None,
-            expires_at_epoch: None,
-        }
-    }
 }
 
 impl MockClipboardBuffer {
@@ -580,6 +598,7 @@ impl MockClipboardBuffer {
 struct MockState {
     desktop_locked: bool,
     broker_enabled: bool,
+    manual_paused: bool,
     notice: Option<String>,
     vaults: BTreeMap<String, MockVaultData>,
     grants: Vec<GrantRow>,
@@ -616,6 +635,7 @@ impl MockWorkspaceService {
             state: RwLock::new(MockState {
                 desktop_locked: false,
                 broker_enabled: true,
+                manual_paused: settings.agent_paused,
                 notice: None,
                 vaults,
                 grants,
@@ -764,14 +784,26 @@ pub(crate) fn sync_option_metadata(settings: &mut AccessSettingsDto) {
         ("list_entries", "Groups and Entries - Read", None),
         ("rename_group", "Groups - Update Name", None),
         ("move_group", "Groups - Move", None),
-        ("recycle_group", "Groups - Delete (Move to Recycle Bin)", None),
+        (
+            "recycle_group",
+            "Groups - Delete (Move to Recycle Bin)",
+            None,
+        ),
         ("create_entry", "Entries - Create", None),
         ("update_entry", "Entries - Update", None),
         ("move_entry", "Entries - Move", None),
-        ("recycle_entry", "Entries - Delete (Move to Recycle Bin)", None),
+        (
+            "recycle_entry",
+            "Entries - Delete (Move to Recycle Bin)",
+            None,
+        ),
         ("use_https", "Passwords - HTTPS Requests", None),
         ("use_local_command", "Passwords - Local Commands", None),
-        ("use_networked_command", "Passwords - Networked Commands", None),
+        (
+            "use_networked_command",
+            "Passwords - Networked Commands",
+            None,
+        ),
         ("use_browser", "Passwords - Browser Sign-ins", None),
         ("use_ssh", "Passwords - SSH Commands", None),
         ("use_ssh_sftp", "Passwords - SSH File Transfers", None),
@@ -818,10 +850,7 @@ pub(crate) fn sync_option_metadata(settings: &mut AccessSettingsDto) {
             key: key.to_string(),
             label: label.to_string(),
             description: Some(desc.to_string()),
-            enabled: settings
-                .auto_approve_guest_actions
-                .iter()
-                .any(|k| k == key),
+            enabled: settings.auto_approve_guest_actions.iter().any(|k| k == key),
             available: master,
         })
         .collect();
@@ -1086,7 +1115,10 @@ impl WorkspaceService for MockWorkspaceService {
             entry.password.clone()
         };
         guard.clipboard.set(secret, current_epoch_secs());
-        guard.notice = Some("Password copied to secure clipboard (excluded from Windows Clipboard History).".to_string());
+        guard.notice = Some(
+            "Password copied to secure clipboard (excluded from Windows Clipboard History)."
+                .to_string(),
+        );
         Ok(ClipboardCopyReceipt {
             vault_id: vault_id.to_string(),
             entry_id: entry_id.to_string(),
@@ -1118,10 +1150,9 @@ impl WorkspaceService for MockWorkspaceService {
                 .iter()
                 .find(|e| e.detail.id == entry_id)
                 .ok_or_else(|| ServiceError::NotFound(format!("Entry {entry_id}")))?;
-            entry
-                .totp_code
-                .clone()
-                .ok_or_else(|| ServiceError::Validation("This entry has no TOTP configured.".into()))?
+            entry.totp_code.clone().ok_or_else(|| {
+                ServiceError::Validation("This entry has no TOTP configured.".into())
+            })?
         };
         guard.clipboard.set(totp, current_epoch_secs());
         guard.notice = Some("TOTP code copied to secure clipboard.".to_string());
@@ -1192,6 +1223,16 @@ impl WorkspaceService for MockWorkspaceService {
         }
         guard.clipboard.clear();
         Ok(summary)
+    }
+
+    async fn forget_saved_password(&self, vault_id: &str) -> Result<VaultSummary, ServiceError> {
+        let mut guard = self.state.write();
+        let vault = guard
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
+        vault.summary.has_saved_password = false;
+        Ok(vault.summary.clone())
     }
 
     async fn lock_all_vaults(&self) -> Result<(), ServiceError> {
@@ -1313,6 +1354,7 @@ impl WorkspaceService for MockWorkspaceService {
                 "Cannot resume agent access while desktop is locked.".into(),
             ));
         }
+        guard.manual_paused = paused;
         guard.settings.agent_paused = paused;
         for item in &mut guard.pending_reviews {
             item.agent_paused = paused;
@@ -1447,7 +1489,7 @@ impl WorkspaceService for MockWorkspaceService {
             grant.display_status = match status {
                 GrantStatus::Active => {
                     if grant.credential_changed {
-                        "Active · Credential Changed".to_string()
+                        "Credential Changed".to_string()
                     } else if grant.workflow_name.is_some() {
                         "Workflow Only".to_string()
                     } else {
@@ -1605,9 +1647,12 @@ impl WorkspaceService for MockWorkspaceService {
             .find(|r| r.request_id == request_id)
             .cloned()
             .ok_or_else(|| ServiceError::NotFound(format!("Pending review {request_id}")))?;
-        guard
-            .modal_guard
-            .open_modal(&item.request_id, item.kind, current_epoch_ms(), item.expires_at_ms)?;
+        guard.modal_guard.open_modal(
+            &item.request_id,
+            item.kind,
+            current_epoch_ms(),
+            item.expires_at_ms,
+        )?;
         Ok(item)
     }
 
@@ -1635,6 +1680,7 @@ impl WorkspaceService for MockWorkspaceService {
                     "Broker is unavailable to resume agent access.".into(),
                 ));
             }
+            guard.manual_paused = false;
             guard.settings.agent_paused = false;
             for other in &mut guard.pending_reviews {
                 other.agent_paused = false;
@@ -1942,6 +1988,36 @@ impl WorkspaceService for MockWorkspaceService {
         Ok(s.clone())
     }
 
+    async fn install_client_integration(
+        &self,
+        client_id: &str,
+    ) -> Result<ClientIntegrationInstallResult, ServiceError> {
+        let mut guard = self.state.write();
+        let needle = client_id.trim().to_ascii_lowercase();
+        let client = guard
+            .settings
+            .agent_clients
+            .iter_mut()
+            .find(|c| c.id.eq_ignore_ascii_case(&needle) || c.key.eq_ignore_ascii_case(&needle))
+            .ok_or_else(|| {
+                ServiceError::Validation(format!("Unsupported client integration: {client_id}"))
+            })?;
+        client.installed = true;
+        client.skill_installed = true;
+        client.mcp_configured = true;
+        client.configured = true;
+        Ok(ClientIntegrationInstallResult {
+            client_id: client.id.clone(),
+            configured: true,
+            skill_installed: true,
+            mcp_configured: true,
+            message: format!(
+                "Configured Keeper skill and MCP integration for {}.",
+                client.label
+            ),
+        })
+    }
+
     async fn set_desktop_locked(&self, locked: bool) -> Result<AgentStatusDto, ServiceError> {
         let mut guard = self.state.write();
         guard.desktop_locked = locked;
@@ -1960,11 +2036,22 @@ impl WorkspaceService for MockWorkspaceService {
                     }
                 }
             }
-            if guard.settings.resume_on_desktop_unlock {
+            if guard.settings.resume_on_desktop_unlock
+                && !guard.manual_paused
+                && guard.broker_enabled
+            {
                 guard.settings.agent_paused = false;
             }
         }
         Ok(compute_status(&mut guard, current_epoch_secs()))
+    }
+
+    fn has_active_review_modal(&self) -> bool {
+        self.state.read().modal_guard.active().is_some()
+    }
+
+    fn request_popups_enabled(&self) -> bool {
+        self.state.read().settings.request_popups
     }
 }
 
@@ -2195,32 +2282,30 @@ fn build_mock_grants(now_secs: i64) -> Vec<GrantRow> {
             can_extend: false,
             pending_review_id: Some("grant:grant-pending-01".into()),
             pending_review_kind: Some(ReviewKind::AccessRequest),
-            scopes: vec![
-                ScopeRow {
-                    id: "scope-p-1".into(),
-                    vault_id: "vault-work".into(),
-                    vault_name: "Work Vault".into(),
-                    vault_locked: false,
-                    target_kind: "entry".into(),
-                    target_id: "ent-bastion-ssh".into(),
-                    resource_path: vec![
-                        "Work Vault".into(),
-                        "Production".into(),
-                        "SSH & Bastion".into(),
-                        "Bastion Host (Zeus)".into(),
-                    ],
-                    permissions: vec![
-                        "Entry Metadata".into(),
-                        "Username".into(),
-                        "Run SSH Commands".into(),
-                        "Transfer Files Over SSH".into(),
-                    ],
-                    uses: vec!["ssh_exec".into(), "ssh_sftp".into()],
-                    origins: vec!["ssh://bastion.prod.internal:22".into()],
-                    edits: vec![],
-                    credential_changed: false,
-                },
-            ],
+            scopes: vec![ScopeRow {
+                id: "scope-p-1".into(),
+                vault_id: "vault-work".into(),
+                vault_name: "Work Vault".into(),
+                vault_locked: false,
+                target_kind: "entry".into(),
+                target_id: "ent-bastion-ssh".into(),
+                resource_path: vec![
+                    "Work Vault".into(),
+                    "Production".into(),
+                    "SSH & Bastion".into(),
+                    "Bastion Host (Zeus)".into(),
+                ],
+                permissions: vec![
+                    "Entry Metadata".into(),
+                    "Username".into(),
+                    "Run SSH Commands".into(),
+                    "Transfer Files Over SSH".into(),
+                ],
+                uses: vec!["ssh_exec".into(), "ssh_sftp".into()],
+                origins: vec!["ssh://bastion.prod.internal:22".into()],
+                edits: vec![],
+                credential_changed: false,
+            }],
         },
         GrantRow {
             id: "grant-active-01".into(),
@@ -2284,7 +2369,7 @@ fn build_mock_grants(now_secs: i64) -> Vec<GrantRow> {
         GrantRow {
             id: "grant-stale-01".into(),
             status: GrantStatus::Active,
-            display_status: "Active · Credential Changed".into(),
+            display_status: "Credential Changed".into(),
             identity: "claude-code".into(),
             project: "Infra-Automation".into(),
             model: Some("claude-sonnet-5-5".into()),
@@ -2493,7 +2578,9 @@ fn build_mock_activity(now_secs: i64) -> Vec<ActivityRow> {
             group_name: Some("Production / Cloud APIs".into()),
             entry_id: Some("ent-github-pat".into()),
             entry_title: Some("GitHub Release Token".into()),
-            destination: Some("https://api.github.com/repos/NathanJMF/KeeperWindows/releases".into()),
+            destination: Some(
+                "https://api.github.com/repos/NathanJMF/KeeperWindows/releases".into(),
+            ),
             decision: Some("Auto-approved by token scope".into()),
             detail: None,
             note: Some("Checking latest release tag before drafting M1 bundle.".into()),
@@ -2560,7 +2647,9 @@ fn build_mock_activity(now_secs: i64) -> Vec<ActivityRow> {
             detail: None,
             note: Some("Granting scoped release verification token for 3 days.".into()),
             token_id: Some("grant-active-01".into()),
-            scope: Some("GitHub Release Token (https, https_results), Staging (update_entry)".into()),
+            scope: Some(
+                "GitHub Release Token (https, https_results), Staging (update_entry)".into(),
+            ),
             http_status: None,
             workflow_step: None,
             edit_request_id: None,
@@ -2631,20 +2720,7 @@ fn build_mock_activity(now_secs: i64) -> Vec<ActivityRow> {
 }
 
 fn build_default_settings() -> AccessSettingsDto {
-    let mcp_command = r"C:\Program Files\Keeper\keeper-connect.exe".to_string();
-    let mcp_json_snippet = serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "keeper": {
-                "command": mcp_command,
-                "args": []
-            }
-        }
-    }))
-    .unwrap_or_default();
-    let codex_toml_snippet = format!(
-        "[mcp_servers.keeper]\ncommand = {}\nargs = []",
-        serde_json::to_string(&mcp_command).unwrap_or_default()
-    );
+    let bundle = crate::setup::build_windows_client_setup(None, None, None);
 
     let mut settings = AccessSettingsDto {
         request_popups: true,
@@ -2673,33 +2749,12 @@ fn build_default_settings() -> AccessSettingsDto {
         guest_options: vec![],
         scoped_options: vec![],
         token_danger_options: vec![],
-        skill_path: r"%USERPROFILE%\Documents\Skills\Keeper\SKILL.md".into(),
-        mcp_command,
-        mcp_json_snippet,
-        codex_toml_snippet,
-        agent_clients: vec![
-            AgentClientSnippetDto {
-                key: "antigravity".into(),
-                label: "Antigravity".into(),
-                skill_path: r"%USERPROFILE%\.gemini\config\skills\keeper\SKILL.md".into(),
-                mcp_path: Some(r"%USERPROFILE%\.gemini\config\mcp_config.json".into()),
-                installed: true,
-            },
-            AgentClientSnippetDto {
-                key: "codex".into(),
-                label: "Codex".into(),
-                skill_path: r"%USERPROFILE%\.codex\skills\keeper\SKILL.md".into(),
-                mcp_path: Some(r"%USERPROFILE%\.codex\config.toml".into()),
-                installed: true,
-            },
-            AgentClientSnippetDto {
-                key: "claude".into(),
-                label: "Claude Code".into(),
-                skill_path: r"%USERPROFILE%\.claude\skills\keeper\SKILL.md".into(),
-                mcp_path: Some(r"%USERPROFILE%\.claude.json".into()),
-                installed: false,
-            },
-        ],
+        skill_path: bundle.paths.skill_path,
+        mcp_command: bundle.paths.keeper_connect_exe,
+        mcp_json_snippet: bundle.mcp_json_snippet,
+        codex_toml_snippet: bundle.codex_toml_snippet,
+        vscode_mcp_json_snippet: bundle.vscode_mcp_json_snippet,
+        agent_clients: bundle.clients,
     };
     sync_option_metadata(&mut settings);
     settings
@@ -2719,12 +2774,18 @@ mod tests {
         assert!(!work.locked);
         assert!(recovery.locked);
 
-        let entries = svc.list_entries("vault-work", None, Some("github")).await.unwrap();
+        let entries = svc
+            .list_entries("vault-work", None, Some("github"))
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 1);
         let serialized = serde_json::to_string(&entries[0]).unwrap();
         assert!(!serialized.contains("ghp_MockToken987654321"));
 
-        let detail = svc.get_entry_detail("vault-work", "ent-github-pat").await.unwrap();
+        let detail = svc
+            .get_entry_detail("vault-work", "ent-github-pat")
+            .await
+            .unwrap();
         let detail_json = serde_json::to_string(&detail).unwrap();
         assert!(!detail_json.contains("ghp_MockToken987654321"));
         assert!(detail.has_totp);
@@ -2815,9 +2876,14 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err, ServiceError::Security(ReviewSecurityError::NoActiveModal));
+        assert_eq!(
+            err,
+            ServiceError::Security(ReviewSecurityError::NoActiveModal)
+        );
 
-        svc.open_review_modal("grant:grant-pending-01").await.unwrap();
+        svc.open_review_modal("grant:grant-pending-01")
+            .await
+            .unwrap();
 
         // Keyboard submission must fail.
         let kb_err = svc

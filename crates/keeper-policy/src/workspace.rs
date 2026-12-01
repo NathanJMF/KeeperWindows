@@ -14,8 +14,8 @@ use crate::discovery::{
 use crate::error::{PolicyError, PolicyResult};
 use crate::settings::{
     read_strict_json_file, uuid_text, validate_label, write_private_json, AccessSettings,
-    AccessStore, DesktopNotificationsStore, SavedAction, MAX_TOKEN_LIFESPAN_DAYS,
-    MIN_TOKEN_LIFESPAN_DAYS,
+    AccessStore, DesktopNotificationsStore, IntoGuestAutoApprovalKey, IntoReviewActionKey,
+    IntoScopedAutoApprovalKey, SavedAction, MAX_TOKEN_LIFESPAN_DAYS, MIN_TOKEN_LIFESPAN_DAYS,
 };
 
 /// Domain separator prefix matching `workspace.py:Registration.credential_revision` and
@@ -692,7 +692,9 @@ impl Workspace {
     }
 
     /// Returns `true` if `operation` requires owner review under current settings.
-    pub fn requires_review(&self, operation: &str) -> bool {
+    ///
+    /// Unknown string keys fail closed (`true`).
+    pub fn requires_review(&self, operation: impl IntoReviewActionKey) -> bool {
         self.settings.requires_review(operation)
     }
 
@@ -711,7 +713,11 @@ impl Workspace {
     }
 
     /// Toggles a `review_actions` (or `read_results`) setting and persists `access.json`.
-    pub fn set_review_action(&mut self, operation: &str, reviewed: bool) -> PolicyResult<()> {
+    pub fn set_review_action(
+        &mut self,
+        operation: impl IntoReviewActionKey + Copy,
+        reviewed: bool,
+    ) -> PolicyResult<()> {
         let mut preview = self.settings.clone();
         if preview.set_review_action(operation, reviewed)? {
             let mut persisted = self.access_store.read()?;
@@ -731,17 +737,23 @@ impl Workspace {
     }
 
     /// Returns `true` when guest auto-approval for `operation` is enabled.
-    pub fn guest_auto_approval_enabled(&self, operation: &str) -> bool {
+    pub fn guest_auto_approval_enabled(&self, operation: impl IntoGuestAutoApprovalKey) -> bool {
         self.settings.guest_auto_approval_enabled(operation)
     }
 
     /// Checks whether transport prerequisites are satisfied for `operation`.
-    pub fn scoped_auto_approval_available(&self, operation: &str) -> bool {
+    pub fn scoped_auto_approval_available(
+        &self,
+        operation: impl IntoScopedAutoApprovalKey,
+    ) -> bool {
         self.settings.scoped_auto_approval_available(operation)
     }
 
     /// Returns `true` when `operation` is enabled and its transport prerequisites are satisfied.
-    pub fn scoped_auto_approval_enabled(&self, operation: &str) -> bool {
+    pub fn scoped_auto_approval_enabled(
+        &self,
+        operation: impl IntoScopedAutoApprovalKey,
+    ) -> bool {
         self.settings.scoped_auto_approval_enabled(operation)
     }
 
@@ -779,7 +791,7 @@ impl Workspace {
     /// Toggles a `auto_approve_scoped_actions` option and persists `access.json`.
     pub fn set_scoped_auto_approval(
         &mut self,
-        operation: &str,
+        operation: impl IntoScopedAutoApprovalKey + Copy,
         enabled: bool,
     ) -> PolicyResult<()> {
         let mut preview = self.settings.clone();
@@ -798,7 +810,7 @@ impl Workspace {
     /// Toggles a `auto_approve_guest_actions` option and persists `access.json`.
     pub fn set_guest_auto_approval(
         &mut self,
-        operation: &str,
+        operation: impl IntoGuestAutoApprovalKey + Copy,
         enabled: bool,
     ) -> PolicyResult<()> {
         let mut preview = self.settings.clone();

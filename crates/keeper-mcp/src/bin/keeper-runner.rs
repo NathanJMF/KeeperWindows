@@ -1,6 +1,6 @@
 //! Binary entrypoint for `keeper-runner` (MCP JSON-RPC 2.0 server over stdio or local IPC).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -24,7 +24,11 @@ use keeper_win_sandbox::ipc::{LocalTransportClient, LocalTransportServer};
 )]
 struct Cli {
     /// Absolute path or Named Pipe endpoint of the owner's broker (`\\.\pipe\keeper-broker-<SID>`).
-    #[arg(long = "socket", visible_alias = "broker-endpoint", value_name = "ENDPOINT")]
+    #[arg(
+        long = "socket",
+        visible_alias = "broker-endpoint",
+        value_name = "ENDPOINT"
+    )]
     socket: PathBuf,
 
     /// Absolute runner-owned single profile directory.
@@ -45,7 +49,7 @@ struct Cli {
     listen: Option<String>,
 }
 
-fn validate_endpoint(path: &PathBuf) -> Result<String, String> {
+fn validate_endpoint(path: &Path) -> Result<String, String> {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -114,9 +118,7 @@ fn bind_listener(endpoint: &str) -> anyhow::Result<Box<dyn LocalTransportServer>
     {
         let uid = keeper_mcp::current_effective_uid()?;
         Ok(Box::new(UnixLocalTransportServer::bind(
-            endpoint,
-            uid,
-            "S-1-5-18",
+            endpoint, uid, "S-1-5-18",
         )?))
     }
 }

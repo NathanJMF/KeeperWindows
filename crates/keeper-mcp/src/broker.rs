@@ -179,22 +179,20 @@ async fn read_and_parse_response<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     deadline: tokio::time::Instant,
 ) -> Result<Value, ProtocolError> {
-    let line = match tokio::time::timeout_at(
-        deadline,
-        read_ndjson_line_async(reader, RESPONSE_LIMIT),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(FrameError::TooLarge { .. })) => {
-            return Err(ProtocolError::new(ErrorCode::TooLarge, None));
-        }
-        Ok(Err(FrameError::UnexpectedEof | FrameError::Io(_))) => {
-            return Err(ProtocolError::new(ErrorCode::Unavailable, None));
-        }
-        Ok(Err(_)) => return Err(ProtocolError::new(ErrorCode::InvalidResponse, None)),
-        Err(_) => return Err(timeout_error(deadline)),
-    };
+    let line =
+        match tokio::time::timeout_at(deadline, read_ndjson_line_async(reader, RESPONSE_LIMIT))
+            .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(FrameError::TooLarge { .. })) => {
+                return Err(ProtocolError::new(ErrorCode::TooLarge, None));
+            }
+            Ok(Err(FrameError::UnexpectedEof | FrameError::Io(_))) => {
+                return Err(ProtocolError::new(ErrorCode::Unavailable, None));
+            }
+            Ok(Err(_)) => return Err(ProtocolError::new(ErrorCode::InvalidResponse, None)),
+            Err(_) => return Err(timeout_error(deadline)),
+        };
     let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
     parse_strict_json_bytes(trimmed, RESULT_MAX_DEPTH)
         .map_err(|_| ProtocolError::new(ErrorCode::InvalidResponse, None))
@@ -241,9 +239,8 @@ pub struct RecordedBrokerCall {
     pub timeout: Duration,
 }
 
-type MockHandler = Arc<
-    dyn Fn(&Value, Option<&[u8]>, Duration) -> Result<Value, ProtocolError> + Send + Sync,
->;
+type MockHandler =
+    Arc<dyn Fn(&Value, Option<&[u8]>, Duration) -> Result<Value, ProtocolError> + Send + Sync>;
 
 /// In-memory [`BrokerTransport`] mock supporting queued responses or a dynamic handler.
 #[derive(Clone, Default)]
@@ -313,11 +310,9 @@ impl BrokerTransport for MockBrokerTransport {
                 }
                 Err(_) => return Err(ProtocolError::new(ErrorCode::InvalidRequest, None)),
             };
-            normalized = parse_strict_json_bytes(
-                encoded.strip_suffix(b"\n").unwrap_or(&encoded),
-                32,
-            )
-            .map_err(|_| ProtocolError::new(ErrorCode::InvalidRequest, None))?;
+            normalized =
+                parse_strict_json_bytes(encoded.strip_suffix(b"\n").unwrap_or(&encoded), 32)
+                    .map_err(|_| ProtocolError::new(ErrorCode::InvalidRequest, None))?;
 
             if let Some(bytes) = upload {
                 if bytes.is_empty() || bytes.len() > UPLOAD_LIMIT {

@@ -6,9 +6,8 @@ repository.workspace = true
 
 [dependencies]
 keeper-core.workspace = true
+keeper-win-sandbox.workspace = true
 
-anyhow.workspace = true
-chrono.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
@@ -21,3 +20,6 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[lints]
+workspace = true

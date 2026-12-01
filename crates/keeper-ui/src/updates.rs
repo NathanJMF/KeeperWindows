@@ -316,10 +316,8 @@ pub fn load_or_init_installation(
         return Ok(parsed);
     }
 
-    let fresh = InstallationMetadata::new(
-        default_install_id,
-        default_install_dir.map(str::to_owned),
-    );
+    let fresh =
+        InstallationMetadata::new(default_install_id, default_install_dir.map(str::to_owned));
     fresh.validate()?;
     save_installation(data_dir, &fresh)?;
     Ok(fresh)
@@ -410,12 +408,9 @@ mod tests {
     #[test]
     fn load_init_and_non_destructive_update_check() {
         let dir = tempdir().expect("tempdir");
-        let loaded = load_or_init_installation(
-            dir.path(),
-            "win-inst-42",
-            Some(r"C:\Program Files\Keeper"),
-        )
-        .expect("init installation.json");
+        let loaded =
+            load_or_init_installation(dir.path(), "win-inst-42", Some(r"C:\Program Files\Keeper"))
+                .expect("init installation.json");
         assert!(dir.path().join("installation.json").is_file());
         assert_eq!(loaded.install_id, "win-inst-42");
 

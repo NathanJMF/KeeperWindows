@@ -5,6 +5,8 @@
 //! `note` injection across the 20 non-status/wait tools, and Windows trusted executable
 //! path descriptions on `local_command` and `networked_command`.
 
+use std::sync::OnceLock;
+
 use serde_json::{json, Map, Value};
 
 use keeper_core::protocol::{
@@ -68,7 +70,9 @@ pub const ALL_TOOL_NAMES: [&str; 27] = [
 ];
 
 /// Instructions returned in MCP `initialize` responses.
-pub const SERVER_INSTRUCTIONS: &str = "Start with discover (with a short note) to find vault and entry UUIDs. \
+pub const SERVER_INSTRUCTIONS: &str = "Read the built-in MCP resource keeper://skill/SKILL.md \
+for the complete Keeper for Windows agent guide, descriptor schemas, and Windows command rules. \
+Start with discover (with a short note) to find vault and entry UUIDs. \
 On shared MCP connections without automatic thread IDs (such as Antigravity), pass a stable \
 per-task profile (for example your conversation ID or a fresh UUID) on every Keeper tool call \
 so this task keeps an isolated token across reconnects. Request only needed permissions with \
@@ -78,7 +82,7 @@ request_access, check approval with access_status, and use approved secrets with
 pub fn input_path_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional local file path read and base64-encoded by keeper-connect (mutually exclusive with input_base64)."
+        "description": "Optional local file path read and base64-encoded by keeper-connect (mutually exclusive with input_base64 and content_base64)."
     })
 }
 
@@ -92,11 +96,22 @@ pub fn tool_has_note(name: &str) -> bool {
     is_known_tool(name) && !TOOLS_WITHOUT_NOTE.contains(&name)
 }
 
+/// Returns a cached reference to all 27 Keeper MCP tool JSON definitions.
+pub fn cached_tools() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_all_tools)
+}
+
+/// Returns a cached reference to a single named MCP tool schema, if known.
+pub fn tool_definition_ref(name: &str) -> Option<&'static Value> {
+    cached_tools()
+        .iter()
+        .find(|def| def.get("name").and_then(Value::as_str) == Some(name))
+}
+
 /// Returns the JSON Schema definition for a single named MCP tool, if known.
 pub fn tool_definition(name: &str) -> Option<Value> {
-    all_tools()
-        .into_iter()
-        .find(|def| def.get("name").and_then(Value::as_str) == Some(name))
+    tool_definition_ref(name).cloned()
 }
 
 fn uuid_ref() -> Value {
@@ -133,7 +148,10 @@ fn build_tool(
             }),
         );
     }
-    let required_vals: Vec<Value> = required.iter().map(|s| Value::String((*s).to_owned())).collect();
+    let required_vals: Vec<Value> = required
+        .iter()
+        .map(|s| Value::String((*s).to_owned()))
+        .collect();
     json!({
         "name": name,
         "description": description,
@@ -169,7 +187,7 @@ fn enrollment_schema() -> Value {
                 "type": "string",
                 "description": "Required when creating a token; optional when updating with change_id."
             },
-            "change_id": uuid_ref_with_desc("A new UUID to update this active token\u{2019}s scope. Reuse it to check the change."),
+            "change_id": uuid_ref_with_desc("A new UUID to update this active token's scope. Reuse it to check the change."),
             "mode": {
                 "enum": ["replace", "add"],
                 "description": "Permission change mode: 'replace' (default) replaces scope, 'add' merges with existing approved scope (requires change_id)."
@@ -180,10 +198,11 @@ fn enrollment_schema() -> Value {
                 "maxItems": 32,
                 "items": {
                     "type": "object",
+                    "description": "Resource access item. Specify at most one target selector: entry, label, or group (mutually exclusive; do not combine them).",
                     "properties": {
                         "vault": uuid_ref(),
-                        "entry": uuid_ref(),
-                        "group": uuid_ref(),
+                        "entry": uuid_ref_with_desc("Exact discovered entry UUID (preferred; requires vault; mutually exclusive with label and group)."),
+                        "group": uuid_ref_with_desc("Exact discovered group UUID (requires vault; mutually exclusive with entry and label)."),
                         "edits": {
                             "type": "array",
                             "items": {
@@ -203,7 +222,10 @@ fn enrollment_schema() -> Value {
                             "minItems": 1,
                             "uniqueItems": true
                         },
-                        "label": {"type": "string"},
+                        "label": {
+                            "type": "string",
+                            "description": "Fallback human-readable label only when no exact UUID is known (mutually exclusive with entry and group)."
+                        },
                         "metadata": {"type": "boolean"},
                         "username": {"type": "boolean"},
                         "url": {"type": "boolean"},
@@ -235,7 +257,7 @@ fn enrollment_schema() -> Value {
                             "items": {"type": "string"},
                             "maxItems": 16,
                             "uniqueItems": true,
-                            "description": "Explicit destinations the owner must approve (https://, ssh://, or tcp://host:port)."
+                            "description": "Explicit destinations the owner must approve (https://host[:port] or https://host[:port]/ - trailing slashes normalize cleanly, ssh://host[:port], or tcp://host:port)."
                         }
                     },
                     "additionalProperties": false
@@ -288,7 +310,7 @@ fn edit_request_schema() -> Value {
 }
 
 fn usage_schema() -> Value {
-    let win_cmd_desc = "Trusted Windows executable under %SystemRoot%\\System32, %ProgramFiles%, or %ProgramFiles(x86)% (.exe or .com) and literal arguments.";
+    let win_cmd_desc = "Trusted Windows executable under %SystemRoot%\\System32, %SystemRoot%\\SysWOW64, %ProgramFiles%, or %ProgramFiles(x86)% (.exe or .com) and literal arguments.";
     json!({
         "type": "object",
         "properties": {
@@ -336,7 +358,7 @@ fn usage_schema() -> Value {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 80,
-                        "description": "Literal substring identifying the prompt; defaults to password."
+                        "description": "Case-insensitive literal substring identifying the prompt; defaults to password."
                     },
                     "environment": {
                         "type": "object",
@@ -473,6 +495,10 @@ fn usage_schema() -> Value {
 
 /// Returns the complete ordered list of all 27 Keeper MCP tool JSON definitions.
 pub fn all_tools() -> Vec<Value> {
+    cached_tools().to_vec()
+}
+
+fn build_all_tools() -> Vec<Value> {
     let fields_schema = json!({
         "type": "array",
         "items": {"enum": ENTRY_FIELDS},
@@ -518,7 +544,7 @@ pub fn all_tools() -> Vec<Value> {
         // 3. request_access
         build_tool(
             "request_access",
-            "Request a scoped token or update this token\u{2019}s scope using a change_id (mode 'replace' or 'add').",
+            "Request a scoped token or update this token's scope using a change_id (mode 'replace' or 'add').",
             props_from(vec![("request", enrollment_schema())]),
             &["request"],
             false,
@@ -639,7 +665,12 @@ pub fn all_tools() -> Vec<Value> {
                 ),
                 (
                     "guest_command",
-                    json!({"type": "string", "minLength": 1, "maxLength": MAX_GUEST_TEXT}),
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_GUEST_TEXT,
+                        "description": "Bounded ASCII command string. JSON workflows allow multiline and tab characters (\\n, \\r, \\t)."
+                    }),
                 ),
                 (
                     "reuse_minutes",
@@ -980,13 +1011,6 @@ pub fn all_tools() -> Vec<Value> {
                     }),
                 ),
                 (
-                    "input_path",
-                    json!({
-                        "type": "string",
-                        "description": "Optional local file path read and base64-encoded by keeper-connect for a networked command (mutually exclusive with input_base64)."
-                    }),
-                ),
-                (
                     "input_base64",
                     json!({
                         "type": "string",
@@ -1101,13 +1125,6 @@ pub fn all_tools() -> Vec<Value> {
                     json!({"type": "integer", "minimum": 1, "maximum": MAX_SSH_REUSE_MINUTES}),
                 ),
                 (
-                    "input_path",
-                    json!({
-                        "type": "string",
-                        "description": "Optional local file path read and base64-encoded by keeper-connect (mutually exclusive with input_base64 and content_base64)."
-                    }),
-                ),
-                (
                     "input_base64",
                     json!({
                         "type": "string",
@@ -1118,7 +1135,7 @@ pub fn all_tools() -> Vec<Value> {
                     "content_base64",
                     json!({
                         "type": "string",
-                        "description": "Base64 file content (up to 8 MiB decoded; mutually exclusive with input_path and input_base64)."
+                        "description": "Base64 file content (up to 8 MiB decoded; mutually exclusive with input_base64 and keeper-connect input_path)."
                     }),
                 ),
             ]),

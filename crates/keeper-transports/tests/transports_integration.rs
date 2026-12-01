@@ -47,7 +47,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::Role;
-use tokio_tungstenite::tungstenite::{accept, Message, WebSocket};
+use tokio_tungstenite::tungstenite::{Message, WebSocket};
 use zeroize::Zeroizing;
 
 type BoxHttpBody = Full<Bytes>;
@@ -244,6 +244,7 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
         query: BTreeMap::new(),
         json_body: None,
         form_body: None,
+        browser: None,
         certificate_sha256: None,
         pinned_certificates: Vec::new(),
         timeout_secs: 5,
@@ -278,10 +279,10 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
     // 4. Redirect response -> HttpStatus(302) and zero requests to Location
     let mut redir_req = pinned_req;
     redir_req.url = format!("https://127.0.0.1:{port}/redir");
-    assert_eq!(
+    assert!(matches!(
         backend.https_action(redir_req).await.unwrap_err(),
-        TransportError::HttpStatus(302)
-    );
+        TransportError::HttpStatus { status: 302, .. }
+    ));
     assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
 
     // 5. Private CA-signed leaf cert -> verifies cleanly via extra_roots without leaf pin
@@ -318,6 +319,7 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            browser: None,
             certificate_sha256: None,
             pinned_certificates: Vec::new(),
             timeout_secs: 5,
@@ -396,6 +398,7 @@ async fn https_action_injects_basic_bearer_and_templates() {
                 "otp": "{{totp}}"
             })),
             form_body: None,
+            browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
             timeout_secs: 5,
@@ -415,6 +418,7 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
             timeout_secs: 5,
@@ -433,6 +437,7 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
             timeout_secs: 5,
@@ -441,21 +446,23 @@ async fn https_action_injects_basic_bearer_and_templates() {
         .await
         .unwrap();
 
-    let log = captured_reqs.lock();
-    assert_eq!(log.len(), 3);
-    assert_eq!(log[0].0, "/hook?env=prod");
-    assert_eq!(log[0].1, "attr-val-99");
-    let body0: Value = serde_json::from_slice(&log[0].3).unwrap();
-    assert_eq!(body0["user"], "deploy");
-    assert_eq!(body0["pass"], "hunter2!");
-    assert_eq!(body0["otp"], "482910");
+    {
+        let log = captured_reqs.lock();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].0, "/hook?env=prod");
+        assert_eq!(log[0].1, "attr-val-99");
+        let body0: Value = serde_json::from_slice(&log[0].3).unwrap();
+        assert_eq!(body0["user"], "deploy");
+        assert_eq!(body0["pass"], "hunter2!");
+        assert_eq!(body0["otp"], "482910");
 
-    assert_eq!(log[1].2.as_deref(), Some("Bearer hunter2!"));
-    let expected_basic = format!(
-        "Basic {}",
-        BASE64_STANDARD.encode(b"deploy:hunter2!")
-    );
-    assert_eq!(log[2].2.as_deref(), Some(expected_basic.as_str()));
+        assert_eq!(log[1].2.as_deref(), Some("Bearer hunter2!"));
+        let expected_basic = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(b"deploy:hunter2!")
+        );
+        assert_eq!(log[2].2.as_deref(), Some(expected_basic.as_str()));
+    }
 
     // Unknown placeholder fails closed
     let bad = backend
@@ -467,6 +474,7 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: Some(json!({"bad": "{{missing}}"})),
             form_body: None,
+            browser: None,
             certificate_sha256: Some(cert_fp),
             pinned_certificates: Vec::new(),
             timeout_secs: 5,
@@ -764,6 +772,12 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
         ..Default::default()
     };
 
+    let account_secret = SecretMaterial {
+        username: "newbie".to_string(),
+        password: Zeroizing::new("ExistingVaultPass18!".to_string()),
+        ..Default::default()
+    };
+
     let resp = backend
         .provision_account(AccountProvisionRequest {
             origin: origin.clone(),
@@ -772,13 +786,14 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
             descriptor: json!({
                 "type": "https_results",
                 "origin": origin,
+                "approve_write_once": true,
                 "request": {
                     "path": "/api/users",
                     "auth": "bearer",
                     "method": "POST"
                 },
                 "result": {
-                    "path": "",
+                    "path": "/id",
                     "scalar": "id"
                 }
             }),
@@ -786,30 +801,23 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
                 "entry": "550e8400-e29b-41d4-a716-446655440000",
                 "body_type": "json",
                 "fields": {
-                    "login": "username",
-                    "pass": "password"
-                },
-                "rules": {
-                    "length": 18,
-                    "lowercase": true,
-                    "uppercase": true,
-                    "digits": true,
-                    "symbols": false
+                    "username": "login",
+                    "password": "pass"
                 }
             }),
             secret: secret.clone(),
+            account_secret: Some(account_secret.clone()),
         })
         .await
         .unwrap();
 
-    assert_eq!(resp.generated_password.len(), 18);
-    assert!(resp.generated_password.bytes().all(|b| b.is_ascii_alphanumeric()));
-    assert_eq!(resp.payload["data"], "usr-77");
+    assert!(resp.generated_password.is_empty());
+    assert_eq!(resp.payload["data"], json!([{ "id": "usr-77" }]));
     let delivered = recorded_body.lock().clone().unwrap();
     assert_eq!(delivered["login"], "newbie");
-    assert_eq!(delivered["pass"], resp.generated_password.as_str());
+    assert_eq!(delivered["pass"], "ExistingVaultPass18!");
 
-    // Echoing generated password back triggers ForbiddenOutput
+    // Echoing provisioned password back triggers ForbiddenOutput
     let leak_err = backend
         .provision_account(AccountProvisionRequest {
             origin: origin.clone(),
@@ -818,19 +826,24 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
             descriptor: json!({
                 "type": "https_results",
                 "origin": origin,
+                "approve_write_once": true,
                 "request": { "path": "/api/echo-secret", "auth": "bearer", "method": "POST" },
-                "result": { "path": "", "scalar": "pass" }
+                "result": { "path": "/pass", "scalar": "pass" }
             }),
             provision: json!({
+                "entry": "550e8400-e29b-41d4-a716-446655440000",
                 "body_type": "json",
-                "fields": { "login": "username", "pass": "password" }
+                "fields": { "username": "login", "password": "pass" }
             }),
             secret,
+            account_secret: Some(account_secret),
         })
         .await
         .unwrap_err();
     assert_eq!(leak_err, TransportError::ForbiddenOutput);
 }
+
+type MockSftpFiles = Arc<tokio::sync::Mutex<BTreeMap<String, (Vec<u8>, Option<u32>)>>>;
 
 #[derive(Clone)]
 struct MockSshServerState {
@@ -838,7 +851,7 @@ struct MockSshServerState {
     expected_sudo_pw: String,
     expected_pubkey: ssh_key::PublicKey,
     auth_attempts: Arc<AtomicUsize>,
-    files: Arc<tokio::sync::Mutex<BTreeMap<String, (Vec<u8>, Option<u32>)>>>,
+    files: MockSftpFiles,
 }
 
 #[derive(Clone)]
@@ -1013,7 +1026,7 @@ impl russh::server::Handler for MockSshSession {
 }
 
 struct MockSftpSession {
-    files: Arc<tokio::sync::Mutex<BTreeMap<String, (Vec<u8>, Option<u32>)>>>,
+    files: MockSftpFiles,
     open_handles: HashMap<String, (String, OpenFlags)>,
     next_id: u64,
 }
@@ -1235,7 +1248,7 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
         })
         .await
         .unwrap();
-    assert_eq!(exec_res.exit_code, 0);
+    assert_eq!(exec_res.exit_code, Some(0));
     assert_eq!(exec_res.stdout, "ok line1\nleaked=[REDACTED] and sudo=[REDACTED]\n");
     assert_eq!(exec_res.stderr, "err [REDACTED]\n");
     assert_eq!(exec_res.host_key_fingerprint.as_deref(), Some(host_fp.as_str()));
@@ -1262,7 +1275,7 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
         })
         .await
         .unwrap();
-    assert_eq!(sudo_res.exit_code, 0);
+    assert_eq!(sudo_res.exit_code, Some(0));
     assert!(sudo_res.stdout.starts_with("SUDO_OK:"));
     assert!(!sudo_res.stderr.contains("__KEEPER_SUDO_"));
 
@@ -1305,7 +1318,7 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
         .unwrap();
     assert_eq!(dl.bytes.as_deref(), Some(payload.as_slice()));
 
-    let too_big = backend
+    let truncated_dl = backend
         .ssh_download(SshDownloadRequest {
             origin,
             host: "127.0.0.1".to_string(),
@@ -1318,8 +1331,9 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
             secret: key_secret,
         })
         .await
-        .unwrap_err();
-    assert_eq!(too_big, TransportError::TooLarge);
+        .unwrap();
+    assert_eq!(truncated_dl.bytes.as_deref(), Some(&payload[..4]));
+    assert!(truncated_dl.truncated);
 }
 
 #[test]
@@ -1414,12 +1428,46 @@ async fn ws_srv_accept(
     tls: ServerTlsStream<TcpStream>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) -> ServerWs {
-    use tokio_tungstenite::tungstenite::handshake::server::{NoCallback, ServerHandshake};
+    use tokio_tungstenite::tungstenite::accept_hdr;
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request as WsRequest, Response as WsResponse, ServerHandshake,
+    };
     use tokio_tungstenite::tungstenite::handshake::{HandshakeError, MidHandshake};
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+    struct BinaryProtoCallback;
+    impl Callback for BinaryProtoCallback {
+        fn on_request(
+            self,
+            request: &WsRequest,
+            mut response: WsResponse,
+        ) -> Result<WsResponse, ErrorResponse> {
+            let cookie = request
+                .headers()
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                cookie.contains("PVEAuthCookie=PVE:sess-tok"),
+                "expected captured login cookie on WS upgrade, got: {cookie}"
+            );
+            if request.headers().get("sec-websocket-protocol").is_some() {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", HeaderValue::from_static("binary"));
+            }
+            Ok(response)
+        }
+    }
+
+    #[allow(clippy::large_enum_variant)]
     enum State {
         Init(TestBridge<ServerTlsStream<TcpStream>>),
-        Mid(MidHandshake<ServerHandshake<TestBridge<ServerTlsStream<TcpStream>>, NoCallback>>),
+        Mid(
+            MidHandshake<
+                ServerHandshake<TestBridge<ServerTlsStream<TcpStream>>, BinaryProtoCallback>,
+            >,
+        ),
     }
 
     let mut state = Some(State::Init(TestBridge {
@@ -1429,7 +1477,7 @@ async fn ws_srv_accept(
     poll_fn(|cx| {
         *waker.lock() = Some(cx.waker().clone());
         let res = match state.take().unwrap() {
-            State::Init(b) => accept(b),
+            State::Init(b) => accept_hdr(b, BinaryProtoCallback),
             State::Mid(m) => m.handshake(),
         };
         match res {
@@ -1512,6 +1560,42 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
     let trigger_srv = Arc::clone(&trigger_color);
 
     tokio::spawn(async move {
+        // Step 1: HTTP POST /api/login
+        {
+            let Ok((tcp, _)) = listener.accept().await else { return; };
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let req = read_http1_request(&mut tls).await.unwrap();
+            assert_eq!(req.uri().path(), "/api/login");
+            let body = json!({ "data": { "ticket": "PVE:sess-tok" } }).to_string();
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            write_http1_response(&mut tls, resp).await.unwrap();
+        }
+        // Step 2: HTTP POST /api/vncproxy
+        {
+            let Ok((tcp, _)) = listener.accept().await else { return; };
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let req = read_http1_request(&mut tls).await.unwrap();
+            assert_eq!(req.uri().path(), "/api/vncproxy");
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(auth, "Bearer PVE:sess-tok");
+            let body =
+                json!({ "data": { "port": "5900", "ticket": "vnc-pw" } }).to_string();
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            write_http1_response(&mut tls, resp).await.unwrap();
+        }
+        // Step 3: WebSocket /websockify -> RFB 3.8
         let Ok((tcp, _)) = listener.accept().await else {
             return;
         };
@@ -1520,7 +1604,7 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
         let mut ws = ws_srv_accept(tls, Arc::clone(&waker)).await;
         let _ = Role::Server;
 
-        // RFB 3.8 banner + Type 2 VNC auth
+        // RFB 3.8 banner + Type 2 VNC auth (using captured ticket "vnc-pw")
         ws_srv_send(&mut ws, &waker, b"RFB 003.008\n".to_vec()).await;
         let _client_ver = ws_srv_read(&mut ws, &waker).await.unwrap();
         ws_srv_send(&mut ws, &waker, vec![1, 2]).await; // 1 type: VNC auth (2)
@@ -1599,11 +1683,33 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
         origin: origin.clone(),
         certificate_sha256: Some(cert_fp),
         pinned_certificates: Vec::new(),
-        descriptor: json!({ "path": "/websockify" }),
+        descriptor: json!({
+            "origin": origin,
+            "login": {
+                "path": "/api/login",
+                "method": "POST",
+                "json": { "username": "{{username}}", "password": "{{password}}" },
+                "capture": { "sid": "/data/ticket" }
+            },
+            "connect": {
+                "path": "/api/vncproxy",
+                "method": "POST",
+                "auth": "session",
+                "headers": { "Authorization": "Bearer {{session.sid}}" },
+                "capture": { "port": "/data/port", "ticket": "/data/ticket" }
+            },
+            "socket": {
+                "path": "/websockify",
+                "headers": { "Cookie": "PVEAuthCookie={{session.sid}}" },
+                "query": { "port": "{{session.port}}", "vncticket": "{{session.ticket}}" },
+                "password": "{{session.ticket}}"
+            }
+        }),
         reuse_minutes: Some(5),
         session_key: Some("sess-k".to_string()),
         secret: SecretMaterial {
-            password: Zeroizing::new("vnc-pw".to_string()),
+            username: "root@pam".to_string(),
+            password: Zeroizing::new("admin-secret".to_string()),
             ..Default::default()
         },
     };
@@ -1642,14 +1748,14 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
         .unwrap();
     assert_eq!(v2.changed, Some(false));
 
-    // Send input events (text + key + click)
+    // Send Linux-parity input events (text + key + pointer click)
     backend
         .console_input(ConsoleInputRequest {
             console_id: "cons-1".to_string(),
             events: vec![
-                json!({ "type": "text", "text": "a" }),
-                json!({ "type": "key", "key": "Enter" }),
-                json!({ "type": "click", "x": 2, "y": 3, "button": "left" }),
+                json!({ "text": "a" }),
+                json!({ "key": "Enter" }),
+                json!({ "x": 2, "y": 3 }),
             ],
         })
         .await
@@ -1720,6 +1826,7 @@ async fn https_action_timeout_returns_timeout() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            browser: None,
             certificate_sha256: Some(cert_fp),
             pinned_certificates: Vec::new(),
             timeout_secs: 1,
@@ -1754,6 +1861,7 @@ async fn html_worker_live_subprocess_extracts_forms_safely() {
         .inspect_html_forms(BrowserFormRequest {
             url: "https://portal.example.test/login".to_string(),
             html_bytes: html.to_vec(),
+            check_element_id: None,
         })
         .await
         .unwrap();
@@ -1771,4 +1879,239 @@ async fn html_worker_live_subprocess_extracts_forms_safely() {
     assert_eq!(resp.forms[0]["inputs"][1]["type"], "password");
     // Script-disabled DOM ignores JS mutation & strips javascript: URI action
     assert_eq!(resp.forms[1]["action"], Value::Null);
+}
+
+#[tokio::test]
+async fn browser_sign_in_end_to_end_extracts_csrf_submits_and_verifies_success_id() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let captured_post = Arc::new(Mutex::new(None::<(String, String)>));
+    let captured_srv = Arc::clone(&captured_post);
+
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, move |req| {
+        let captured_srv = Arc::clone(&captured_srv);
+        async move {
+            let path = req.uri().path().to_string();
+            let method = req.method().as_str().to_string();
+            let cookie = req
+                .headers()
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = String::from_utf8_lossy(&req.into_body()).to_string();
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/login") => Response::builder()
+                    .status(StatusCode::OK)
+                    .header("set-cookie", "sid=pre-auth-cookie; Path=/; HttpOnly")
+                    .header("content-type", "text/html")
+                    .body(Full::new(Bytes::from(
+                        r#"<!doctype html><html><body>
+                        <form id="signin" method="post" action="/auth/submit">
+                          <input type="hidden" name="_csrf" value="csrf-tok-99" />
+                          <input type="text" name="user" />
+                          <input type="password" name="pass" />
+                        </form></body></html>"#,
+                    )))
+                    .unwrap(),
+                ("POST", "/auth/submit") => {
+                    *captured_srv.lock() = Some((cookie, body));
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "/dashboard")
+                        .header("set-cookie", "sid=logged-in-cookie; Path=/; HttpOnly")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap()
+                }
+                ("GET", "/dashboard") => {
+                    assert!(cookie.contains("sid=logged-in-cookie"));
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .body(Full::new(Bytes::from(
+                            r#"<!doctype html><html><body><div id="welcome-banner">OK</div></body></html>"#,
+                        )))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "alice".to_string(),
+        password: Zeroizing::new("BrowserPass!77".to_string()),
+        ..Default::default()
+    };
+
+    let resp = backend
+        .https_action(HttpsActionRequest {
+            usage_type: "browser".to_string(),
+            url: format!("https://127.0.0.1:{port}/login"),
+            method: "GET".to_string(),
+            headers: BTreeMap::new(),
+            query: BTreeMap::new(),
+            json_body: None,
+            form_body: None,
+            browser: Some(keeper_transports::contract::BrowserSignInSpec {
+                submit_url: format!("https://127.0.0.1:{port}/auth/submit"),
+                form_id: "signin".to_string(),
+                username_field: "user".to_string(),
+                password_field: "pass".to_string(),
+                success_id: "welcome-banner".to_string(),
+                success_url: Some(format!("https://127.0.0.1:{port}/dashboard")),
+            }),
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            timeout_secs: 5,
+            secret,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status, 200);
+    let (cookie, post_body) = captured_post.lock().clone().unwrap();
+    assert!(cookie.contains("sid=pre-auth-cookie"));
+    assert!(post_body.contains("_csrf=csrf-tok-99"));
+    assert!(post_body.contains("user=alice"));
+    assert!(post_body.contains("pass=BrowserPass%2177"));
+}
+
+#[tokio::test]
+async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, |req| async move {
+        match req.uri().path() {
+            "/scalar" => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({ "data": { "vmid": 105 } }).to_string(),
+                )))
+                .unwrap(),
+            "/single" => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({ "data": { "status": "running", "cpu": 4 } }).to_string(),
+                )))
+                .unwrap(),
+            "/empty204" => Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            "/fail400" => Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "text/plain")
+                .body(Full::new(Bytes::from("invalid token super-secret-pw in request")))
+                .unwrap(),
+            _ => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    let origin = format!("https://127.0.0.1:{port}/");
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "ops".to_string(),
+        password: Zeroizing::new("super-secret-pw".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Scalar wraps into [{scalar: value}]
+    let sc = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/scalar", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/data/vmid", "scalar": "vm_id" }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sc.payload["data"], json!([{ "vm_id": 105 }]));
+
+    // 2. Single-object columns returns 1-element [row]
+    let obj = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/single", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/data", "columns": ["status", "cpu"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(obj.payload["data"], json!([{ "status": "running", "cpu": 4 }]));
+
+    // 3. HTTP 204 returns succeeded with empty data: []
+    let empty = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/empty204", "auth": "bearer", "method": "DELETE" },
+                "result": { "path": "", "columns": ["id"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty.status, 204);
+    assert_eq!(empty.payload["outcome"], "succeeded");
+    assert_eq!(empty.payload["data"], json!([]));
+
+    // 4. Non-2xx returns HttpStatus with scrubbed body (no secret leak!)
+    let err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/fail400", "auth": "bearer", "method": "GET" },
+                "result": { "path": "", "columns": ["id"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret,
+        })
+        .await
+        .unwrap_err();
+    match err {
+        TransportError::HttpStatus { status, body } => {
+            assert_eq!(status, 400);
+            let b = body.unwrap();
+            assert!(!b.contains("super-secret-pw"), "secret leaked in error body: {b}");
+            assert!(b.contains("[REDACTED]"), "expected redacted marker in: {b}");
+        }
+        other => panic!("expected HttpStatus(400), got {other:?}"),
+    }
 }

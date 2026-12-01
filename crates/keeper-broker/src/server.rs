@@ -138,6 +138,7 @@ pub enum PeerCallerMapping {
     UnixUid { uid: i64 },
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for PeerCallerMapping {
     fn default() -> Self {
         #[cfg(windows)]

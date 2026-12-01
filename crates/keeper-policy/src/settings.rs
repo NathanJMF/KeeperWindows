@@ -5,17 +5,157 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use keeper_core::json_guard::{canonical_json_utf8, parse_strict_json, parse_strict_object, REQUEST_MAX_DEPTH};
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{DEFAULT_TOKEN_LIFESPAN_DAYS as CORE_DEFAULT_LIFESPAN_DAYS, MAX_TOKEN_LIFESPAN_DAYS as CORE_MAX_LIFESPAN_DAYS, MIN_TOKEN_LIFESPAN_DAYS as CORE_MIN_LIFESPAN_DAYS};
 use keeper_core::usage::{HttpMethod, HTTPS_BODY_LIMIT};
+pub use keeper_core::{GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::Builder as TempFileBuilder;
 use uuid::Uuid;
 
 use crate::error::{PolicyError, PolicyResult};
+
+/// Conversion trait allowing typed [`ReviewActionKey`] or legacy `&str` keys (fail-closed on unknown strings).
+pub trait IntoReviewActionKey {
+    fn into_review_key(self) -> Option<ReviewActionKey>;
+    fn raw_key_name(&self) -> &str;
+}
+
+impl IntoReviewActionKey for ReviewActionKey {
+    fn into_review_key(self) -> Option<ReviewActionKey> {
+        Some(self)
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoReviewActionKey for &str {
+    fn into_review_key(self) -> Option<ReviewActionKey> {
+        ReviewActionKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
+
+impl IntoReviewActionKey for &String {
+    fn into_review_key(self) -> Option<ReviewActionKey> {
+        ReviewActionKey::from_str(self.as_str()).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoReviewActionKey for &&str {
+    fn into_review_key(self) -> Option<ReviewActionKey> {
+        ReviewActionKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
+
+/// Conversion trait allowing typed [`GuestAutoApprovalKey`] or legacy `&str` keys (fail-closed on unknown strings).
+pub trait IntoGuestAutoApprovalKey {
+    fn into_guest_key(self) -> Option<GuestAutoApprovalKey>;
+    fn raw_key_name(&self) -> &str;
+}
+
+impl IntoGuestAutoApprovalKey for GuestAutoApprovalKey {
+    fn into_guest_key(self) -> Option<GuestAutoApprovalKey> {
+        Some(self)
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoGuestAutoApprovalKey for &str {
+    fn into_guest_key(self) -> Option<GuestAutoApprovalKey> {
+        GuestAutoApprovalKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
+
+impl IntoGuestAutoApprovalKey for &String {
+    fn into_guest_key(self) -> Option<GuestAutoApprovalKey> {
+        GuestAutoApprovalKey::from_str(self.as_str()).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoGuestAutoApprovalKey for &&str {
+    fn into_guest_key(self) -> Option<GuestAutoApprovalKey> {
+        GuestAutoApprovalKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
+
+/// Conversion trait allowing typed [`ScopedAutoApprovalKey`] or legacy `&str` keys (fail-closed on unknown strings).
+pub trait IntoScopedAutoApprovalKey {
+    fn into_scoped_key(self) -> Option<ScopedAutoApprovalKey>;
+    fn raw_key_name(&self) -> &str;
+}
+
+impl IntoScopedAutoApprovalKey for ScopedAutoApprovalKey {
+    fn into_scoped_key(self) -> Option<ScopedAutoApprovalKey> {
+        Some(self)
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoScopedAutoApprovalKey for &str {
+    fn into_scoped_key(self) -> Option<ScopedAutoApprovalKey> {
+        ScopedAutoApprovalKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
+
+impl IntoScopedAutoApprovalKey for &String {
+    fn into_scoped_key(self) -> Option<ScopedAutoApprovalKey> {
+        ScopedAutoApprovalKey::from_str(self.as_str()).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl IntoScopedAutoApprovalKey for &&str {
+    fn into_scoped_key(self) -> Option<ScopedAutoApprovalKey> {
+        ScopedAutoApprovalKey::from_str(self).ok()
+    }
+
+    fn raw_key_name(&self) -> &str {
+        self
+    }
+}
 
 /// Default grant lifespan in days (`3`).
 pub const DEFAULT_TOKEN_LIFESPAN_DAYS: u32 = CORE_DEFAULT_LIFESPAN_DAYS;
@@ -250,6 +390,9 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> PolicyResult<()> {
 
     #[cfg(windows)]
     {
+        keeper_win_sandbox::restrict_path_to_owner(staged.path()).map_err(|err| {
+            PolicyError::Settings(format!("could not restrict staging file ACL: {err}"))
+        })?;
         let temp_path = staged.into_temp_path();
         if path.exists() {
             windows_replace_file(path, temp_path.as_ref())?;
@@ -257,6 +400,9 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> PolicyResult<()> {
             windows_move_file_replace(temp_path.as_ref(), path)?;
         }
         let _ = temp_path.keep();
+        keeper_win_sandbox::restrict_path_to_owner(path).map_err(|err| {
+            PolicyError::Settings(format!("could not restrict private file ACL: {err}"))
+        })?;
         Ok(())
     }
 }
@@ -274,7 +420,10 @@ fn ensure_private_dir(dir: &Path) -> PolicyResult<()> {
     #[cfg(not(unix))]
     {
         fs::create_dir_all(dir)
-            .map_err(|err| PolicyError::Settings(format!("could not create config directory: {err}")))
+            .map_err(|err| PolicyError::Settings(format!("could not create config directory: {err}")))?;
+        keeper_win_sandbox::restrict_path_to_owner(dir).map_err(|err| {
+            PolicyError::Settings(format!("could not restrict config directory ACL: {err}"))
+        })
     }
 }
 
@@ -399,15 +548,20 @@ pub enum ActionType {
 }
 
 impl ActionType {
+    /// Typed [`ReviewActionKey`] checked against `review_actions` / `review_results`.
+    pub const fn review_action_key(&self) -> ReviewActionKey {
+        match self {
+            Self::Stdin => ReviewActionKey::UseLocalCommand,
+            Self::NetworkPrompt => ReviewActionKey::UseNetworkedCommand,
+            Self::Browser => ReviewActionKey::UseBrowser,
+            Self::Results => ReviewActionKey::ReadResults,
+            Self::Basic | Self::Bearer | Self::Template => ReviewActionKey::UseHttps,
+        }
+    }
+
     /// Corresponding operation name checked against `review_actions` / `review_results`.
     pub const fn review_operation(&self) -> &'static str {
-        match self {
-            Self::Stdin => "use_local_command",
-            Self::NetworkPrompt => "use_networked_command",
-            Self::Browser => "use_browser",
-            Self::Results => "read_results",
-            Self::Basic | Self::Bearer | Self::Template => "use_https",
-        }
+        self.review_action_key().as_str()
     }
 
     /// Human-readable label matching `access_settings.py:ActionType.label`.
@@ -900,32 +1054,42 @@ impl AccessSettings {
     }
 
     /// Returns `true` when `operation` requires owner review under current settings.
-    pub fn requires_review(&self, operation: &str) -> bool {
+    ///
+    /// Unknown string keys fail closed (`true`).
+    pub fn requires_review(&self, operation: impl IntoReviewActionKey) -> bool {
         if self.review_usage {
             return true;
         }
-        if operation == "read_results" {
+        let Some(key) = operation.into_review_key() else {
+            return true;
+        };
+        if key == ReviewActionKey::ReadResults {
             return self.review_results;
         }
-        self.review_actions.contains(operation)
+        self.review_actions.contains(key.as_str())
     }
 
     /// Updates review state for `operation` (handling `"read_results"` via `review_results`).
-    pub fn set_review_action(&mut self, operation: &str, reviewed: bool) -> PolicyResult<bool> {
-        if !REVIEW_ACTIONS.contains(&operation) {
+    pub fn set_review_action(
+        &mut self,
+        operation: impl IntoReviewActionKey,
+        reviewed: bool,
+    ) -> PolicyResult<bool> {
+        let raw = operation.raw_key_name().to_owned();
+        let Some(key) = operation.into_review_key() else {
             return Err(PolicyError::Validation(format!(
-                "unsupported review action: {operation}"
+                "unsupported review action: {raw}"
             )));
-        }
-        if operation == "read_results" {
+        };
+        if key == ReviewActionKey::ReadResults {
             let changed = self.review_results != reviewed;
             self.review_results = reviewed;
             return Ok(changed);
         }
         let changed = if reviewed {
-            self.review_actions.insert(operation.to_owned())
+            self.review_actions.insert(key.as_str().to_owned())
         } else {
-            self.review_actions.remove(operation)
+            self.review_actions.remove(key.as_str())
         };
         Ok(changed)
     }
@@ -1028,65 +1192,93 @@ impl AccessSettings {
     }
 
     /// Returns `true` when guest auto-approval for `operation` (`console_open` / `guest_run`) is active.
-    pub fn guest_auto_approval_enabled(&self, operation: &str) -> bool {
-        !self.review_usage && self.auto_approve_guest_actions.contains(operation)
+    ///
+    /// Unknown string keys fail closed (`false`).
+    pub fn guest_auto_approval_enabled(&self, operation: impl IntoGuestAutoApprovalKey) -> bool {
+        let Some(key) = operation.into_guest_key() else {
+            return false;
+        };
+        !self.review_usage && self.auto_approve_guest_actions.contains(key.as_str())
     }
 
     /// Enables or disables a guest auto-approval switch.
-    pub fn set_guest_auto_approval(&mut self, operation: &str, enabled: bool) -> PolicyResult<bool> {
-        if !GUEST_AUTO_APPROVAL_OPTIONS.contains(&operation) {
+    pub fn set_guest_auto_approval(
+        &mut self,
+        operation: impl IntoGuestAutoApprovalKey,
+        enabled: bool,
+    ) -> PolicyResult<bool> {
+        let Some(key) = operation.into_guest_key() else {
             return Err(PolicyError::Validation(
                 "Choose a supported guest operation.".to_owned(),
             ));
-        }
+        };
         Ok(if enabled {
-            self.auto_approve_guest_actions.insert(operation.to_owned())
+            self.auto_approve_guest_actions
+                .insert(key.as_str().to_owned())
         } else {
-            self.auto_approve_guest_actions.remove(operation)
+            self.auto_approve_guest_actions.remove(key.as_str())
         })
     }
 
     /// Checks whether transport prerequisites are met for a scoped auto-approval option,
     /// matching `workspace.py:scoped_auto_approval_available` exactly.
-    pub fn scoped_auto_approval_available(&self, operation: &str) -> bool {
+    pub fn scoped_auto_approval_available(
+        &self,
+        operation: impl IntoScopedAutoApprovalKey,
+    ) -> bool {
         if self.review_usage {
             return false;
         }
-        match operation {
-            "tls_first_pin" | "tls_cert_repin" => !self.requires_review("use_https"),
-            "ssh_first_pin" | "ssh_key_repin" => {
-                !self.requires_review("use_ssh") || !self.requires_review("use_ssh_sftp")
+        let Some(key) = operation.into_scoped_key() else {
+            return false;
+        };
+        match key {
+            ScopedAutoApprovalKey::TlsFirstPin | ScopedAutoApprovalKey::TlsCertRepin => {
+                !self.requires_review(ReviewActionKey::UseHttps)
             }
-            "ssh_reuse" => true,
-            "https_write_once" | "workflow" | "guest_first_use" | "provision_account" => {
-                !self.requires_review("use_https") && !self.requires_review("read_results")
+            ScopedAutoApprovalKey::SshFirstPin | ScopedAutoApprovalKey::SshKeyRepin => {
+                !self.requires_review(ReviewActionKey::UseSsh)
+                    || !self.requires_review(ReviewActionKey::UseSshSftp)
             }
-            _ => false,
+            ScopedAutoApprovalKey::SshReuse => true,
+            ScopedAutoApprovalKey::HttpsWriteOnce
+            | ScopedAutoApprovalKey::Workflow
+            | ScopedAutoApprovalKey::GuestFirstUse
+            | ScopedAutoApprovalKey::ProvisionAccount => {
+                !self.requires_review(ReviewActionKey::UseHttps)
+                    && !self.requires_review(ReviewActionKey::ReadResults)
+            }
         }
     }
 
     /// Returns `true` when `operation` is enabled AND its transport prerequisites are satisfied.
-    pub fn scoped_auto_approval_enabled(&self, operation: &str) -> bool {
-        self.scoped_auto_approval_available(operation)
-            && self.auto_approve_scoped_actions.contains(operation)
+    pub fn scoped_auto_approval_enabled(
+        &self,
+        operation: impl IntoScopedAutoApprovalKey,
+    ) -> bool {
+        let Some(key) = operation.into_scoped_key() else {
+            return false;
+        };
+        self.scoped_auto_approval_available(key)
+            && self.auto_approve_scoped_actions.contains(key.as_str())
     }
 
     /// Enables or disables a scoped auto-approval switch.
     pub fn set_scoped_auto_approval(
         &mut self,
-        operation: &str,
+        operation: impl IntoScopedAutoApprovalKey,
         enabled: bool,
     ) -> PolicyResult<bool> {
-        if !SCOPED_AUTO_APPROVAL_OPTIONS.contains(&operation) {
+        let Some(key) = operation.into_scoped_key() else {
             return Err(PolicyError::Validation(
                 "Choose a supported scoped operation.".to_owned(),
             ));
-        }
+        };
         Ok(if enabled {
             self.auto_approve_scoped_actions
-                .insert(operation.to_owned())
+                .insert(key.as_str().to_owned())
         } else {
-            self.auto_approve_scoped_actions.remove(operation)
+            self.auto_approve_scoped_actions.remove(key.as_str())
         })
     }
 }

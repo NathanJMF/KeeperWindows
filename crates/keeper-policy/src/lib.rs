@@ -32,10 +32,11 @@ pub use grants::{
 pub use settings::{
     normalize_review_actions, write_private_bytes, write_private_json, AccessMode, AccessSettings,
     AccessStore, ActionType, BrowserForm, DesktopNotifications, DesktopNotificationsStore,
-    SavedAction, VaultPolicy, CREDENTIAL_REVIEW_ACTIONS, DEFAULT_RETENTION_DAYS,
-    DEFAULT_TOKEN_LIFESPAN_DAYS, GUEST_AUTO_APPROVAL_OPTIONS, MAX_RETENTION_DAYS,
-    MAX_TOKEN_LIFESPAN_DAYS, MIN_TOKEN_LIFESPAN_DAYS, REVIEW_ACTIONS, SCOPED_AUTO_APPROVAL_OPTIONS,
-    TOKEN_AUTO_APPROVAL_OPTIONS,
+    GuestAutoApprovalKey, IntoGuestAutoApprovalKey, IntoReviewActionKey, IntoScopedAutoApprovalKey,
+    ReviewActionKey, SavedAction, ScopedAutoApprovalKey, VaultPolicy, CREDENTIAL_REVIEW_ACTIONS,
+    DEFAULT_RETENTION_DAYS, DEFAULT_TOKEN_LIFESPAN_DAYS, GUEST_AUTO_APPROVAL_OPTIONS,
+    MAX_RETENTION_DAYS, MAX_TOKEN_LIFESPAN_DAYS, MIN_TOKEN_LIFESPAN_DAYS, REVIEW_ACTIONS,
+    SCOPED_AUTO_APPROVAL_OPTIONS, TOKEN_AUTO_APPROVAL_OPTIONS,
 };
 pub use workspace::{
     group_location, ordered_groups, Binding, RecycleBinInfo, Registration, UnlockedEntrySnapshot,

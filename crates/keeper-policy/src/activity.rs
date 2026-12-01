@@ -404,6 +404,17 @@ impl ActivityStore {
             .map_err(|err| PolicyError::Activity(err.to_string()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
             .map_err(|err| PolicyError::Activity(err.to_string()))?;
+        #[cfg(windows)]
+        {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = self.path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                if sidecar_path.exists() {
+                    let _ = keeper_win_sandbox::restrict_path_to_owner(&sidecar_path);
+                }
+            }
+        }
         Ok(conn)
     }
 
@@ -480,6 +491,9 @@ impl ActivityStore {
             fs::create_dir_all(parent).map_err(|err| {
                 PolicyError::Activity(format!("could not create activity directory: {err}"))
             })?;
+            keeper_win_sandbox::restrict_path_to_owner(parent).map_err(|err| {
+                PolicyError::Activity(format!("could not restrict activity directory ACL: {err}"))
+            })?;
             match fs::symlink_metadata(&self.path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -499,6 +513,13 @@ impl ActivityStore {
                         "could not inspect activity database: {err}"
                     )));
                 }
+            }
+            if self.path.exists() {
+                keeper_win_sandbox::restrict_path_to_owner(&self.path).map_err(|err| {
+                    PolicyError::Activity(format!(
+                        "could not restrict activity database ACL: {err}"
+                    ))
+                })?;
             }
             Ok(())
         }
@@ -976,7 +997,7 @@ impl ActivityStore {
         let legacy_id: Option<i64> =
             captured_value.and_then(|v| v.as_i64());
         let serialized: Option<String> = captured_value
-            .map(|v| keeper_core::json_guard::canonical_json_ascii(v))
+            .map(keeper_core::json_guard::canonical_json_ascii)
             .transpose()?;
         self.with_tx(|tx| {
             let changed = tx.execute(

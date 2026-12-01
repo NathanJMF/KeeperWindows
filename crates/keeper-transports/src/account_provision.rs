@@ -1,19 +1,19 @@
 //! Random password generation and HTTPS account provisioning delivery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use keeper_core::origin::Destination;
-use keeper_core::totp::validate_custom_attr_name;
+use keeper_core::ProvisionAccountFields;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use ssh_key::rand_core::{OsRng, RngCore};
+use url::form_urlencoded;
 use zeroize::Zeroizing;
 
 use crate::contract::{
     AccountProvisionRequest, AccountProvisionResponse, HttpsResultRequest, SecretMaterial,
     TransportError,
 };
-use crate::https::render_template_string;
 use crate::result_delivery::{
     execute_https_results_internal, parse_and_validate_descriptor, BodyOverride, SessionLoginCache,
 };
@@ -183,18 +183,29 @@ fn uniform_index(upper_exclusive: usize) -> usize {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawProvisionConfig {
+    #[serde(default)]
     entry: Option<String>,
     body_type: String,
-    fields: Map<String, Value>,
-    #[serde(default)]
-    rules: Option<PasswordRules>,
+    fields: ProvisionAccountFields,
 }
 
-/// Provisions a new account password:
-/// 1. Validates provisioning fields, character-set rules, and target write descriptor.
-/// 2. Generates a fresh CSPRNG password (`Zeroizing<String>`).
-/// 3. Sends the registration payload over pinned HTTPS (`execute_https_results_internal`),
-///    scrubbing both existing secrets and the generated password from any returned payload.
+fn is_valid_provision_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Provisions an existing vault account entry non-destructively (matching Linux `account_provision.py`):
+/// 1. Validates `body_type`, `fields` (`{"password": "<api_field>", "username"?: "<api_field>"}`),
+///    and the protected `https_results` one-time write descriptor.
+/// 2. Reads the EXISTING `account_secret` entry's password (and optional username) without generating
+///    or overwriting any vault password.
+/// 3. Merges the account fields into the descriptor's static JSON/form body (rejecting collisions)
+///    and delivers over pinned HTTPS (`execute_https_results_internal`), adding account credentials
+///    and the rendered request body to `extra_forbidden` so they can never echo back in `data`.
 pub async fn provision_account(
     request: &AccountProvisionRequest,
     cache: &SessionLoginCache,
@@ -218,17 +229,31 @@ pub async fn provision_account(
         ));
     }
 
-    if parsed_cfg.fields.is_empty() || parsed_cfg.fields.len() > 16 {
+    if !is_valid_provision_field_name(&parsed_cfg.fields.password) {
         return Err(TransportError::InvalidUsage(
-            "provision fields must contain 1 to 16 entries".to_string(),
+            "Bind the account password and optional username to named fields.".to_string(),
         ));
+    }
+    let mut target_fields_lower = BTreeSet::new();
+    target_fields_lower.insert(parsed_cfg.fields.password.to_ascii_lowercase());
+    if let Some(ref uname_field) = parsed_cfg.fields.username {
+        if !is_valid_provision_field_name(uname_field) {
+            return Err(TransportError::InvalidUsage(
+                "Bind the account password and optional username to named fields.".to_string(),
+            ));
+        }
+        if !target_fields_lower.insert(uname_field.to_ascii_lowercase()) {
+            return Err(TransportError::InvalidUsage(
+                "Use a one-time write with unassigned account body fields.".to_string(),
+            ));
+        }
     }
 
     let origin_dest = Destination::parse_https_origin(&request.origin).map_err(|e| {
         TransportError::InvalidUsage(format!("invalid provision origin: {e}"))
     })?;
 
-    // Check descriptor validity and prevent field collision before generating/delivering.
+    // Check descriptor validity and prevent field collision before delivering.
     let result_req_preview = HttpsResultRequest {
         origin: origin_dest.url(),
         certificate_sha256: request.certificate_sha256.clone(),
@@ -239,53 +264,88 @@ pub async fn provision_account(
         secret: request.secret.clone(),
     };
     let desc = parse_and_validate_descriptor(&result_req_preview)?;
-    let method = desc.request.method.unwrap_or(keeper_core::usage::HttpMethod::Post);
+    let method = desc
+        .request
+        .method
+        .unwrap_or(keeper_core::usage::HttpMethod::Get);
     if !matches!(
         method,
-        keeper_core::usage::HttpMethod::Post
-            | keeper_core::usage::HttpMethod::Put
-            | keeper_core::usage::HttpMethod::Patch
-    ) {
+        keeper_core::usage::HttpMethod::Post | keeper_core::usage::HttpMethod::Put
+    ) || desc.approve_write_once != Some(true)
+    {
         return Err(TransportError::InvalidUsage(
-            "account provisioning endpoint must use POST, PUT, or PATCH".to_string(),
+            "Use a one-time write with unassigned account body fields.".to_string(),
         ));
     }
 
-    check_field_collisions(&parsed_cfg.fields, desc.request.json.as_ref(), desc.request.form.as_ref())?;
+    if body_type == "json" && desc.request.form.is_some()
+        || body_type == "form" && desc.request.json.is_some()
+    {
+        return Err(TransportError::InvalidUsage(
+            "Use a one-time write with unassigned account body fields.".to_string(),
+        ));
+    }
 
-    let rules = parsed_cfg.rules.unwrap_or_default();
-    let generated_password = generate_password(&rules)?;
-
-    let body_override = build_provision_body_override(
-        &body_type,
-        &parsed_cfg.fields,
-        &request.secret,
-        &generated_password,
+    check_field_collisions(
+        &target_fields_lower,
+        desc.request.json.as_ref(),
+        desc.request.form.as_ref(),
     )?;
 
-    // Ensure the underlying descriptor uses a write method if `method` was omitted.
-    let mut normalized_descriptor = request.descriptor.clone();
-    if let Some(req_obj) = normalized_descriptor
-        .as_object_mut()
-        .and_then(|root| root.get_mut("request"))
-        .and_then(Value::as_object_mut)
+    let account = request.account_secret.as_ref().ok_or_else(|| {
+        TransportError::InvalidUsage("The stored account fields are unavailable.".to_string())
+    })?;
+
+    if account.password.is_empty() || account.password.len() > 4096 {
+        return Err(TransportError::InvalidUsage(
+            "The stored account fields are unavailable.".to_string(),
+        ));
+    }
+    if parsed_cfg.fields.username.is_some()
+        && (account.username.is_empty() || account.username.len() > 4096)
     {
-        if !req_obj.contains_key("method") {
-            req_obj.insert("method".to_string(), Value::String("POST".to_string()));
+        return Err(TransportError::InvalidUsage(
+            "The stored account fields are unavailable.".to_string(),
+        ));
+    }
+
+    let mut extra_forbidden: Vec<Zeroizing<String>> = Vec::new();
+    extra_forbidden.push(account.password.clone());
+    if !account.username.is_empty() {
+        extra_forbidden.push(Zeroizing::new(account.username.clone()));
+        extra_forbidden.push(Zeroizing::new(format!(
+            "{}:{}",
+            account.username,
+            account.password.as_str()
+        )));
+    }
+    for v in &account.forbidden_variants {
+        if !v.is_empty() {
+            extra_forbidden.push(Zeroizing::new(v.clone()));
         }
+    }
+
+    let (body_override, rendered_body_text) = build_provision_body_override(
+        &body_type,
+        &parsed_cfg.fields,
+        desc.request.json.as_ref(),
+        desc.request.form.as_ref(),
+        account,
+    )?;
+    if !rendered_body_text.is_empty() {
+        extra_forbidden.push(rendered_body_text);
     }
 
     let deliver_req = HttpsResultRequest {
         origin: origin_dest.url(),
         certificate_sha256: request.certificate_sha256.clone(),
         pinned_certificates: request.pinned_certificates.clone(),
-        descriptor: normalized_descriptor,
+        descriptor: request.descriptor.clone(),
         upload: None,
         session_cache_key: None,
         secret: request.secret.clone(),
     };
 
-    let extra_forbidden = [generated_password.clone()];
     let resp = execute_https_results_internal(
         &deliver_req,
         cache,
@@ -296,19 +356,19 @@ pub async fn provision_account(
     .await?;
 
     Ok(AccountProvisionResponse {
-        generated_password,
+        generated_password: Zeroizing::new(String::new()),
         payload: resp.payload,
     })
 }
 
 fn check_field_collisions(
-    fields: &Map<String, Value>,
+    target_fields_lower: &BTreeSet<String>,
     desc_json: Option<&Value>,
     desc_form: Option<&BTreeMap<String, String>>,
 ) -> Result<(), TransportError> {
     if let Some(Value::Object(static_obj)) = desc_json {
-        for key in fields.keys() {
-            if static_obj.contains_key(key) {
+        for key in static_obj.keys() {
+            if target_fields_lower.contains(&key.to_ascii_lowercase()) {
                 return Err(TransportError::InvalidUsage(format!(
                     "provision field '{key}' collides with descriptor json field"
                 )));
@@ -316,8 +376,8 @@ fn check_field_collisions(
         }
     }
     if let Some(static_form) = desc_form {
-        for key in fields.keys() {
-            if static_form.contains_key(key) {
+        for key in static_form.keys() {
+            if target_fields_lower.contains(&key.to_ascii_lowercase()) {
                 return Err(TransportError::InvalidUsage(format!(
                     "provision field '{key}' collides with descriptor form field"
                 )));
@@ -329,80 +389,60 @@ fn check_field_collisions(
 
 fn build_provision_body_override(
     body_type: &str,
-    fields: &Map<String, Value>,
-    secret: &SecretMaterial,
-    generated_password: &Zeroizing<String>,
-) -> Result<BodyOverride, TransportError> {
-    let mut temp_secret = secret.clone();
-    temp_secret.password = generated_password.clone();
-
-    let mut uses_password = false;
-    let mut json_map = Map::new();
-    let mut form_map = BTreeMap::new();
-
-    for (field_name, raw_spec) in fields {
-        if field_name.is_empty() || field_name.len() > 128 {
-            return Err(TransportError::InvalidUsage(
-                "invalid provision field name".to_string(),
-            ));
-        }
-
-        let spec_str = raw_spec.as_str().ok_or_else(|| {
-            TransportError::InvalidUsage(format!(
-                "provision field '{field_name}' mapping must be a string"
-            ))
-        })?;
-
-        let rendered: Zeroizing<String> = match spec_str {
-            "username" => Zeroizing::new(secret.username.clone()),
-            "password" => {
-                uses_password = true;
-                generated_password.clone()
-            }
-            "totp" => secret.totp_code.clone().ok_or_else(|| {
-                TransportError::InvalidUsage("TOTP requested but entry has no TOTP".to_string())
-            })?,
-            _ if spec_str.starts_with("attr.") && !spec_str.contains("{{") => {
-                let attr_name = &spec_str["attr.".len()..];
-                validate_custom_attr_name(attr_name).map_err(|_| {
-                    TransportError::InvalidUsage(format!(
-                        "invalid custom attribute name '{attr_name}'"
-                    ))
-                })?;
-                secret
-                    .custom_attributes
-                    .get(attr_name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        TransportError::InvalidUsage(format!(
-                            "custom attribute '{attr_name}' is not present on entry"
-                        ))
-                    })?
-            }
+    fields: &ProvisionAccountFields,
+    desc_json: Option<&Value>,
+    desc_form: Option<&BTreeMap<String, String>>,
+    account: &SecretMaterial,
+) -> Result<(BodyOverride, Zeroizing<String>), TransportError> {
+    if body_type == "json" {
+        let mut json_map = match desc_json {
+            Some(Value::Object(map)) => map.clone(),
+            None => Map::new(),
             _ => {
-                if spec_str.contains("{{password}}") {
-                    uses_password = true;
-                }
-                render_template_string(spec_str, &temp_secret)?
+                return Err(TransportError::InvalidUsage(
+                    "Provisioning JSON descriptor body must be a JSON object.".to_string(),
+                ));
             }
         };
-
-        if body_type == "json" {
-            json_map.insert(field_name.clone(), Value::String(rendered.to_string()));
-        } else {
-            form_map.insert(field_name.clone(), rendered);
+        json_map.insert(
+            fields.password.clone(),
+            Value::String(account.password.to_string()),
+        );
+        if let Some(ref uname_field) = fields.username {
+            json_map.insert(uname_field.clone(), Value::String(account.username.clone()));
         }
-    }
-
-    if !uses_password {
-        return Err(TransportError::InvalidUsage(
-            "account provision fields must reference 'password' or '{{password}}'".to_string(),
-        ));
-    }
-
-    if body_type == "json" {
-        Ok(BodyOverride::Json(Value::Object(json_map)))
+        let val = Value::Object(json_map);
+        let serialized = Zeroizing::new(
+            serde_json::to_string(&val)
+                .map_err(|e| TransportError::InvalidUsage(format!("JSON serialization error: {e}")))?,
+        );
+        if serialized.len() > keeper_core::usage::HTTPS_BODY_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        Ok((BodyOverride::Json(val), serialized))
     } else {
-        Ok(BodyOverride::Form(form_map))
+        let mut form_map: BTreeMap<String, Zeroizing<String>> = desc_form
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        form_map.insert(fields.password.clone(), account.password.clone());
+        if let Some(ref uname_field) = fields.username {
+            form_map.insert(
+                uname_field.clone(),
+                Zeroizing::new(account.username.clone()),
+            );
+        }
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &form_map {
+            ser.append_pair(k, v);
+        }
+        let encoded = Zeroizing::new(ser.finish());
+        if encoded.len() > keeper_core::usage::HTTPS_BODY_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        Ok((BodyOverride::Form(form_map), encoded))
     }
 }

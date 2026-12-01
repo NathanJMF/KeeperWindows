@@ -14,14 +14,16 @@ use base64::Engine as _;
 use des::cipher::generic_array::GenericArray;
 use des::cipher::{BlockEncrypt, KeyInit};
 use des::Des;
-use http::header::{HeaderName, HeaderValue, HOST};
-use http::Request;
-use keeper_core::origin::Destination;
+use http::header::{HeaderName, HeaderValue, CONTENT_TYPE, HOST, USER_AGENT};
+use http::{HeaderMap, Method, Request};
+use keeper_core::json_guard::{parse_strict_json_bytes, RESULT_MAX_DEPTH};
+use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{CONSOLE_SECONDS, MAX_CONSOLE_REUSE_MINUTES, MAX_WAIT_SECONDS};
+use keeper_core::usage::HTTPS_BODY_LIMIT;
+use keeper_core::{ConsoleInputEvent, ConsoleOpenDescriptor};
 use parking_lot::Mutex;
 use png::{BitDepth, ColorType, Encoder as PngEncoder};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -32,26 +34,27 @@ use tokio_tungstenite::tungstenite::handshake::client::{ClientHandshake, Respons
 use tokio_tungstenite::tungstenite::handshake::{HandshakeError, MidHandshake};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, WebSocket};
+use url::form_urlencoded;
 use zeroize::Zeroizing;
 
 use crate::contract::{
     ConsoleCloseRequest, ConsoleInputRequest, ConsoleOpenRequest, ConsoleResponse,
     ConsoleViewRequest, ConsoleWaitRequest, SecretMaterial, TransportError,
 };
-use crate::https::{append_query_to_path, render_template_string};
+use crate::https::{append_query_to_path, resolve_secret_token};
 use crate::tls::{
-    connect_tls_stream, is_reserved_header, parse_safe_header_name, parse_safe_header_value,
-    resolve_pin_for_origin, validate_http_query, TlsTrustOptions, DEFAULT_HTTPS_TIMEOUT_SECS,
+    connect_tls_stream, execute_pinned_https, is_reserved_header, parse_safe_header_name,
+    parse_safe_header_value, resolve_pin_for_origin, HttpRequestSpec, TlsTrustOptions,
+    DEFAULT_HTTPS_TIMEOUT_SECS, MAX_HTTPS_RESPONSE_BYTES,
 };
 
-const DEFAULT_WS_PATH: &str = "/websockify";
 const MAX_PNG_BYTES: usize = 700_000;
 const MAX_FRAMEBUFFER_DIM: u16 = 4096;
 const MAX_FRAMEBUFFER_PIXELS: usize = 16_777_216;
 const MAX_ACTIVE_SESSIONS: usize = 16;
-const MAX_INPUT_EVENTS: usize = 64;
-const MAX_TEXT_EVENT_CHARS: usize = 512;
+const MAX_INPUT_EVENTS: usize = 16;
 const DEFAULT_WAIT_SECS: u64 = 5;
+const CONSOLE_USER_AGENT: &str = "keeper-agent/1";
 
 const RFB_ENCODING_RAW: i32 = 0;
 const RFB_ENCODING_DESKTOP_SIZE: i32 = -223;
@@ -160,7 +163,7 @@ async fn ws_handshake_over_bridge(
         *waker_slot.lock() = Some(cx.waker().clone());
         let res = match state.take().expect("handshake state") {
             WsHandshakeState::Init(req, stream) => {
-                client_with_config(req, stream, Some(ws_config.clone()))
+                client_with_config(req, stream, Some(ws_config))
             }
             WsHandshakeState::Mid(mid) => mid.handshake(),
         };
@@ -261,10 +264,10 @@ impl RfBClientSession {
         if self.is_expired(now) || self.origin != origin {
             return false;
         }
-        match (self.session_key.as_deref(), session_key, self.reuse_until) {
-            (Some(a), Some(b), Some(until)) if a == b && now < until => true,
-            _ => false,
-        }
+        matches!(
+            (self.session_key.as_deref(), session_key, self.reuse_until),
+            (Some(a), Some(b), Some(until)) if a == b && now < until
+        )
     }
 
     async fn read_exact_rfb(&mut self, n: usize) -> Result<Vec<u8>, TransportError> {
@@ -523,17 +526,6 @@ fn downsample_rgb(rgb: &[u8], width: u16, height: u16, scale: u8) -> (u16, u16, 
     (sw, sh, out)
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default)]
-struct ConsoleDescriptor {
-    origin: Option<String>,
-    path: Option<String>,
-    query: BTreeMap<String, String>,
-    headers: BTreeMap<String, String>,
-    subprotocol: Option<String>,
-    certificate_sha256: Option<String>,
-}
-
 /// Manages active pinned WebSocket RFB console sessions bounded by 900 s max lifetime
 /// and configurable `reuse_minutes` window.
 pub struct ConsolePool {
@@ -694,10 +686,11 @@ impl ConsolePool {
 
         let changed = sess
             .last_viewed_hash
-            .map_or(true, |prev| prev != sess.frame_hash);
+            .is_none_or(|prev| prev != sess.frame_hash);
         let expires_in = sess.expires_at.saturating_duration_since(Instant::now()).as_secs();
 
         if request.status_only || !request.image {
+            sess.last_viewed_hash = Some(sess.frame_hash);
             return Ok(ConsoleResponse {
                 console_id: request.console_id.clone(),
                 width: sess.width,
@@ -885,46 +878,20 @@ async fn open_rfb_websocket_session(
     reuse_window: Option<Duration>,
     trust: &TlsTrustOptions,
 ) -> Result<RfBClientSession, TransportError> {
-    let desc: ConsoleDescriptor = if request.descriptor.is_null() {
-        ConsoleDescriptor::default()
-    } else {
-        serde_json::from_value(request.descriptor.clone())
-            .map_err(|e| TransportError::InvalidUsage(format!("invalid console descriptor: {e}")))?
-    };
+    let raw_desc: ConsoleOpenDescriptor = serde_json::from_value(request.descriptor.clone())
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid console descriptor: {e}")))?;
+    let desc = raw_desc
+        .validate()
+        .map_err(|e| TransportError::InvalidUsage(e.to_string()))?;
 
-    if let Some(ref desc_origin) = desc.origin {
-        let norm = Destination::parse_https_origin(desc_origin).map_err(|e| {
-            TransportError::InvalidUsage(format!("invalid console descriptor origin: {e}"))
-        })?;
-        if norm.url() != origin_dest.url() {
-            return Err(TransportError::InvalidUsage(
-                "console descriptor origin mismatches request origin".to_string(),
-            ));
-        }
-    }
-
-    let path = desc.path.as_deref().unwrap_or(DEFAULT_WS_PATH);
-    if path.is_empty()
-        || !path.starts_with('/')
-        || path.starts_with("//")
-        || path.contains(['?', '#', '\\'])
-    {
+    if desc.origin != origin_dest.url() {
         return Err(TransportError::InvalidUsage(
-            "invalid WebSocket console path".to_string(),
-        ));
-    }
-
-    validate_http_query(&desc.query)?;
-    let path_and_query = append_query_to_path(path, &desc.query)?;
-
-    if desc.headers.len() > 16 {
-        return Err(TransportError::InvalidUsage(
-            "console descriptor exceeds 16 custom headers".to_string(),
+            "console descriptor origin mismatches request origin".to_string(),
         ));
     }
 
     let merged_pin = match (&request.certificate_sha256, &desc.certificate_sha256) {
-        (Some(a), Some(b)) if a.trim().to_ascii_lowercase() != b.trim().to_ascii_lowercase() => {
+        (Some(a), Some(b)) if !a.trim().eq_ignore_ascii_case(b.trim()) => {
             return Err(TransportError::InvalidUsage(
                 "conflicting console certificate_sha256 pins".to_string(),
             ));
@@ -937,6 +904,57 @@ async fn open_rfb_websocket_session(
         resolve_pin_for_origin(&origin_dest.url(), merged_pin, &request.pinned_certificates)?;
 
     let timeout_dur = Duration::from_secs(DEFAULT_HTTPS_TIMEOUT_SECS);
+    let mut captured: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+
+    // Stage 1: Private login POST (`desc.login`).
+    execute_console_stage(
+        origin_dest,
+        expected_pin.as_deref(),
+        &desc.login.path,
+        &BTreeMap::new(),
+        &desc.login.headers,
+        desc.login.form.as_ref(),
+        desc.login.json.as_ref(),
+        &desc.login.capture,
+        &request.secret,
+        &mut captured,
+        true,
+        timeout_dur,
+        trust,
+    )
+    .await?;
+
+    // Stage 2: Private console ticket/port/password creation POST (`desc.connect`).
+    execute_console_stage(
+        origin_dest,
+        expected_pin.as_deref(),
+        &desc.connect.path,
+        &desc.connect.query,
+        &desc.connect.headers,
+        desc.connect.form.as_ref(),
+        desc.connect.json.as_ref(),
+        &desc.connect.capture,
+        &request.secret,
+        &mut captured,
+        false,
+        timeout_dur,
+        trust,
+    )
+    .await?;
+
+    // Stage 3: Render WebSocket query, headers, and optional RFB password from captured values.
+    let mut rendered_query: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &desc.socket.query {
+        let rendered = render_console_template(v, &request.secret, &captured, false)?;
+        rendered_query.insert(k.clone(), rendered.to_string());
+    }
+    let path_and_query = append_query_to_path(&desc.socket.path, &rendered_query)?;
+
+    let rfb_password = match &desc.socket.password {
+        Some(tmpl) => Some(render_console_template(tmpl, &request.secret, &captured, false)?),
+        None => None,
+    };
+
     let (tls, _) = connect_tls_stream(
         &origin_dest.url(),
         &origin_dest.host,
@@ -981,6 +999,10 @@ async fn open_rfb_websocket_session(
             HeaderValue::from_static("13"),
         );
         hdrs.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static("binary"),
+        );
+        hdrs.insert(
             HeaderName::from_static("connection"),
             HeaderValue::from_static("Upgrade"),
         );
@@ -989,21 +1011,15 @@ async fn open_rfb_websocket_session(
             HeaderValue::from_static("websocket"),
         );
 
-        if let Some(subproto) = desc.subprotocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let sp_val = parse_safe_header_value("sec-websocket-protocol", subproto)?;
-            hdrs.insert(HeaderName::from_static("sec-websocket-protocol"), sp_val);
-        }
-
-        for (k, v) in &desc.headers {
-            if k.eq_ignore_ascii_case("origin")
-                || is_reserved_header(k)
-            {
+        for (k, v) in &desc.socket.headers {
+            let lower = k.to_ascii_lowercase();
+            if lower == "origin" || lower.starts_with("sec-websocket-") || is_reserved_header(k) {
                 return Err(TransportError::InvalidUsage(format!(
                     "reserved header '{k}' is forbidden in console descriptor"
                 )));
             }
             let name = parse_safe_header_name(k)?;
-            let rendered = render_template_string(v, &request.secret)?;
+            let rendered = render_console_template(v, &request.secret, &captured, false)?;
             let hv = parse_safe_header_value(k, &rendered)?;
             hdrs.insert(name, hv);
         }
@@ -1045,11 +1061,262 @@ async fn open_rfb_websocket_session(
         session_key: request.session_key.clone(),
     };
 
-    timeout(timeout_dur, rfb_handshake(&mut session, &request.secret))
-        .await
-        .map_err(|_| TransportError::Timeout)??;
+    timeout(
+        timeout_dur,
+        rfb_handshake(&mut session, rfb_password.as_deref().map(String::as_str)),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout)??;
 
     Ok(session)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_console_stage(
+    origin_dest: &Destination,
+    expected_pin: Option<&str>,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    raw_headers: &BTreeMap<String, String>,
+    form: Option<&BTreeMap<String, String>>,
+    json_body: Option<&Value>,
+    captures: &BTreeMap<String, String>,
+    secret: &SecretMaterial,
+    captured: &mut BTreeMap<String, Zeroizing<String>>,
+    allow_secrets: bool,
+    timeout_dur: Duration,
+    trust: &TlsTrustOptions,
+) -> Result<(), TransportError> {
+    let mut headers = HeaderMap::new();
+    for (k, v) in raw_headers {
+        let name = parse_safe_header_name(k)?;
+        let rendered = render_console_template(v, secret, captured, allow_secrets)?;
+        let hv = parse_safe_header_value(k, &rendered)?;
+        headers.insert(name, hv);
+    }
+
+    let (body, default_ct) = if let Some(json_val) = json_body {
+        let rendered = render_console_json(json_val, secret, captured, allow_secrets, 0)?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&rendered)
+                .map_err(|e| TransportError::InvalidUsage(format!("console JSON error: {e}")))?,
+        );
+        if bytes.len() > HTTPS_BODY_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        (bytes, Some("application/json"))
+    } else if let Some(form_map) = form {
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in form_map {
+            let rendered = render_console_template(v, secret, captured, allow_secrets)?;
+            ser.append_pair(k, &rendered);
+        }
+        let body_str = Zeroizing::new(ser.finish());
+        if body_str.len() > HTTPS_BODY_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        (
+            Zeroizing::new(body_str.as_bytes().to_vec()),
+            Some("application/x-www-form-urlencoded"),
+        )
+    } else {
+        (Zeroizing::new(Vec::new()), None)
+    };
+
+    if let Some(ct) = default_ct {
+        if !headers.contains_key(CONTENT_TYPE) {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+        }
+    }
+    if !headers.contains_key(USER_AGENT) {
+        headers.insert(USER_AGENT, HeaderValue::from_static(CONSOLE_USER_AGENT));
+    }
+
+    let path_and_query = append_query_to_path(path, query)?;
+    let dest = Destination {
+        scheme: Scheme::Https,
+        host: origin_dest.host.clone(),
+        port: origin_dest.port,
+        path: path.to_owned(),
+    };
+    let spec = HttpRequestSpec {
+        destination: dest,
+        path_and_query,
+        method: Method::POST,
+        headers,
+        body: body.to_vec(),
+        expected_pin: expected_pin.map(ToOwned::to_owned),
+        timeout_duration: timeout_dur,
+        max_response_bytes: MAX_HTTPS_RESPONSE_BYTES,
+        discard_body: false,
+    };
+
+    let resp = execute_pinned_https(spec, trust).await?;
+
+    let mut parsed_json: Option<Value> = None;
+    for (cap_name, target) in captures {
+        let value = if let Some(hdr_name) = target.strip_prefix("header:") {
+            let key = hdr_name.trim().to_ascii_lowercase();
+            resp.headers
+                .get(&key)
+                .cloned()
+                .ok_or(TransportError::AuthFailed)?
+        } else if let Some(cookie_name) = target.strip_prefix("cookie:") {
+            extract_console_cookie(&resp.set_cookies, cookie_name.trim())
+                .ok_or(TransportError::AuthFailed)?
+        } else {
+            let ptr = target.strip_prefix("json:").unwrap_or(target);
+            let doc = if let Some(ref v) = parsed_json {
+                v
+            } else {
+                let val = parse_strict_json_bytes(&resp.body, RESULT_MAX_DEPTH)
+                    .map_err(|_| TransportError::AuthFailed)?;
+                parsed_json = Some(val);
+                parsed_json.as_ref().expect("just inserted")
+            };
+            let selected = if ptr.is_empty() {
+                Some(doc)
+            } else {
+                doc.pointer(ptr)
+            }
+            .ok_or(TransportError::AuthFailed)?;
+            match selected {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => {
+                    let Some(u) = n.as_u64() else {
+                        return Err(TransportError::AuthFailed);
+                    };
+                    if u > 65535 {
+                        return Err(TransportError::AuthFailed);
+                    }
+                    u.to_string()
+                }
+                _ => return Err(TransportError::AuthFailed),
+            }
+        };
+
+        if value.is_empty()
+            || value.len() > 2048
+            || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err(TransportError::AuthFailed);
+        }
+        captured.insert(cap_name.clone(), Zeroizing::new(value));
+    }
+    Ok(())
+}
+
+fn extract_console_cookie(set_cookies: &[String], target_name: &str) -> Option<String> {
+    let mut matched = None;
+    for header in set_cookies {
+        let pair = header.split(';').next()?.trim();
+        let (name, val) = pair.split_once('=')?;
+        if name.trim() == target_name {
+            let v = val.trim();
+            if !v.is_empty() {
+                matched = Some(v.to_owned());
+            }
+        }
+    }
+    matched
+}
+
+fn render_console_template(
+    template: &str,
+    secret: &SecretMaterial,
+    captured: &BTreeMap<String, Zeroizing<String>>,
+    allow_secrets: bool,
+) -> Result<Zeroizing<String>, TransportError> {
+    let mut out = Zeroizing::new(String::with_capacity(template.len()));
+    let mut rest = template;
+
+    while let Some(start) = rest.find("{{") {
+        let before = &rest[..start];
+        if before.contains("}}") {
+            return Err(TransportError::InvalidUsage(
+                "unbalanced closing template brace".to_string(),
+            ));
+        }
+        out.push_str(before);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return Err(TransportError::InvalidUsage(
+                "unclosed template placeholder".to_string(),
+            ));
+        };
+        let token = &after_open[..end];
+        if token.contains("{{") {
+            return Err(TransportError::InvalidUsage(
+                "nested template placeholders are not allowed".to_string(),
+            ));
+        }
+        let resolved = if let Some(cap_key) = token.strip_prefix("session.") {
+            captured.get(cap_key).cloned().ok_or_else(|| {
+                TransportError::InvalidUsage(format!(
+                    "captured console value '{cap_key}' is unavailable"
+                ))
+            })?
+        } else if allow_secrets {
+            resolve_secret_token(token, secret)?
+        } else {
+            return Err(TransportError::InvalidUsage(format!(
+                "placeholder '{{{{{token}}}}}' is not permitted in this console stage"
+            )));
+        };
+        out.push_str(&resolved);
+        rest = &after_open[end + 2..];
+    }
+
+    if rest.contains("}}") {
+        return Err(TransportError::InvalidUsage(
+            "unbalanced closing template brace".to_string(),
+        ));
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn render_console_json(
+    value: &Value,
+    secret: &SecretMaterial,
+    captured: &BTreeMap<String, Zeroizing<String>>,
+    allow_secrets: bool,
+    depth: usize,
+) -> Result<Value, TransportError> {
+    if depth > 16 {
+        return Err(TransportError::InvalidUsage(
+            "console JSON template exceeds depth limit".to_string(),
+        ));
+    }
+    match value {
+        Value::String(s) => Ok(Value::String(
+            render_console_template(s, secret, captured, allow_secrets)?.to_string(),
+        )),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(render_console_json(
+                    item,
+                    secret,
+                    captured,
+                    allow_secrets,
+                    depth + 1,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(obj) => {
+            let mut out = Map::new();
+            for (k, v) in obj {
+                out.insert(
+                    k.clone(),
+                    render_console_json(v, secret, captured, allow_secrets, depth + 1)?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
 }
 
 fn format_ws_authority(host: &str, port: u16) -> String {
@@ -1067,7 +1334,7 @@ fn format_ws_authority(host: &str, port: u16) -> String {
 
 async fn rfb_handshake(
     session: &mut RfBClientSession,
-    secret: &SecretMaterial,
+    rfb_password: Option<&str>,
 ) -> Result<(), TransportError> {
     let ver = session.read_exact_rfb(12).await?;
     if !ver.starts_with(b"RFB ") || !ver.ends_with(b"\n") {
@@ -1079,10 +1346,14 @@ async fn rfb_handshake(
     let is_rfb33 = &ver == b"RFB 003.003\n";
     let reply_ver: &[u8; 12] = if is_rfb33 {
         b"RFB 003.003\n"
+    } else if &ver == b"RFB 003.007\n" {
+        b"RFB 003.007\n"
     } else {
         b"RFB 003.008\n"
     };
     session.write_rfb(reply_ver).await?;
+
+    let password_non_empty = rfb_password.filter(|p| !p.is_empty());
 
     if is_rfb33 {
         let sec_type_bytes = session.read_exact_rfb(4).await?;
@@ -1095,30 +1366,31 @@ async fn rfb_handshake(
         match sec_type {
             0 => return Err(read_rfb_failure_reason(session).await),
             1 => {}
-            2 => perform_vnc_auth(session, secret).await?,
+            2 => perform_vnc_auth(session, password_non_empty).await?,
             _other => {
                 return Err(TransportError::AuthFailed);
             }
         }
-        let _ = sec_type;
     } else {
         let n_types = session.read_exact_rfb(1).await?[0] as usize;
         if n_types == 0 {
             return Err(read_rfb_failure_reason(session).await);
         }
         let types = session.read_exact_rfb(n_types).await?;
-        if types.contains(&2) && !secret.password.is_empty() {
-            session.write_rfb(&[2]).await?;
-            perform_vnc_auth(session, secret).await?;
-        } else if types.contains(&1) {
-            session.write_rfb(&[1]).await?;
-            let result = session.read_exact_rfb(4).await?;
-            if u32::from_be_bytes([result[0], result[1], result[2], result[3]]) != 0 {
+        if let Some(pw) = password_non_empty {
+            if !types.contains(&2) {
                 return Err(TransportError::AuthFailed);
             }
-        } else if types.contains(&2) {
             session.write_rfb(&[2]).await?;
-            perform_vnc_auth(session, secret).await?;
+            perform_vnc_auth(session, Some(pw)).await?;
+        } else if types.contains(&1) {
+            session.write_rfb(&[1]).await?;
+            if reply_ver == b"RFB 003.008\n" {
+                let result = session.read_exact_rfb(4).await?;
+                if u32::from_be_bytes([result[0], result[1], result[2], result[3]]) != 0 {
+                    return Err(TransportError::AuthFailed);
+                }
+            }
         } else {
             return Err(TransportError::AuthFailed);
         }
@@ -1169,16 +1441,16 @@ async fn rfb_handshake(
 
 async fn perform_vnc_auth(
     session: &mut RfBClientSession,
-    secret: &SecretMaterial,
+    password: Option<&str>,
 ) -> Result<(), TransportError> {
-    if secret.password.is_empty() {
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
         return Err(TransportError::AuthFailed);
-    }
+    };
     let ch_vec = session.read_exact_rfb(16).await?;
     let challenge: [u8; 16] = ch_vec
         .try_into()
         .map_err(|_| TransportError::Unavailable("invalid VNC challenge length".to_string()))?;
-    let response = vnc_des_encrypt(secret.password.as_str(), &challenge);
+    let response = vnc_des_encrypt(pw, &challenge);
     session.write_rfb(&response).await?;
 
     let status = session.read_exact_rfb(4).await?;
@@ -1198,36 +1470,50 @@ async fn read_rfb_failure_reason(session: &mut RfBClientSession) -> TransportErr
     TransportError::AuthFailed
 }
 
+fn is_shifted_us_char(ch: char) -> bool {
+    ch.is_ascii_uppercase()
+        || matches!(
+            ch,
+            '~' | '!'
+                | '@'
+                | '#'
+                | '$'
+                | '%'
+                | '^'
+                | '&'
+                | '*'
+                | '('
+                | ')'
+                | '_'
+                | '+'
+                | '{'
+                | '}'
+                | '|'
+                | ':'
+                | '"'
+                | '<'
+                | '>'
+                | '?'
+        )
+}
+
 async fn dispatch_rfb_input_event(
     session: &mut RfBClientSession,
     ev: &Value,
 ) -> Result<(), TransportError> {
-    let obj = ev.as_object().ok_or_else(|| {
-        TransportError::InvalidUsage("console input event must be a JSON object".to_string())
-    })?;
-    let kind = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TransportError::InvalidUsage("console event missing 'type'".to_string()))?;
+    let parsed: ConsoleInputEvent = serde_json::from_value(ev.clone())
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid console input event: {e}")))?;
+    parsed
+        .validate()
+        .map_err(|e| TransportError::InvalidUsage(e.to_string()))?;
 
-    match kind {
-        "text" => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| TransportError::InvalidUsage("text event missing 'text'".to_string()))?;
-            if text.chars().count() > MAX_TEXT_EVENT_CHARS {
-                return Err(TransportError::TooLarge);
-            }
+    match parsed {
+        ConsoleInputEvent::Text { text } => {
             for ch in text.chars() {
                 let keysym = char_to_keysym(ch).ok_or_else(|| {
                     TransportError::InvalidUsage(format!("unsupported text console char '{ch}'"))
                 })?;
-                let needs_shift = ch.is_ascii_uppercase()
-                    || matches!(
-                        ch,
-                        '~' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '_' | '+' | '{' | '}' | '|' | ':' | '"' | '<' | '>' | '?'
-                    );
+                let needs_shift = is_shifted_us_char(ch);
                 if needs_shift {
                     session.send_key_event(true, 0xffe1).await?;
                 }
@@ -1239,70 +1525,82 @@ async fn dispatch_rfb_input_event(
             }
             Ok(())
         }
-        "key" => {
-            let key_name = obj
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| TransportError::InvalidUsage("key event missing 'key'".to_string()))?;
-            let keysym = named_or_char_keysym(key_name)?;
-            let mut mod_syms = Vec::new();
-            if let Some(mods) = obj.get("modifiers").and_then(Value::as_array) {
-                for m in mods {
-                    let ms = m.as_str().ok_or_else(|| {
-                        TransportError::InvalidUsage("modifier must be a string".to_string())
-                    })?;
-                    mod_syms.push(named_or_char_keysym(ms)?);
+        ConsoleInputEvent::Key { key } => {
+            let (mod_syms, base) = parse_console_key_combo(&key)?;
+            if mod_syms.is_empty() {
+                let keysym = named_or_char_keysym(&base)?;
+                let needs_shift = base.len() == 1
+                    && base.chars().next().is_some_and(is_shifted_us_char);
+                if needs_shift {
+                    session.send_key_event(true, 0xffe1).await?;
                 }
-            }
-            for &ms in &mod_syms {
-                session.send_key_event(true, ms).await?;
-            }
-            if let Some(down) = obj.get("down").and_then(Value::as_bool) {
-                session.send_key_event(down, keysym).await?;
-            } else {
                 session.send_key_event(true, keysym).await?;
                 session.send_key_event(false, keysym).await?;
-            }
-            for &ms in mod_syms.iter().rev() {
-                session.send_key_event(false, ms).await?;
+                if needs_shift {
+                    session.send_key_event(false, 0xffe1).await?;
+                }
+            } else {
+                // Match Linux console_transport.py:_key_press: Ctrl+<UPPER> without Shift maps to lowercase.
+                let effective_base = if mod_syms.contains(&0xffe3)
+                    && !mod_syms.contains(&0xffe1)
+                    && base.len() == 1
+                    && base.as_bytes()[0].is_ascii_uppercase()
+                {
+                    base.to_ascii_lowercase()
+                } else {
+                    base
+                };
+                let keysym = named_or_char_keysym(&effective_base)?;
+                for &ms in &mod_syms {
+                    session.send_key_event(true, ms).await?;
+                }
+                session.send_key_event(true, keysym).await?;
+                session.send_key_event(false, keysym).await?;
+                for &ms in mod_syms.iter().rev() {
+                    session.send_key_event(false, ms).await?;
+                }
             }
             Ok(())
         }
-        "click" | "pointer" => {
-            let x = obj
-                .get("x")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok())
-                .ok_or_else(|| TransportError::InvalidUsage("pointer event invalid 'x'".to_string()))?;
-            let y = obj
-                .get("y")
-                .and_then(Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok())
-                .ok_or_else(|| TransportError::InvalidUsage("pointer event invalid 'y'".to_string()))?;
-            if let Some(mask) = obj.get("mask").and_then(Value::as_u64) {
-                let m = u8::try_from(mask).map_err(|_| {
-                    TransportError::InvalidUsage("pointer mask must fit in u8".to_string())
-                })?;
-                session.send_pointer_event(m, x, y).await
-            } else {
-                let btn = match obj.get("button").and_then(Value::as_str).unwrap_or("left") {
-                    "left" => 1u8,
-                    "middle" => 2u8,
-                    "right" => 4u8,
-                    other => {
-                        return Err(TransportError::InvalidUsage(format!(
-                            "unsupported pointer button '{other}'"
-                        )));
-                    }
-                };
-                session.send_pointer_event(btn, x, y).await?;
-                session.send_pointer_event(0, x, y).await
-            }
+        ConsoleInputEvent::Click { x, y } => {
+            session.send_pointer_event(1, x, y).await?;
+            session.send_pointer_event(0, x, y).await
         }
-        other => Err(TransportError::InvalidUsage(format!(
-            "unsupported console input event type '{other}'"
-        ))),
     }
+}
+
+fn parse_console_key_combo(spec: &str) -> Result<(Vec<u32>, String), TransportError> {
+    if spec.len() == 1 || !spec.contains('+') {
+        return Ok((Vec::new(), spec.to_owned()));
+    }
+    let parts: Vec<&str> = if let Some(prefix) = spec.strip_suffix("++") {
+        let mut v: Vec<&str> = prefix.split('+').collect();
+        v.push("+");
+        v
+    } else {
+        spec.split('+').collect()
+    };
+    if parts.len() < 2 {
+        return Err(TransportError::InvalidUsage(
+            "Unsupported key specification.".to_string(),
+        ));
+    }
+    let mut mod_syms = Vec::with_capacity(parts.len() - 1);
+    for &part in &parts[..parts.len() - 1] {
+        let code = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => 0xffe3,
+            "alt" => 0xffe9,
+            "shift" => 0xffe1,
+            "super" | "meta" => 0xffeb,
+            _ => {
+                return Err(TransportError::InvalidUsage(
+                    "Unsupported key modifier.".to_string(),
+                ));
+            }
+        };
+        mod_syms.push(code);
+    }
+    Ok((mod_syms, parts[parts.len() - 1].to_owned()))
 }
 
 fn char_to_keysym(ch: char) -> Option<u32> {

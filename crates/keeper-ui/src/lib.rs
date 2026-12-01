@@ -21,18 +21,21 @@ pub use security::{
 };
 pub use service::{
     AccessSettingsDto, ActivityFilter, ActivityRow, AgentClientSnippetDto, AgentStatusDto,
-    ClipboardCopyReceipt, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail,
-    EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MockWorkspaceService,
-    PendingReviewItem, PermissionDiffDto, ReviewCandidateDto, ReviewDecisionOutcome,
-    ReviewPermissionDetailDto, ReviewResourceDto, ScopeRow, ServiceError, SettingsUpdateDto,
-    ToggleOptionMeta, UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS,
-    MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CredentialActionSummary,
+    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
+    GrantStatus, GroupNode, MockWorkspaceService, PendingReviewItem, PermissionDiffDto,
+    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
+    ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta, UsageSummaryDto, VaultSummary,
+    WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING, MIN_DAYS_SETTING,
+    PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
 };
 pub use setup::{
-    build_windows_client_setup, client_integration_snippet, render_codex_toml_snippet,
-    render_mcp_json_snippet, render_vscode_mcp_json_snippet, resolve_client_setup_paths,
-    resolve_windows_install_dir, ClientIntegrationSnippet, ClientSetupBundle, ClientSetupPaths,
-    DEFAULT_WINDOWS_INSTALL_DIR, DEFAULT_WINDOWS_SKILL_PATH,
+    build_windows_client_setup, client_integration_snippet, expand_windows_path_vars,
+    install_client_integration, install_client_integration_with_overrides,
+    render_codex_toml_snippet, render_mcp_json_snippet, render_vscode_mcp_json_snippet,
+    resolve_client_setup_paths, resolve_windows_install_dir, ClientIntegrationSnippet,
+    ClientSetupBundle, ClientSetupPaths, DEFAULT_WINDOWS_INSTALL_DIR, DEFAULT_WINDOWS_SKILL_PATH,
+    EMBEDDED_KEEPER_SKILL_MD,
 };
 pub use updates::{
     evaluate_update_non_destructive, load_or_init_installation, parse_github_release_advisory,

@@ -75,6 +75,22 @@ pub trait VaultSecretProvider: Send + Sync {
         spec: &VaultEditSpec,
     ) -> VaultResult<EditCommitOutcome>;
 
+    /// Two-phase staged edit: stages KDBX temp file first, invokes `gate()` after staging
+    /// succeeds (to rotate credential revisions and mark `edit_requests.status = 'dispatched'`),
+    /// and commits atomically only if `gate()` returns `true`.
+    async fn apply_edit_staged(
+        &self,
+        vault_id: Uuid,
+        request_id: Uuid,
+        spec: &VaultEditSpec,
+        gate: &mut (dyn FnMut() -> bool + Send),
+    ) -> VaultResult<EditCommitOutcome> {
+        if !gate() {
+            return Err(VaultError::Cancelled);
+        }
+        self.apply_edit(vault_id, request_id, spec).await
+    }
+
     /// Reads the unlocked owner snapshot (`groups`, `entries`, `recycle_bin`).
     async fn owner_snapshot(&self, vault_id: Uuid) -> VaultResult<OwnerSnapshot>;
 
@@ -199,6 +215,20 @@ impl VaultSecretProvider for VaultWorkerProvider {
         let worker = self.worker(vault_id)?;
         let guard = worker.lock().await;
         guard.agent_edit(request_id, spec.clone()).await
+    }
+
+    async fn apply_edit_staged(
+        &self,
+        vault_id: Uuid,
+        request_id: Uuid,
+        spec: &VaultEditSpec,
+        gate: &mut (dyn FnMut() -> bool + Send),
+    ) -> VaultResult<EditCommitOutcome> {
+        let worker = self.worker(vault_id)?;
+        let guard = worker.lock().await;
+        guard
+            .agent_edit_staged(request_id, spec.clone(), || async move { gate() })
+            .await
     }
 
     async fn owner_snapshot(&self, vault_id: Uuid) -> VaultResult<OwnerSnapshot> {
@@ -399,6 +429,37 @@ impl VaultSecretProvider for InProcessKdbxProvider {
                 let staged = vault.stage_edit(spec, true)?;
                 staged.commit(vault)
             } else {
+                let (id, rotated) = vault.apply_edit_in_memory(spec, true)?;
+                Ok(EditCommitOutcome {
+                    id,
+                    fingerprint: vault.fingerprint().to_owned(),
+                    snapshot: vault.owner_snapshot(),
+                    durable: false,
+                    credential_rotated: rotated,
+                })
+            }
+        })
+    }
+
+    async fn apply_edit_staged(
+        &self,
+        vault_id: Uuid,
+        _request_id: Uuid,
+        spec: &VaultEditSpec,
+        gate: &mut (dyn FnMut() -> bool + Send),
+    ) -> VaultResult<EditCommitOutcome> {
+        self.with_vault_mut(vault_id, |vault| {
+            if vault.path().is_some() {
+                let staged = vault.stage_edit(spec, true)?;
+                if !gate() {
+                    return Err(VaultError::Cancelled);
+                }
+                staged.commit(vault)
+            } else {
+                // Validate edit on a snapshot/in-memory check first? In-memory vaults have no disk staging.
+                if !gate() {
+                    return Err(VaultError::Cancelled);
+                }
                 let (id, rotated) = vault.apply_edit_in_memory(spec, true)?;
                 Ok(EditCommitOutcome {
                     id,

@@ -124,10 +124,17 @@ impl EditPolicy {
     /// Parses and strictly validates raw JSON into an [`EditRequest`], enforcing
     /// exact per-operation keys and field limits (`edit_requests.py:EditRequest.parse`).
     pub fn parse_request_json(raw: &str) -> PolicyResult<EditRequest> {
-        let map = parse_strict_object(raw, REQUEST_MAX_DEPTH)
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+        let map = parse_strict_object(raw, REQUEST_MAX_DEPTH).map_err(|err| {
+            PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!("Invalid edit request JSON: {err}")),
+            )
+        })?;
         let Some(op_str) = map.get("operation").and_then(|v| v.as_str()) else {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some("Edit request requires a string 'operation' field.".to_owned()),
+            ));
         };
         let mut allowed_keys: BTreeSet<&str> = ["id", "operation", "vault", "fields"].into();
         match op_str {
@@ -162,28 +169,57 @@ impl EditPolicy {
                 allowed_keys.insert("entry");
                 allowed_keys.insert("password_source");
             }
-            _ => return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None)),
+            _ => {
+                return Err(PolicyError::protocol(
+                    ErrorCode::InvalidRequest,
+                    Some(format!("Unsupported edit operation: {op_str}")),
+                ));
+            }
         }
-        if map.keys().any(|k| !allowed_keys.contains(k.as_str())) {
-            return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+        let unexpected: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !allowed_keys.contains(k))
+            .collect();
+        if !unexpected.is_empty() {
+            return Err(PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!(
+                    "Unexpected edit request field(s) for '{op_str}': {}",
+                    unexpected.join(", ")
+                )),
+            ));
         }
 
-        let req: EditRequest = serde_json::from_value(serde_json::Value::Object(map))
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
-        req.validate()
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+        let req: EditRequest = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+            PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!("Invalid edit request payload: {err}")),
+            )
+        })?;
+        req.validate().map_err(|err| {
+            PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+        })?;
         Ok(req)
     }
 
     /// Computes canonical SHA-256 hex digest of `request` for replay detection (`edit_requests.py:284-285`).
     pub fn canonical_digest(request: &EditRequest) -> PolicyResult<(Vec<u8>, String)> {
-        request
-            .validate()
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
-        let val = serde_json::to_value(request)
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
-        let canonical = canonical_json_ascii(&val)
-            .map_err(|_| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+        request.validate().map_err(|err| {
+            PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+        })?;
+        let val = serde_json::to_value(request).map_err(|err| {
+            PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!("Failed to serialize edit request: {err}")),
+            )
+        })?;
+        let canonical = canonical_json_ascii(&val).map_err(|err| {
+            PolicyError::protocol(
+                ErrorCode::InvalidRequest,
+                Some(format!("Failed to canonicalize edit request: {err}")),
+            )
+        })?;
         let mut frame = canonical.into_bytes();
         frame.push(b'\n');
         let digest = hex::encode(Sha256::digest(&frame));
@@ -395,10 +431,102 @@ impl EditPolicy {
         context: Option<Attribution>,
         live: bool,
         now: f64,
-        mut apply_fn: Option<F>,
+        apply_fn: Option<F>,
     ) -> PolicyResult<EditResponse>
     where
         F: FnMut(&EditPreview) -> PolicyResult<Option<String>>,
+    {
+        let mut wrapped = apply_fn.map(|mut f| {
+            move |preview: &EditPreview,
+                  _ws: &mut &Workspace,
+                  _grants: &mut GrantStore,
+                  _activity: &ActivityStore,
+                  mark_dispatched: &mut (dyn FnMut() -> PolicyResult<()> + Send)| {
+                mark_dispatched()?;
+                f(preview)
+            }
+        });
+        Self::submit_internal(
+            workspace,
+            grants,
+            activity,
+            token,
+            request,
+            context,
+            live,
+            now,
+            wrapped.as_mut(),
+        )
+    }
+
+    /// Two-phase variant of [`EditPolicy::submit`] that gives `apply_fn` mutable access to
+    /// [`Workspace`] and [`GrantStore`] (for pre-commit credential revision invalidation) and only
+    /// transitions `edit_requests.status` to `"dispatched"` when `apply_fn` invokes `mark_dispatched`
+    /// after vault staging succeeds (before atomic commit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_staged<F>(
+        workspace: &mut Workspace,
+        grants: &mut GrantStore,
+        activity: &ActivityStore,
+        token: &Grant,
+        request: EditRequest,
+        context: Option<Attribution>,
+        live: bool,
+        now: f64,
+        mut apply_fn: Option<&mut F>,
+    ) -> PolicyResult<EditResponse>
+    where
+        F: FnMut(
+            &EditPreview,
+            &mut Workspace,
+            &mut GrantStore,
+            &ActivityStore,
+            &mut (dyn FnMut() -> PolicyResult<()> + Send),
+        ) -> PolicyResult<Option<String>>,
+    {
+        let mut wrapped = apply_fn.as_mut().map(|f| {
+            move |preview: &EditPreview,
+                  ws: &mut &mut Workspace,
+                  grants: &mut GrantStore,
+                  activity: &ActivityStore,
+                  mark_dispatched: &mut (dyn FnMut() -> PolicyResult<()> + Send)| {
+                (*f)(preview, ws, grants, activity, mark_dispatched)
+            }
+        });
+        Self::submit_internal(
+            workspace,
+            grants,
+            activity,
+            token,
+            request,
+            context,
+            live,
+            now,
+            wrapped.as_mut(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_internal<W, F>(
+        mut workspace: W,
+        grants: &mut GrantStore,
+        activity: &ActivityStore,
+        token: &Grant,
+        request: EditRequest,
+        context: Option<Attribution>,
+        live: bool,
+        now: f64,
+        mut apply_fn: Option<&mut F>,
+    ) -> PolicyResult<EditResponse>
+    where
+        W: std::ops::Deref<Target = Workspace>,
+        F: FnMut(
+            &EditPreview,
+            &mut W,
+            &mut GrantStore,
+            &ActivityStore,
+            &mut (dyn FnMut() -> PolicyResult<()> + Send),
+        ) -> PolicyResult<Option<String>>,
     {
         let (frame, digest) = Self::canonical_digest(&request)?;
         let attr = context.unwrap_or_else(|| token.context.clone()).validated()?;
@@ -410,18 +538,21 @@ impl EditPolicy {
                 Some("An active, current token is required to submit edit requests.".to_owned()),
             ));
         }
-        Self::discard_stale_proposals(workspace, grants, activity, now)?;
+        Self::discard_stale_proposals(&workspace, grants, activity, now)?;
 
         let token_str = uuid_text(token.id);
         let req_id_str = uuid_text(request.id);
         if let Some(previous) = activity.get_edit_request(&token_str, &req_id_str)? {
             if previous.digest != digest {
-                return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
+                return Err(PolicyError::protocol(
+                    ErrorCode::InvalidRequest,
+                    Some("Edit request ID was reused with different parameters.".to_owned()),
+                ));
             }
             return Self::row_to_response(&previous);
         }
 
-        if Self::targets_root(workspace, &request) {
+        if Self::targets_root(&workspace, &request) {
             return Err(PolicyError::protocol(ErrorCode::ChooseEntryGroup, None));
         }
 
@@ -431,7 +562,7 @@ impl EditPolicy {
         }
 
         let event = Self::begin_event(
-            workspace,
+            &workspace,
             activity,
             token,
             &request,
@@ -462,8 +593,8 @@ impl EditPolicy {
         }
 
         let mut preview: Option<EditPreview> = None;
-        if live && Self::is_auto_approvable(workspace, token, &request) {
-            if let Ok(p) = Self::preview(workspace, activity, token.id, request.id) {
+        if live && Self::is_auto_approvable(&workspace, token, &request) {
+            if let Ok(p) = Self::preview(&workspace, activity, token.id, request.id) {
                 preview = Some(p);
             }
         }
@@ -480,14 +611,20 @@ impl EditPolicy {
         )?;
 
         if let (Some(prev), Some(exec)) = (preview, apply_fn.as_mut()) {
-            match Self::claim_edit(workspace, grants, activity, &prev, true, live, now) {
+            match Self::claim_edit(&workspace, grants, activity, &prev, true, live, now) {
                 Ok(claim) => {
-                    return Self::execute_claim(
-                        workspace, grants, activity, claim, None, exec, now,
+                    return Self::execute_claim_staged(
+                        &mut workspace,
+                        grants,
+                        activity,
+                        claim,
+                        None,
+                        *exec,
+                        now,
                     );
                 }
                 Err(_) => {
-                    return Self::status(workspace, grants, activity, token, request.id, now);
+                    return Self::status(&workspace, grants, activity, token, request.id, now);
                 }
             }
         }
@@ -621,6 +758,76 @@ impl EditPolicy {
     where
         F: FnMut(&EditPreview) -> PolicyResult<Option<String>>,
     {
+        Self::approve_internal(
+            workspace,
+            grants,
+            activity,
+            preview,
+            owner_password,
+            now,
+            move |prev, _ws, _grants, _activity, mark_dispatched| {
+                mark_dispatched()?;
+                apply_fn(prev)
+            },
+        )
+    }
+
+    /// Two-phase variant of [`EditPolicy::approve`] that gives `apply_fn` mutable access to
+    /// [`Workspace`] and [`GrantStore`] (for pre-commit credential revision invalidation) and only
+    /// marks the edit request as `"dispatched"` when `apply_fn` calls `mark_dispatched` after
+    /// staging succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_staged<F>(
+        workspace: &mut Workspace,
+        grants: &mut GrantStore,
+        activity: &ActivityStore,
+        preview: &EditPreview,
+        owner_password: Option<&str>,
+        now: f64,
+        mut apply_fn: F,
+    ) -> PolicyResult<EditResponse>
+    where
+        F: FnMut(
+            &EditPreview,
+            &mut Workspace,
+            &mut GrantStore,
+            &ActivityStore,
+            &mut (dyn FnMut() -> PolicyResult<()> + Send),
+        ) -> PolicyResult<Option<String>>,
+    {
+        Self::approve_internal(
+            workspace,
+            grants,
+            activity,
+            preview,
+            owner_password,
+            now,
+            move |prev, ws, grants, activity, mark_dispatched| {
+                apply_fn(prev, ws, grants, activity, mark_dispatched)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn approve_internal<W, F>(
+        mut workspace: W,
+        grants: &mut GrantStore,
+        activity: &ActivityStore,
+        preview: &EditPreview,
+        owner_password: Option<&str>,
+        now: f64,
+        mut apply_fn: F,
+    ) -> PolicyResult<EditResponse>
+    where
+        W: std::ops::Deref<Target = Workspace>,
+        F: FnMut(
+            &EditPreview,
+            &mut W,
+            &mut GrantStore,
+            &ActivityStore,
+            &mut (dyn FnMut() -> PolicyResult<()> + Send),
+        ) -> PolicyResult<Option<String>>,
+    {
         if preview.record.request.password_source == Some(PasswordSource::Owner) {
             let pw = owner_password.ok_or_else(|| {
                 PolicyError::Vault(
@@ -638,9 +845,9 @@ impl EditPolicy {
             ));
         }
 
-        let claim = Self::claim_edit(workspace, grants, activity, preview, false, true, now)?;
-        Self::execute_claim(
-            workspace,
+        let claim = Self::claim_edit(&workspace, grants, activity, preview, false, true, now)?;
+        Self::execute_claim_staged(
+            &mut workspace,
             grants,
             activity,
             claim,
@@ -798,8 +1005,8 @@ impl EditPolicy {
         })
     }
 
-    fn execute_claim<F>(
-        workspace: &Workspace,
+    fn execute_claim_staged<W, F>(
+        workspace: &mut W,
         grants: &mut GrantStore,
         activity: &ActivityStore,
         claim: ClaimedEdit,
@@ -808,7 +1015,14 @@ impl EditPolicy {
         now: f64,
     ) -> PolicyResult<EditResponse>
     where
-        F: FnMut(&EditPreview) -> PolicyResult<Option<String>>,
+        W: std::ops::Deref<Target = Workspace>,
+        F: FnMut(
+            &EditPreview,
+            &mut W,
+            &mut GrantStore,
+            &ActivityStore,
+            &mut (dyn FnMut() -> PolicyResult<()> + Send),
+        ) -> PolicyResult<Option<String>>,
     {
         let mut preview = claim.checked;
         if preview.record.request.password_source == Some(PasswordSource::Owner) {
@@ -833,16 +1047,31 @@ impl EditPolicy {
             return Err(PolicyError::VaultChanged);
         }
 
-        activity.dispatched(claim.event)?;
-        activity.transition_edit_request(
-            &token_str,
-            &req_id_str,
-            "applying",
-            "dispatched",
-            None,
-        )?;
+        let mut marked_dispatched = false;
+        let apply_result = {
+            let mut mark_dispatched = || -> PolicyResult<()> {
+                if marked_dispatched {
+                    return Ok(());
+                }
+                activity.dispatched(claim.event)?;
+                activity.transition_edit_request(
+                    &token_str,
+                    &req_id_str,
+                    "applying",
+                    "dispatched",
+                    None,
+                )?;
+                marked_dispatched = true;
+                Ok(())
+            };
+            let res = apply_fn(&preview, workspace, grants, activity, &mut mark_dispatched);
+            if res.is_ok() {
+                mark_dispatched()?;
+            }
+            res
+        };
 
-        match apply_fn(&preview) {
+        match apply_result {
             Ok(created_id) => {
                 let result_id = if matches!(
                     preview.record.request.operation,
@@ -902,15 +1131,22 @@ impl EditPolicy {
                 })
             }
             Err(err) => {
+                let from_status = if marked_dispatched {
+                    "dispatched"
+                } else {
+                    "applying"
+                };
                 let (status, outcome) = if matches!(err, PolicyError::VaultChanged) {
                     ("stale", "Stale")
-                } else {
+                } else if marked_dispatched {
                     ("interrupted", "Interrupted · outcome unknown")
+                } else {
+                    ("failed", "Failed")
                 };
                 let _ = activity.transition_edit_request(
                     &token_str,
                     &req_id_str,
-                    "dispatched",
+                    from_status,
                     status,
                     None,
                 );

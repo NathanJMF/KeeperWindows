@@ -3,12 +3,12 @@
 use std::process::ExitCode;
 
 use keeper_mcp::connect::{run_with_client, validate_profile_name};
+#[cfg(windows)]
+use keeper_win_sandbox::ipc::connect_pipe_path;
 #[cfg(not(windows))]
 use keeper_win_sandbox::ipc::mock_pipe::UnixLocalTransportClient;
 #[cfg(windows)]
 use keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeClient;
-#[cfg(windows)]
-use keeper_win_sandbox::ipc::connect_pipe_path;
 use keeper_win_sandbox::ipc::LocalTransportClient;
 
 fn parse_cli_args(args: &[String]) -> Result<(Option<String>, bool), i32> {

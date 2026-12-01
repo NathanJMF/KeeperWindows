@@ -97,8 +97,11 @@ pub enum TransportError {
     InvalidUsage(String),
 
     /// Upstream HTTPS endpoint returned an error HTTP status code.
-    #[error("upstream HTTP request failed with status {0}")]
-    HttpStatus(u16),
+    #[error("upstream HTTP request failed with status {status}")]
+    HttpStatus {
+        status: u16,
+        body: Option<String>,
+    },
 
     /// Transport unavailable or failed to complete.
     #[error("transport unavailable: {0}")]
@@ -106,6 +109,11 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// Convenience constructor for a non-2xx HTTP status without body text.
+    pub const fn http_status(status: u16) -> Self {
+        Self::HttpStatus { status, body: None }
+    }
+
     /// Maps this transport error onto the wire [`ErrorCode`] contract.
     pub fn error_code(&self) -> ErrorCode {
         match self {
@@ -119,13 +127,26 @@ impl TransportError {
             Self::Timeout => ErrorCode::WaitElapsed,
             Self::AuthFailed => ErrorCode::Declined,
             Self::InvalidUsage(_) => ErrorCode::InvalidRequest,
-            Self::HttpStatus(_) => ErrorCode::Unavailable,
+            Self::HttpStatus { .. } => ErrorCode::Unavailable,
             Self::Unavailable(_) => ErrorCode::Unavailable,
         }
     }
 }
 
-/// Request parameters for fire-and-forget `https` / `https_body` injection.
+/// Browser form sign-in specification attached to an [`HttpsActionRequest`] when
+/// `usage_type == "browser"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSignInSpec {
+    pub submit_url: String,
+    pub form_id: String,
+    pub username_field: String,
+    pub password_field: String,
+    pub success_id: String,
+    #[serde(default)]
+    pub success_url: Option<String>,
+}
+
+/// Request parameters for fire-and-forget `https`, `https_body`, or `browser` injection.
 #[derive(Clone, Debug)]
 pub struct HttpsActionRequest {
     pub usage_type: String,
@@ -135,6 +156,7 @@ pub struct HttpsActionRequest {
     pub query: BTreeMap<String, String>,
     pub json_body: Option<Value>,
     pub form_body: Option<BTreeMap<String, String>>,
+    pub browser: Option<BrowserSignInSpec>,
     pub certificate_sha256: Option<String>,
     pub pinned_certificates: Vec<(String, String)>,
     pub timeout_secs: u64,
@@ -168,7 +190,7 @@ pub struct HttpsResultResponse {
     pub certificate_fingerprint: Option<String>,
 }
 
-/// Request parameters for provisioning a new service account via `provision_account`.
+/// Request parameters for provisioning an existing service account via `provision_account`.
 #[derive(Clone, Debug)]
 pub struct AccountProvisionRequest {
     pub origin: String,
@@ -176,7 +198,10 @@ pub struct AccountProvisionRequest {
     pub pinned_certificates: Vec<(String, String)>,
     pub descriptor: Value,
     pub provision: Value,
+    /// Primary API/admin entry credentials used to authenticate the provisioning endpoint.
     pub secret: SecretMaterial,
+    /// Existing account entry credentials whose username/password are sent in the request body.
+    pub account_secret: Option<SecretMaterial>,
 }
 
 /// Output from a completed `provision_account` call.
@@ -240,10 +265,12 @@ pub struct SshDownloadRequest {
 /// Result returned from `ssh_exec`, `ssh_upload`, or `ssh_download`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshResultResponse {
-    pub exit_code: i32,
+    pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    pub truncated: bool,
     pub host_key_fingerprint: Option<String>,
 }
 
@@ -305,6 +332,8 @@ pub struct ConsoleResponse {
 pub struct BrowserFormRequest {
     pub url: String,
     pub html_bytes: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_element_id: Option<String>,
 }
 
 /// Extracted HTML form descriptors from `inspect_html_forms`.
@@ -312,6 +341,8 @@ pub struct BrowserFormRequest {
 pub struct BrowserFormResponse {
     pub url: String,
     pub forms: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id_count: Option<usize>,
 }
 
 /// Async transport abstraction executed by the Keeper broker.

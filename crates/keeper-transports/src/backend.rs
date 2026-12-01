@@ -88,7 +88,12 @@ impl TransportBackend for DefaultTransportBackend {
         &self,
         request: HttpsActionRequest,
     ) -> Result<HttpsActionResponse, TransportError> {
-        https::execute_https_action(&request, &self.tls_trust).await
+        https::execute_https_action_with_worker(
+            &request,
+            &self.tls_trust,
+            self.html_worker_path.as_deref(),
+        )
+        .await
     }
 
     async fn https_results(

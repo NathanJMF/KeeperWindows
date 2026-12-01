@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{MAX_SSH_TIMEOUT, UPLOAD_LIMIT};
-use keeper_core::scrub::forbidden_variants;
+use keeper_core::scrub::{forbidden_variants, scrub_multiline_output};
 use russh::client::{self, Handle};
 use russh::keys::decode_secret_key;
 use russh::keys::key::PrivateKeyWithHashAlg;
@@ -65,6 +65,13 @@ pub fn parse_ssh_fingerprint_bytes(raw: &str) -> Result<[u8; 32], TransportError
     decoded.try_into().map_err(|_| {
         TransportError::InvalidUsage("SSH host-key fingerprint must be 32 bytes".to_string())
     })
+}
+
+/// Normalizes either a 64-char hex digest or an OpenSSH `SHA256:<base64>` host-key fingerprint
+/// into canonical 64-character lowercase hexadecimal.
+pub fn normalize_ssh_fingerprint_hex(raw: &str) -> Result<String, TransportError> {
+    let bytes = parse_ssh_fingerprint_bytes(raw)?;
+    Ok(hex::encode(bytes))
 }
 
 /// Computes the 32-byte SHA-256 digest and lowercase hex string of an SSH server public key.
@@ -350,20 +357,22 @@ pub async fn ssh_exec(request: &SshExecRequest) -> Result<SshResultResponse, Tra
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
 
-    let (exit_code, raw_stdout, raw_stderr) = match exec_result {
+    let (exit_code, raw_stdout, raw_stderr, channel_truncated) = match exec_result {
         Ok(res) => res?,
         Err(_) => return Err(TransportError::Timeout),
     };
 
-    let forbidden = ssh_forbidden_secrets(&request.secret, sudo_secret.as_ref());
-    let stdout = scrub_ssh_output(&raw_stdout, &forbidden);
-    let stderr = scrub_ssh_output(&raw_stderr, &forbidden);
+    let raw_secrets = ssh_raw_secrets(&request.secret, sudo_secret.as_ref());
+    let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
+    let (stdout, out_trunc) = scrub_multiline_output(&raw_stdout, &secret_refs, MAX_SSH_OUTPUT_BYTES);
+    let (stderr, err_trunc) = scrub_multiline_output(&raw_stderr, &secret_refs, MAX_SSH_OUTPUT_BYTES);
 
     Ok(SshResultResponse {
         exit_code,
         stdout,
         stderr,
         bytes: None,
+        truncated: channel_truncated || out_trunc || err_trunc,
         host_key_fingerprint: Some(host_fp),
     })
 }
@@ -473,14 +482,20 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
             )
             .await;
             match res {
-                Ok((code, stdout_raw, stderr_raw)) => {
+                Ok((code, stdout_raw, stderr_raw, channel_truncated)) => {
                     let _ = sftp.close().await;
-                    let forbidden = ssh_forbidden_secrets(&request.secret, sudo_secret.as_ref());
+                    let raw_secrets = ssh_raw_secrets(&request.secret, sudo_secret.as_ref());
+                    let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
+                    let (stdout, out_trunc) =
+                        scrub_multiline_output(&stdout_raw, &secret_refs, MAX_SSH_OUTPUT_BYTES);
+                    let (stderr, err_trunc) =
+                        scrub_multiline_output(&stderr_raw, &secret_refs, MAX_SSH_OUTPUT_BYTES);
                     return Ok(SshResultResponse {
                         exit_code: code,
-                        stdout: scrub_ssh_output(&stdout_raw, &forbidden),
-                        stderr: scrub_ssh_output(&stderr_raw, &forbidden),
+                        stdout,
+                        stderr,
                         bytes: None,
+                        truncated: channel_truncated || out_trunc || err_trunc,
                         host_key_fingerprint: Some(host_fp.clone()),
                     });
                 }
@@ -494,10 +509,11 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
 
         let _ = sftp.close().await;
         Ok(SshResultResponse {
-            exit_code: 0,
+            exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
             bytes: None,
+            truncated: false,
             host_key_fingerprint: Some(host_fp.clone()),
         })
     })
@@ -542,7 +558,7 @@ pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultRespo
                 shell_quote(&format!("{token}:")),
                 shell_quote(&request.remote_path)
             );
-            let (code, stdout_raw, stderr_raw) = run_ssh_command_bytes_channel(
+            let (code, stdout_raw, stderr_raw, truncated) = run_ssh_command_bytes_channel(
                 &session,
                 &cmd,
                 Some(&token),
@@ -550,22 +566,29 @@ pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultRespo
                 request.max_bytes,
             )
             .await?;
-            let forbidden = ssh_forbidden_secrets(&request.secret, sudo_secret.as_ref());
-            let stderr = scrub_ssh_output(&String::from_utf8_lossy(&stderr_raw), &forbidden);
-            if code != 0 {
+            let raw_secrets = ssh_raw_secrets(&request.secret, sudo_secret.as_ref());
+            let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
+            let (stderr, _) = scrub_multiline_output(
+                &String::from_utf8_lossy(&stderr_raw),
+                &secret_refs,
+                MAX_SSH_OUTPUT_BYTES,
+            );
+            if code != Some(0) {
                 return Ok(SshResultResponse {
                     exit_code: code,
                     stdout: String::new(),
                     stderr,
                     bytes: None,
+                    truncated: false,
                     host_key_fingerprint: Some(host_fp.clone()),
                 });
             }
             return Ok(SshResultResponse {
-                exit_code: 0,
+                exit_code: Some(0),
                 stdout: String::new(),
                 stderr,
                 bytes: Some(stdout_raw),
+                truncated,
                 host_key_fingerprint: Some(host_fp.clone()),
             });
         }
@@ -577,6 +600,7 @@ pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultRespo
             .map_err(|e| TransportError::Unavailable(format!("SFTP open failed: {e}")))?;
 
         let mut downloaded = Vec::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 16_384];
         loop {
             let n = file
@@ -586,9 +610,15 @@ pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultRespo
             if n == 0 {
                 break;
             }
-            if downloaded.len().saturating_add(n) > request.max_bytes {
-                let _ = sftp.close().await;
-                return Err(TransportError::TooLarge);
+            let remaining = request.max_bytes.saturating_sub(downloaded.len());
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            if n > remaining {
+                downloaded.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
             }
             downloaded.extend_from_slice(&chunk[..n]);
         }
@@ -596,10 +626,11 @@ pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultRespo
         let _ = sftp.close().await;
 
         Ok(SshResultResponse {
-            exit_code: 0,
+            exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
             bytes: Some(downloaded),
+            truncated,
             host_key_fingerprint: Some(host_fp.clone()),
         })
     })
@@ -636,8 +667,8 @@ async fn run_ssh_command_channel(
     command: &str,
     sudo_prompt_token: Option<&str>,
     sudo_password: Option<&Zeroizing<String>>,
-) -> Result<(i32, String, String), TransportError> {
-    let (code, stdout_bytes, stderr_bytes) = run_ssh_command_bytes_channel(
+) -> Result<(Option<i32>, String, String, bool), TransportError> {
+    let (code, stdout_bytes, stderr_bytes, truncated) = run_ssh_command_bytes_channel(
         session,
         command,
         sudo_prompt_token,
@@ -649,6 +680,7 @@ async fn run_ssh_command_channel(
         code,
         String::from_utf8_lossy(&stdout_bytes).into_owned(),
         String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        truncated,
     ))
 }
 
@@ -658,7 +690,7 @@ async fn run_ssh_command_bytes_channel(
     sudo_prompt_token: Option<&str>,
     sudo_password: Option<&Zeroizing<String>>,
     max_stdout_bytes: usize,
-) -> Result<(i32, Vec<u8>, Vec<u8>), TransportError> {
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>, bool), TransportError> {
     let mut channel = session
         .channel_open_session()
         .await
@@ -672,23 +704,34 @@ async fn run_ssh_command_bytes_channel(
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
     let mut exit_code: Option<i32> = None;
+    let mut truncated = false;
     let mut sudo_sent = false;
     let prompt_marker = sudo_prompt_token.map(|t| format!("{t}:"));
 
     while let Some(msg) = channel.wait().await {
         match msg {
             ChannelMsg::Data { data } => {
-                if stdout_buf.len().saturating_add(data.len()) > max_stdout_bytes {
-                    return Err(TransportError::TooLarge);
+                let remaining = max_stdout_bytes.saturating_sub(stdout_buf.len());
+                if remaining == 0 {
+                    truncated = true;
+                } else if data.len() > remaining {
+                    stdout_buf.extend_from_slice(&data[..remaining]);
+                    truncated = true;
+                } else {
+                    stdout_buf.extend_from_slice(&data);
                 }
-                stdout_buf.extend_from_slice(&data);
             }
             ChannelMsg::ExtendedData { data, ext } => {
                 if ext == 1 {
-                    if stderr_buf.len().saturating_add(data.len()) > MAX_SSH_OUTPUT_BYTES {
-                        return Err(TransportError::TooLarge);
+                    let remaining = MAX_SSH_OUTPUT_BYTES.saturating_sub(stderr_buf.len());
+                    if remaining == 0 {
+                        truncated = true;
+                    } else if data.len() > remaining {
+                        stderr_buf.extend_from_slice(&data[..remaining]);
+                        truncated = true;
+                    } else {
+                        stderr_buf.extend_from_slice(&data);
                     }
-                    stderr_buf.extend_from_slice(&data);
 
                     if !sudo_sent {
                         if let (Some(marker), Some(pw)) = (&prompt_marker, sudo_password) {
@@ -712,22 +755,19 @@ async fn run_ssh_command_bytes_channel(
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = Some(i32::try_from(exit_status).unwrap_or(-1));
             }
-            ChannelMsg::ExitSignal { .. } => {
-                if exit_code.is_none() {
-                    exit_code = Some(-1);
-                }
+            ChannelMsg::ExitSignal { .. } if exit_code.is_none() => {
+                exit_code = Some(-1);
             }
             _ => {}
         }
     }
 
     if let Some(marker) = &prompt_marker {
-        let cleaned = String::from_utf8_lossy(&stderr_buf)
-            .replace(marker.as_str(), "");
+        let cleaned = String::from_utf8_lossy(&stderr_buf).replace(marker.as_str(), "");
         stderr_buf = cleaned.into_bytes();
     }
 
-    Ok((exit_code.unwrap_or(0), stdout_buf, stderr_buf))
+    Ok((exit_code, stdout_buf, stderr_buf, truncated))
 }
 
 fn clamp_ssh_timeout(secs: u64) -> u64 {
@@ -804,65 +844,71 @@ fn shell_quote(arg: &str) -> String {
     out
 }
 
-fn ssh_forbidden_secrets(
+fn ssh_raw_secrets(
     secret: &SecretMaterial,
     sudo_password: Option<&Zeroizing<String>>,
-) -> Vec<Zeroizing<String>> {
-    let mut raw: Vec<&str> = Vec::new();
+) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
     if !secret.password.is_empty() {
-        raw.push(secret.password.as_str());
+        raw.push(secret.password.to_string());
     }
     if let Some(totp) = &secret.totp_code {
         if !totp.is_empty() {
-            raw.push(totp.as_str());
+            raw.push(totp.to_string());
         }
     }
     for v in secret.custom_attributes.values() {
         if !v.is_empty() {
-            raw.push(v.as_str());
+            raw.push(v.to_string());
         }
     }
     if let Some(pk) = &secret.ssh_private_key {
         if !pk.is_empty() {
-            raw.push(pk.as_str());
+            raw.push(pk.to_string());
         }
     }
     if let Some(pp) = &secret.ssh_passphrase {
         if !pp.is_empty() {
-            raw.push(pp.as_str());
+            raw.push(pp.to_string());
         }
     }
     for v in &secret.forbidden_variants {
         if !v.is_empty() {
-            raw.push(v.as_str());
+            raw.push(v.clone());
         }
     }
     if let Some(sp) = sudo_password {
         if !sp.is_empty() {
-            raw.push(sp.as_str());
+            raw.push(sp.to_string());
         }
     }
-    forbidden_variants(raw)
+    raw
 }
 
-/// Scrubs SSH stdout/stderr using `keeper_core::scrub::forbidden_variants` longest-first
-/// while preserving multiline line breaks and horizontal tabs.
-pub(crate) fn scrub_ssh_output(text: &str, forbidden: &[Zeroizing<String>]) -> String {
-    if text.is_empty() {
-        return String::new();
+/// Returns `true` when raw downloaded bytes contain any protected secret material or its
+/// derived encodings (matching Linux `ssh_transport.py:_contains_forbidden_bytes`).
+pub fn contains_forbidden_bytes(
+    data: &[u8],
+    secret: &SecretMaterial,
+    sudo_password: Option<&Zeroizing<String>>,
+) -> bool {
+    if data.is_empty() {
+        return false;
     }
-
-    let mut clean = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\t' || !ch.is_control() {
-            clean.push(ch);
+    let raw_secrets = ssh_raw_secrets(secret, sudo_password);
+    let variants = forbidden_variants(raw_secrets.iter().map(String::as_str));
+    if variants.is_empty() {
+        return false;
+    }
+    let lossy = String::from_utf8_lossy(data);
+    for variant in &variants {
+        let needle = variant.as_bytes();
+        if needle.is_empty() {
+            continue;
+        }
+        if data.windows(needle.len()).any(|w| w == needle) || lossy.contains(variant.as_str()) {
+            return true;
         }
     }
-
-    for secret in forbidden {
-        if !secret.is_empty() {
-            clean = clean.replace(secret.as_str(), "[REDACTED]");
-        }
-    }
-    clean
+    false
 }

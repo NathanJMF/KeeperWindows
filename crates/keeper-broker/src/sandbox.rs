@@ -77,6 +77,7 @@ impl std::fmt::Debug for PromptLaunchConfig {
 
 /// Network and prompt plan distinguishing zero-capability `Local` from `Networked` execution.
 #[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub(crate) enum SandboxNetworkPlan {
     Local,
@@ -626,14 +627,12 @@ mod windows_exec {
         WinAppContainerProfile, WinJobObject, export_windows_root_cas_to_pem,
     };
     use keeper_win_sandbox::appcontainer::{
-        AppContainerCapability, IsolatedSandboxDir, NetworkTransportSpec,
+        AppContainerLoopbackExemption, IsolatedSandboxDir, NetworkTransportSpec,
     };
     use keeper_win_sandbox::ipc::windows_pipe::{WindowsNamedPipeClient, WindowsNamedPipeServer};
-    use keeper_win_sandbox::ipc::{
-        LocalTransportServer, PipeServerConfig, build_pipe_sddl, validate_windows_sid,
-    };
-    use keeper_win_sandbox::paths::LOCAL_SYSTEM_SID;
+    use keeper_win_sandbox::ipc::{LocalTransportServer, PipeServerConfig, build_pipe_sddl};
     use keeper_win_sandbox::paths::windows_paths::verify_trusted_executable;
+    use keeper_win_sandbox::paths::{LOCAL_SYSTEM_SID, current_user_sid};
     use keeper_win_sandbox::prompt::serve_one_shot_prompt;
     use keeper_win_sandbox::socks5::{
         Socks5Relay, Socks5RelayConfig, resolve_approved_addresses,
@@ -656,10 +655,6 @@ mod windows_exec {
     use crate::scoped::{CommandOutcome, CommandRequest};
 
     const LOCAL_SERVICE_SID: &str = "S-1-5-19";
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-
     const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
     const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
     const FILE_SHARE_READ_FLAG: u32 = 0x0000_0001;
@@ -668,14 +663,6 @@ mod windows_exec {
     const FILE_ATTRIBUTE_NORMAL_FLAG: u32 = 0x0000_0080;
     const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x0000_0400;
     const HANDLE_FLAG_INHERIT_MASK: u32 = 0x0000_0001;
-
-    const STARTF_USESTDHANDLES_FLAG: u32 = 0x0000_0100;
-    const CREATE_SUSPENDED_FLAG: u32 = 0x0000_0004;
-    const CREATE_UNICODE_ENVIRONMENT_FLAG: u32 = 0x0000_0400;
-    const EXTENDED_STARTUPINFO_PRESENT_FLAG: u32 = 0x0008_0000;
-    const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
-    const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL: usize = 0x0002_0009;
-    const SE_GROUP_ENABLED_FLAG: u32 = 0x0000_0004;
     const WAIT_OBJECT_0_CODE: u32 = 0x0000_0000;
 
     #[repr(C)]
@@ -685,66 +672,9 @@ mod windows_exec {
         b_inherit_handle: i32,
     }
 
-    #[repr(C)]
-    struct StartupInfoW {
-        cb: u32,
-        lp_reserved: *mut u16,
-        lp_desktop: *mut u16,
-        lp_title: *mut u16,
-        dw_x: u32,
-        dw_y: u32,
-        dw_x_size: u32,
-        dw_y_size: u32,
-        dw_x_count_chars: u32,
-        dw_y_count_chars: u32,
-        dw_fill_attribute: u32,
-        dw_flags: u32,
-        w_show_window: u16,
-        cb_reserved2: u16,
-        lp_reserved2: *mut u8,
-        h_std_input: *mut c_void,
-        h_std_output: *mut c_void,
-        h_std_error: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct StartupInfoExW {
-        startup_info: StartupInfoW,
-        lp_attribute_list: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct ProcessInformation {
-        h_process: *mut c_void,
-        h_thread: *mut c_void,
-        dw_process_id: u32,
-        dw_thread_id: u32,
-    }
-
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut c_void,
-        attributes: u32,
-    }
-
-    #[repr(C)]
-    struct SecurityCapabilities {
-        app_container_sid: *mut c_void,
-        capabilities: *mut SidAndAttributes,
-        capability_count: u32,
-        reserved: u32,
-    }
-
-    #[repr(C)]
-    struct TokenUser {
-        user: SidAndAttributes,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -769,56 +699,8 @@ mod windows_exec {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
-        fn InitializeProcThreadAttributeList(
-            lp_attribute_list: *mut c_void,
-            dw_attribute_count: u32,
-            dw_flags: u32,
-            lp_size: *mut usize,
-        ) -> i32;
-        fn UpdateProcThreadAttribute(
-            lp_attribute_list: *mut c_void,
-            dw_flags: u32,
-            attribute: usize,
-            lp_value: *const c_void,
-            cb_size: usize,
-            lp_previous_value: *mut c_void,
-            lp_return_size: *const usize,
-        ) -> i32;
-        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
-        fn CreateProcessW(
-            lp_application_name: *const u16,
-            lp_command_line: *mut u16,
-            lp_process_attributes: *const SecurityAttributes,
-            lp_thread_attributes: *const SecurityAttributes,
-            b_inherit_handles: i32,
-            dw_creation_flags: u32,
-            lp_environment: *const c_void,
-            lp_current_directory: *const u16,
-            lp_startup_info: *const StartupInfoW,
-            lp_process_information: *mut ProcessInformation,
-        ) -> i32;
-        fn ResumeThread(h_thread: *mut c_void) -> u32;
-        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process_handle: *mut c_void,
-            desired_access: u32,
-            token_handle: *mut *mut c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token_handle: *mut c_void,
-            token_information_class: u32,
-            token_information: *mut c_void,
-            token_information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
     }
 
     fn is_invalid_win_handle(h: *mut c_void) -> bool {
@@ -870,73 +752,6 @@ mod windows_exec {
         }
     }
 
-    struct LocalFreeGuard(*mut c_void);
-
-    impl Drop for LocalFreeGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(self.0);
-                }
-            }
-        }
-    }
-
-    struct ProcAttrListGuard {
-        buf: Vec<u8>,
-        initialized: bool,
-    }
-
-    impl ProcAttrListGuard {
-        fn allocate(attr_count: u32) -> Result<Self, String> {
-            let mut size: usize = 0;
-            unsafe {
-                let _ = InitializeProcThreadAttributeList(
-                    std::ptr::null_mut(),
-                    attr_count,
-                    0,
-                    &mut size,
-                );
-            }
-            if size == 0 {
-                return Err("InitializeProcThreadAttributeList returned zero size".to_owned());
-            }
-            let mut buf = vec![0u8; size];
-            let ok = unsafe {
-                InitializeProcThreadAttributeList(
-                    buf.as_mut_ptr().cast::<c_void>(),
-                    attr_count,
-                    0,
-                    &mut size,
-                )
-            };
-            if ok == 0 {
-                return Err(format!(
-                    "InitializeProcThreadAttributeList failed ({})",
-                    unsafe { GetLastError() }
-                ));
-            }
-            Ok(Self {
-                buf,
-                initialized: true,
-            })
-        }
-
-        fn as_ptr(&mut self) -> *mut c_void {
-            self.buf.as_mut_ptr().cast::<c_void>()
-        }
-    }
-
-    impl Drop for ProcAttrListGuard {
-        fn drop(&mut self) {
-            if self.initialized {
-                unsafe {
-                    DeleteProcThreadAttributeList(self.buf.as_mut_ptr().cast::<c_void>());
-                }
-            }
-        }
-    }
-
     struct CancelOnDrop(Arc<AtomicBool>);
 
     impl Drop for CancelOnDrop {
@@ -954,68 +769,6 @@ mod windows_exec {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
-    }
-
-    fn current_windows_user_sid() -> Result<String, String> {
-        unsafe {
-            let mut token_raw = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) == 0 {
-                return Err(format!("OpenProcessToken failed ({})", GetLastError()));
-            }
-            let token = WinHandleGuard::new(token_raw)
-                .map_err(|_| "OpenProcessToken returned invalid handle".to_owned())?;
-
-            let mut needed: u32 = 0;
-            let ok = GetTokenInformation(
-                token.raw(),
-                TOKEN_USER_CLASS,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            );
-            if ok == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-                return Err(format!(
-                    "GetTokenInformation probe failed ({})",
-                    GetLastError()
-                ));
-            }
-            if (needed as usize) < std::mem::size_of::<TokenUser>() {
-                return Err("GetTokenInformation returned invalid buffer size".to_owned());
-            }
-
-            let mut buf = vec![0u8; needed as usize];
-            if GetTokenInformation(
-                token.raw(),
-                TOKEN_USER_CLASS,
-                buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
-            ) == 0
-            {
-                return Err(format!("GetTokenInformation failed ({})", GetLastError()));
-            }
-
-            let token_user = &*(buf.as_ptr().cast::<TokenUser>());
-            let mut wide_ptr: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(token_user.user.sid, &mut wide_ptr) == 0 || wide_ptr.is_null()
-            {
-                return Err(format!(
-                    "ConvertSidToStringSidW failed ({})",
-                    GetLastError()
-                ));
-            }
-            let _wide_guard = LocalFreeGuard(wide_ptr.cast::<c_void>());
-
-            let mut len = 0usize;
-            while *wide_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(wide_ptr, len);
-            let sid = String::from_utf16(slice)
-                .map_err(|e| format!("User SID UTF-16 decode error: {e}"))?;
-            validate_windows_sid(&sid).map_err(|e| e.to_string())?;
-            Ok(sid)
-        }
     }
 
     fn resolve_keeper_prompt_exe() -> Result<PathBuf, String> {
@@ -1053,188 +806,6 @@ mod windows_exec {
         }
 
         Err("keeper-prompt.exe helper binary was not found.".to_owned())
-    }
-
-    fn build_windows_command_line(args: &[String]) -> String {
-        let mut out = String::new();
-        for (idx, arg) in args.iter().enumerate() {
-            if idx > 0 {
-                out.push(' ');
-            }
-            let needs_quotes =
-                arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
-            if !needs_quotes {
-                out.push_str(arg);
-                continue;
-            }
-            out.push('"');
-            let mut backslashes = 0usize;
-            for ch in arg.chars() {
-                if ch == '\\' {
-                    backslashes += 1;
-                } else if ch == '"' {
-                    for _ in 0..(backslashes * 2 + 1) {
-                        out.push('\\');
-                    }
-                    out.push('"');
-                    backslashes = 0;
-                } else {
-                    for _ in 0..backslashes {
-                        out.push('\\');
-                    }
-                    backslashes = 0;
-                    out.push(ch);
-                }
-            }
-            for _ in 0..(backslashes * 2) {
-                out.push('\\');
-            }
-            out.push('"');
-        }
-        out
-    }
-
-    fn spawn_appcontainer_process_in_job(
-        profile: &WinAppContainerProfile,
-        capabilities: &[AppContainerCapability],
-        command: &[String],
-        working_dir: &Path,
-        env_block_utf16: &[u16],
-        stdin_handle: *mut c_void,
-        stdout_handle: *mut c_void,
-        stderr_handle: *mut c_void,
-        job: &WinJobObject,
-    ) -> Result<WinHandleGuard, String> {
-        if command.is_empty() {
-            return Err("Empty sandbox command.".to_owned());
-        }
-        let ac_sid_w = to_wide_null(profile.sid());
-        let mut ac_psid = std::ptr::null_mut();
-        if unsafe { ConvertStringSidToSidW(ac_sid_w.as_ptr(), &mut ac_psid) } == 0
-            || ac_psid.is_null()
-        {
-            return Err(format!(
-                "ConvertStringSidToSidW(AppContainer) failed ({})",
-                unsafe { GetLastError() }
-            ));
-        }
-        let _ac_sid_guard = LocalFreeGuard(ac_psid);
-
-        let mut cap_guards = Vec::with_capacity(capabilities.len());
-        let mut cap_attrs = Vec::with_capacity(capabilities.len());
-        for &cap in capabilities {
-            let cap_w = to_wide_null(cap.sid_str());
-            let mut cap_psid = std::ptr::null_mut();
-            if unsafe { ConvertStringSidToSidW(cap_w.as_ptr(), &mut cap_psid) } == 0
-                || cap_psid.is_null()
-            {
-                return Err(format!(
-                    "ConvertStringSidToSidW(Capability) failed ({})",
-                    unsafe { GetLastError() }
-                ));
-            }
-            cap_guards.push(LocalFreeGuard(cap_psid));
-            cap_attrs.push(SidAndAttributes {
-                sid: cap_psid,
-                attributes: SE_GROUP_ENABLED_FLAG,
-            });
-        }
-
-        let sec_caps = SecurityCapabilities {
-            app_container_sid: ac_psid,
-            capabilities: if cap_attrs.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                cap_attrs.as_mut_ptr()
-            },
-            capability_count: cap_attrs.len() as u32,
-            reserved: 0,
-        };
-
-        let mut attr_list = ProcAttrListGuard::allocate(1)?;
-        if unsafe {
-            UpdateProcThreadAttribute(
-                attr_list.as_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES_VAL,
-                (&sec_caps as *const SecurityCapabilities).cast::<c_void>(),
-                std::mem::size_of::<SecurityCapabilities>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        } == 0
-        {
-            return Err(format!("UpdateProcThreadAttribute failed ({})", unsafe {
-                GetLastError()
-            }));
-        }
-
-        let app_w = to_wide_null(&command[0]);
-        let cmdline = build_windows_command_line(command);
-        let mut cmdline_w = to_wide_null(&cmdline);
-        let cwd_w = path_to_wide_null(working_dir);
-
-        let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
-        si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
-        si.startup_info.dw_flags = STARTF_USESTDHANDLES_FLAG;
-        si.startup_info.h_std_input = stdin_handle;
-        si.startup_info.h_std_output = stdout_handle;
-        si.startup_info.h_std_error = stderr_handle;
-        si.lp_attribute_list = attr_list.as_ptr();
-
-        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
-        let flags = EXTENDED_STARTUPINFO_PRESENT_FLAG
-            | CREATE_SUSPENDED_FLAG
-            | CREATE_NO_WINDOW_FLAG
-            | CREATE_UNICODE_ENVIRONMENT_FLAG;
-
-        if unsafe {
-            CreateProcessW(
-                app_w.as_ptr(),
-                cmdline_w.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                flags,
-                env_block_utf16.as_ptr().cast::<c_void>(),
-                cwd_w.as_ptr(),
-                &si.startup_info,
-                &mut pi,
-            )
-        } == 0
-        {
-            return Err(format!("CreateProcessW failed ({})", unsafe {
-                GetLastError()
-            }));
-        }
-
-        let proc_guard = WinHandleGuard::new(pi.h_process)
-            .map_err(|_| "CreateProcessW returned invalid process handle".to_owned())?;
-        let thread_guard = WinHandleGuard::new(pi.h_thread).map_err(|_| {
-            unsafe {
-                let _ = TerminateProcess(proc_guard.raw(), 1);
-            }
-            "CreateProcessW returned invalid thread handle".to_owned()
-        })?;
-
-        // `windows::Win32::Foundation::HANDLE` is `#[repr(transparent)] struct HANDLE(pub *mut c_void)`.
-        // `keeper-broker` intentionally has no direct `windows` crate dependency, so convert `*mut c_void`
-        // to the inferred `HANDLE` parameter of `WinJobObject::assign_process`.
-        if let Err(err) = unsafe { job.assign_process(std::mem::transmute(proc_guard.raw())) } {
-            unsafe {
-                let _ = TerminateProcess(proc_guard.raw(), 1);
-            }
-            return Err(err.to_string());
-        }
-
-        if unsafe { ResumeThread(thread_guard.raw()) } == u32::MAX {
-            let _ = job.terminate(1);
-            return Err(format!("ResumeThread failed ({})", unsafe {
-                GetLastError()
-            }));
-        }
-
-        Ok(proc_guard)
     }
 
     fn open_inheritable_nul() -> Result<WinHandleGuard, String> {
@@ -1416,8 +987,9 @@ mod windows_exec {
                     }
                 }
 
-                let owner_sid = current_windows_user_sid()
-                    .map_err(|e| unavailable_sandbox_error(&e, &blocking_plan.scrub_secrets))?;
+                let owner_sid = current_user_sid().map_err(|e| {
+                    unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets)
+                })?;
 
                 let profile =
                     WinAppContainerProfile::create(&blocking_plan.spec.capabilities()).map_err(
@@ -1518,18 +1090,23 @@ mod windows_exec {
             let mut exec_cmd = blocking_plan.command.clone();
             exec_cmd[0] = info;
 
-            let proc_guard = spawn_appcontainer_process_in_job(
-                &profile,
-                &blocking_plan.spec.capabilities(),
-                &exec_cmd,
-                iso_dir.path(),
-                &launch_cfg.env_block,
-                stdin_raw,
-                nul_guard.raw(),
-                nul_guard.raw(),
-                &job,
-            )
-            .map_err(|e| unavailable_sandbox_error(&e, &blocking_plan.scrub_secrets))?;
+            // Delegate AppContainer spawn + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + Job assignment
+            // directly to `keeper_win_sandbox::WinAppContainerProfile::spawn_suspended_in_job`.
+            #[allow(clippy::missing_transmute_annotations)]
+            let (proc_guard, _thread_guard, _child_pid) = unsafe {
+                profile.spawn_suspended_in_job(
+                    &exec_cmd,
+                    iso_dir.path(),
+                    &launch_cfg.env_block,
+                    std::mem::transmute(stdin_raw),
+                    std::mem::transmute(nul_guard.raw()),
+                    std::mem::transmute(nul_guard.raw()),
+                    &job,
+                )
+            }
+            .map_err(|e| {
+                unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets)
+            })?;
 
             // Close parent copies of inheritable stdio handles so child sees EOF cleanly.
             drop(stdin_pipe_read);
@@ -1541,6 +1118,8 @@ mod windows_exec {
                 _ => None,
             };
 
+            #[allow(clippy::missing_transmute_annotations)]
+            let proc_raw: *mut c_void = unsafe { std::mem::transmute(proc_guard.raw()) };
             let deadline = Instant::now() + blocking_plan.spec.limits.scope_timeout;
             let mut timed_out = false;
             loop {
@@ -1558,9 +1137,8 @@ mod windows_exec {
                 let slice_ms = deadline
                     .saturating_duration_since(now)
                     .as_millis()
-                    .min(50)
-                    .max(1) as u32;
-                let wait = unsafe { WaitForSingleObject(proc_guard.raw(), slice_ms) };
+                    .clamp(1, 50) as u32;
+                let wait = unsafe { WaitForSingleObject(proc_raw, slice_ms) };
                 if wait == WAIT_OBJECT_0_CODE {
                     break;
                 }
@@ -1570,7 +1148,7 @@ mod windows_exec {
                 None
             } else {
                 let mut code = 1u32;
-                let ok = unsafe { GetExitCodeProcess(proc_guard.raw(), &mut code) };
+                let ok = unsafe { GetExitCodeProcess(proc_raw, &mut code) };
                 if ok == 0 { None } else { Some(code) }
             };
 
@@ -1616,6 +1194,7 @@ mod windows_exec {
 
         let mut wfp_pipe_lease: Option<ActiveWfpPipeLease> = None;
         let mut wfp_direct_mgr: Option<WindowsWfpManager> = None;
+        let mut loopback_exemption: Option<AppContainerLoopbackExemption> = None;
         let mut prompt_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut proxy_pipe_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -1723,6 +1302,13 @@ mod windows_exec {
                             .map_err(|e| {
                                 unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                             })?;
+
+                            // Grant ephemeral AppContainer loopback exemption so the child can
+                            // reach 127.0.0.1:<relay_port> (revoked automatically on drop).
+                            loopback_exemption =
+                                Some(AppContainerLoopbackExemption::grant(&prep.ac_sid).map_err(
+                                    |e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets),
+                                )?);
                         }
                         NetworkTransportSpec::ProxyCommandNamedPipe { pipe_endpoint } => {
                             validate_wfp_policy(&WfpPolicyCheck {
@@ -1745,6 +1331,9 @@ mod windows_exec {
                                 sddl,
                                 vec![prep.owner_sid.clone()],
                             )
+                            .and_then(|cfg| {
+                                cfg.with_allowed_appcontainer_sids(vec![prep.ac_sid.clone()])
+                            })
                             .map_err(|e| {
                                 unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                             })?;
@@ -1781,6 +1370,7 @@ mod windows_exec {
                         prompt_sddl,
                         vec![prep.owner_sid.clone()],
                     )
+                    .and_then(|cfg| cfg.with_allowed_appcontainer_sids(vec![prep.ac_sid.clone()]))
                     .map_err(|e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets))?;
                     let prompt_server = WindowsNamedPipeServer::bind(prompt_cfg)
                         .map_err(|e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets))?;
@@ -1877,6 +1467,7 @@ mod windows_exec {
             );
             let _ = tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke)).await;
         }
+        drop(loopback_exemption);
         drop(wfp_direct_mgr);
         if let Some(r) = relay {
             r.shutdown().await;
@@ -2257,7 +1848,7 @@ mod tests {
         let secret = Zeroizing::new("TopSecretValue!42".to_owned());
         let err = unavailable_sandbox_error(
             &format!("WFP helper failed for secret={}", secret.as_str()),
-            &[secret.clone()],
+            std::slice::from_ref(&secret),
         );
         let proto = err.into_protocol_error(&[secret.as_str()]);
         assert_eq!(proto.error, ErrorCode::Unavailable);

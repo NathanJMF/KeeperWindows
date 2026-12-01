@@ -2,7 +2,7 @@
 //! strict request/response validation, `console_view` image blocks, and
 //! `guest_wait` / `console_wait` polling loops.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,15 +27,27 @@ use keeper_core::protocol::{
     MCP_PROTOCOLS, PROTOCOL_VERSION, REQUEST_LIMIT, SSH_OPERATIONS, UPLOAD_LIMIT,
 };
 use keeper_core::usage::{
-    validate_windows_command_path, EditOperation, EditRequest, HttpMethod, UsageDescriptor,
-    WorkflowManifest,
+    validate_windows_command_path, EditOperation, EditRequest, UsageDescriptor, WorkflowManifest,
+};
+use keeper_core::{
+    validate_console_inputs, BodyEncoding, ConsoleInputEvent, ConsoleOpenDescriptor,
+    GuestWorkflowDescriptor, ProvisionAccountPayload,
 };
 
 use crate::broker::BrokerTransport;
 use crate::schemas::{
-    all_tools, is_known_tool, tool_definition, CHAT_ID_PATTERN, CHAT_META_KEYS,
+    all_tools, is_known_tool, tool_definition_ref, CHAT_ID_PATTERN, CHAT_META_KEYS,
     PROFILE_NAME_PATTERN, SERVER_INSTRUCTIONS,
 };
+
+/// MCP resource URI serving the embedded Windows Keeper Agent Skill document.
+pub const SKILL_MD_URI: &str = "keeper://skill/SKILL.md";
+/// Human-readable MCP resource name for `skills/keeper/SKILL.md`.
+pub const SKILL_MD_NAME: &str = "Keeper Windows Agent Skill";
+/// Embedded Markdown contents of `skills/keeper/SKILL.md`.
+pub const SKILL_MD_CONTENT: &str = include_str!("../../../skills/keeper/SKILL.md");
+
+const MAX_VALIDATION_ERROR_CHARS: usize = 400;
 
 /// Maximum JSON nesting depth allowed for incoming MCP JSON-RPC frames.
 ///
@@ -60,9 +72,7 @@ fn chat_id_regex() -> &'static Regex {
 
 fn until_field_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z_][A-Za-z0-9_.-]{0,79}$").expect("valid until regex")
-    })
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.-]{0,79}$").expect("valid until regex"))
 }
 
 fn workflow_step_regex() -> &'static Regex {
@@ -73,11 +83,6 @@ fn workflow_step_regex() -> &'static Regex {
 fn mode_octal_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[0-7]{3,4}$").expect("valid mode regex"))
-}
-
-fn provision_field_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$").expect("valid field regex"))
 }
 
 /// Optional attribution fields inherited from the host launcher (`KEEPASSXC_AGENT_*`).
@@ -200,8 +205,9 @@ impl McpRunner {
                 ensure_private_directory(profiles_root)
                     .map_err(|e| format!("Keeper runner profile is unavailable or unsafe: {e}"))?;
                 if *connection_profiles {
-                    let temp = EphemeralProfileDir::create_in(profiles_root)
-                        .map_err(|e| format!("Failed to create ephemeral connection profile: {e}"))?;
+                    let temp = EphemeralProfileDir::create_in(profiles_root).map_err(|e| {
+                        format!("Failed to create ephemeral connection profile: {e}")
+                    })?;
                     Some(temp)
                 } else {
                     None
@@ -238,7 +244,11 @@ impl McpRunner {
             match read_mcp_frame(&mut reader, MAX_MESSAGE).await? {
                 FrameRead::Eof => break,
                 FrameRead::TooLarge => {
-                    let err_frame = encode_jsonrpc_error(-32600, "Message exceeds maximum size limit.", Value::Null);
+                    let err_frame = encode_jsonrpc_error(
+                        -32600,
+                        "Message exceeds maximum size limit.",
+                        Value::Null,
+                    );
                     writer.write_all(&err_frame).await?;
                     writer.flush().await?;
                 }
@@ -345,7 +355,10 @@ impl McpRunner {
                 };
                 json!({
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {}
+                    },
                     "serverInfo": {"name": "Keeper", "version": "1"},
                     "instructions": SERVER_INSTRUCTIONS
                 })
@@ -353,6 +366,38 @@ impl McpRunner {
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools": all_tools()}),
             Some("tools/call") => self.call_tool(&params).await,
+            Some("resources/list") => json!({
+                "resources": [{
+                    "uri": SKILL_MD_URI,
+                    "name": SKILL_MD_NAME,
+                    "description": "Complete Keeper for Windows agent guide, MCP tool schemas, Windows AppContainer command rules, and PowerShell CLI fallback.",
+                    "mimeType": "text/markdown"
+                }]
+            }),
+            Some("resources/templates/list") => json!({"resourceTemplates": []}),
+            Some("resources/read") => {
+                let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                    return Some(jsonrpc_error_value(
+                        -32602,
+                        "Invalid params: uri must be a string.",
+                        identifier,
+                    ));
+                };
+                if uri != SKILL_MD_URI {
+                    return Some(jsonrpc_error_value(
+                        -32002,
+                        "Resource not found.",
+                        identifier,
+                    ));
+                }
+                json!({
+                    "contents": [{
+                        "uri": SKILL_MD_URI,
+                        "mimeType": "text/markdown",
+                        "text": SKILL_MD_CONTENT
+                    }]
+                })
+            }
             _ => return Some(jsonrpc_error_value(-32601, "Method not found", identifier)),
         };
 
@@ -392,8 +437,12 @@ impl McpRunner {
         let built = match build_invocation(tool_name, &arguments, &mut context) {
             Ok(inv) => inv,
             Err(msg) => {
-                if !msg.is_empty() && msg.chars().count() <= 240 && msg.is_ascii() && is_printable_text(&msg) {
-                    return tool_result(&format!("Invalid Keeper tool or arguments. {msg}"), true);
+                let clean = sanitize_validation_error(&msg);
+                if !clean.is_empty() {
+                    return tool_result(
+                        &format!("Invalid Keeper tool or arguments. {clean}"),
+                        true,
+                    );
                 }
                 return tool_result("Invalid Keeper tool or arguments.", true);
             }
@@ -420,7 +469,10 @@ impl McpRunner {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let mut status_obj = Map::new();
-                        status_obj.insert("status".to_owned(), Value::String("uninitialized".to_owned()));
+                        status_obj.insert(
+                            "status".to_owned(),
+                            Value::String("uninitialized".to_owned()),
+                        );
                         if details {
                             status_obj.insert(
                                 "identity".to_owned(),
@@ -462,7 +514,8 @@ impl McpRunner {
                                     .unwrap_or(Value::Null),
                             );
                             status_obj.insert("scope".to_owned(), Value::Array(Vec::new()));
-                            status_obj.insert("requested_items".to_owned(), Value::Array(Vec::new()));
+                            status_obj
+                                .insert("requested_items".to_owned(), Value::Array(Vec::new()));
                             status_obj.insert("pending_change".to_owned(), Value::Null);
                         }
                         return encode_json_tool_result(&Value::Object(status_obj), false);
@@ -486,8 +539,7 @@ impl McpRunner {
 
         match result {
             Ok(mut reply) => {
-                if tool_name == "console_view"
-                    && arguments.get("image") == Some(&Value::Bool(true))
+                if tool_name == "console_view" && arguments.get("image") == Some(&Value::Bool(true))
                 {
                     let Some(obj) = reply.as_object_mut() else {
                         return tool_result(ErrorCode::InvalidResponse.default_message(), true);
@@ -501,7 +553,8 @@ impl McpRunner {
                     let Ok(decoded_png) = B64_STANDARD.decode(png_b64) else {
                         return tool_result(ErrorCode::InvalidResponse.default_message(), true);
                     };
-                    if !decoded_png.starts_with(b"\x89PNG\r\n\x1a\n") || decoded_png.len() > 700_000 {
+                    if !decoded_png.starts_with(b"\x89PNG\r\n\x1a\n") || decoded_png.len() > 700_000
+                    {
                         return tool_result(ErrorCode::InvalidResponse.default_message(), true);
                     }
                     let mut content = encode_json_tool_result(&reply, false);
@@ -565,7 +618,8 @@ impl McpRunner {
 
                 if let Some(raw_chat) = chat_id_val {
                     // Level 1: _meta threadId / conversationId / sessionId / chatId
-                    let Some(chat_str) = raw_chat.as_str().filter(|s| chat_id_regex().is_match(s)) else {
+                    let Some(chat_str) = raw_chat.as_str().filter(|s| chat_id_regex().is_match(s))
+                    else {
                         return Err(tool_result(
                             "Keeper needs a valid client thread or conversation ID on this project connection.",
                             true,
@@ -699,10 +753,7 @@ impl McpRunner {
         let Some(last_val) = last else {
             return Err(ProtocolError::new(ErrorCode::WaitElapsed, None));
         };
-        let mut out = last_val
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let mut out = last_val.as_object().cloned().unwrap_or_default();
         out.remove("data");
         out.insert("wait".to_owned(), Value::String("timed_out".to_owned()));
         Ok(Value::Object(out))
@@ -861,31 +912,83 @@ struct BuiltInvocation {
     wait_spec: Option<WaitSpec>,
 }
 
+fn sanitize_validation_error(msg: &str) -> String {
+    let mut out = String::new();
+    let mut last_was_space = true;
+    for ch in msg.chars() {
+        let mapped = match ch {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201c}' | '\u{201d}' => '"',
+            '\u{2013}' | '\u{2014}' => '-',
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        if mapped == ' ' {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else if is_printable_char(mapped) {
+            out.push(mapped);
+            last_was_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() > MAX_VALIDATION_ERROR_CHARS {
+        let mut truncated: String = trimmed
+            .chars()
+            .take(MAX_VALIDATION_ERROR_CHARS - 3)
+            .collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn find_unexpected_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Vec<String> {
+    let mut unexpected: Vec<String> = obj
+        .keys()
+        .filter(|k| !allowed.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    unexpected.sort_unstable();
+    unexpected
+}
+
 fn build_invocation(
     name: &str,
     arguments: &Value,
     _context: &mut Map<String, Value>,
 ) -> Result<BuiltInvocation, String> {
     if !is_known_tool(name) {
-        return Err("Unknown Keeper tool.".to_owned());
+        return Err(format!("Unknown Keeper tool '{name}'."));
     }
     let Some(args) = arguments.as_object() else {
         return Err("Tool arguments must be a JSON object.".to_owned());
     };
-    let definition = tool_definition(name).ok_or_else(|| "Unknown Keeper tool.".to_owned())?;
+    let definition =
+        tool_definition_ref(name).ok_or_else(|| format!("Unknown Keeper tool '{name}'."))?;
     let schema = definition
         .get("inputSchema")
         .and_then(Value::as_object)
-        .ok_or_else(|| "Unknown Keeper tool.".to_owned())?;
+        .ok_or_else(|| format!("Unknown Keeper tool '{name}'."))?;
     let schema_props = schema
         .get("properties")
         .and_then(Value::as_object)
-        .ok_or_else(|| "Unknown Keeper tool.".to_owned())?;
+        .ok_or_else(|| format!("Unknown Keeper tool '{name}'."))?;
     let required: BTreeSet<&str> = schema
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+
+    if matches!(name, "use_password" | "ssh_upload") && args.contains_key("input_path") {
+        return Err(
+            "input_path requires connecting through keeper-connect; pass input_base64 when calling keeper-runner directly."
+                .to_owned(),
+        );
+    }
 
     let missing: Vec<&str> = required
         .iter()
@@ -893,17 +996,22 @@ fn build_invocation(
         .filter(|k| !args.contains_key(*k))
         .collect();
     if !missing.is_empty() {
-        return Err(format!("Missing required arguments: {}.", missing.join(", ")));
+        return Err(format!(
+            "Missing required arguments: {}.",
+            missing.join(", ")
+        ));
     }
-    if args.keys().any(|k| !schema_props.contains_key(k)) {
-        return Err("Unexpected tool arguments.".to_owned());
-    }
-
-    if matches!(name, "use_password" | "ssh_upload") && args.contains_key("input_path") {
-        return Err(
-            "input_path requires connecting through keeper-connect; pass input_base64 when calling keeper-runner directly."
-                .to_owned(),
-        );
+    let mut unexpected: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !schema_props.contains_key(*k))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        return Err(format!(
+            "Unexpected tool argument(s) for {name}: {}.",
+            unexpected.join(", ")
+        ));
     }
 
     if let Some(note_val) = args.get("note") {
@@ -946,10 +1054,15 @@ fn build_invocation(
     match name {
         "discover" => {
             if let Some(v) = args.get("vault") {
-                payload.insert("vault".to_owned(), Value::String(parse_uuid_arg(v, "vault")?));
+                payload.insert(
+                    "vault".to_owned(),
+                    Value::String(parse_uuid_arg(v, "vault")?),
+                );
             }
             if let Some(s) = args.get("summary") {
-                let b = s.as_bool().ok_or_else(|| "summary must be a boolean.".to_owned())?;
+                let b = s
+                    .as_bool()
+                    .ok_or_else(|| "summary must be a boolean.".to_owned())?;
                 if b {
                     payload.insert("summary".to_owned(), Value::Bool(true));
                 }
@@ -970,7 +1083,9 @@ fn build_invocation(
         }
         "access_status" => {
             if let Some(d) = args.get("details") {
-                let b = d.as_bool().ok_or_else(|| "details must be a boolean.".to_owned())?;
+                let b = d
+                    .as_bool()
+                    .ok_or_else(|| "details must be a boolean.".to_owned())?;
                 if b {
                     payload.insert("details".to_owned(), Value::Bool(true));
                 }
@@ -1064,23 +1179,29 @@ fn build_invocation(
             );
             let wf = &args["workflow"];
             if !wf.is_object() {
-                return Err("guest_run requires a workflow object and guest_command string.".to_owned());
+                return Err("guest_run requires a workflow JSON object.".to_owned());
             }
-            validate_guest_workflow_keys(wf)?;
+            let wf_desc: GuestWorkflowDescriptor = serde_json::from_value(wf.clone())
+                .map_err(|e| format!("Invalid guest_run workflow: {e}"))?;
+            let normalized_wf = wf_desc
+                .validate()
+                .map_err(|e| format!("Invalid guest_run workflow: {e}"))?;
             let cmd = args["guest_command"]
                 .as_str()
-                .ok_or_else(|| "guest_run requires a workflow object and guest_command string.".to_owned())?;
-            if cmd.is_empty() || cmd.len() > MAX_GUEST_TEXT || !cmd.is_ascii() {
-                return Err("guest_command must be a bounded ASCII command.".to_owned());
-            }
-            payload.insert("workflow".to_owned(), wf.clone());
+                .ok_or_else(|| "guest_command must be a non-empty ASCII string.".to_owned())?;
+            validate_guest_command(cmd, normalized_wf.body_type)?;
+            let wf_val = serde_json::to_value(&normalized_wf)
+                .map_err(|e| format!("Failed to encode guest_run workflow: {e}"))?;
+            payload.insert("workflow".to_owned(), wf_val);
             payload.insert("command".to_owned(), Value::String(cmd.to_owned()));
             if let Some(m) = args.get("reuse_minutes") {
                 let mins = parse_strict_i64(
                     m,
                     1,
                     MAX_GUEST_REUSE_MINUTES as i64,
-                    &format!("reuse_minutes must be an integer between 1 and {MAX_GUEST_REUSE_MINUTES}."),
+                    &format!(
+                        "reuse_minutes must be an integer between 1 and {MAX_GUEST_REUSE_MINUTES}."
+                    ),
                 )?;
                 payload.insert("reuse_minutes".to_owned(), Value::Number(mins.into()));
             }
@@ -1130,9 +1251,14 @@ fn build_invocation(
                 "entry".to_owned(),
                 Value::String(parse_uuid_arg(&args["entry"], "entry")?),
             );
-            let req = &args["request"];
-            validate_console_request_keys(req)?;
-            payload.insert("request".to_owned(), req.clone());
+            let desc: ConsoleOpenDescriptor = serde_json::from_value(args["request"].clone())
+                .map_err(|e| format!("Invalid console_open request descriptor: {e}"))?;
+            let normalized = desc
+                .validate()
+                .map_err(|e| format!("Invalid console_open request descriptor: {e}"))?;
+            let req_val = serde_json::to_value(&normalized)
+                .map_err(|e| format!("Failed to encode console_open request descriptor: {e}"))?;
+            payload.insert("request".to_owned(), req_val);
             if let Some(m) = args.get("reuse_minutes") {
                 let mins = parse_strict_i64(
                     m,
@@ -1183,8 +1309,10 @@ fn build_invocation(
                 "console".to_owned(),
                 Value::String(parse_uuid_arg(&args["console"], "console")?),
             );
-            validate_console_events(&args["events"])?;
-            payload.insert("events".to_owned(), args["events"].clone());
+            let events = parse_and_validate_console_events(&args["events"])?;
+            let encoded = serde_json::to_value(&events)
+                .map_err(|e| format!("Failed to encode console_input events: {e}"))?;
+            payload.insert("events".to_owned(), encoded);
         }
         "console_close" => {
             payload.insert(
@@ -1202,7 +1330,9 @@ fn build_invocation(
                 if reg_obj.len() != 2
                     || !reg_obj.get("identity").is_some_and(Value::is_string)
                     || !reg_obj.get("project").is_some_and(Value::is_string)
-                    || args["request"].as_object().is_some_and(|r| r.contains_key("registration"))
+                    || args["request"]
+                        .as_object()
+                        .is_some_and(|r| r.contains_key("registration"))
                 {
                     return Err("registration must contain only identity and project, and not duplicate request.registration.".to_owned());
                 }
@@ -1237,51 +1367,56 @@ fn build_invocation(
             if account == entry {
                 return Err("account and entry must refer to separate entries.".to_owned());
             }
-            let body_type = args["body_type"].as_str().ok_or_else(|| {
-                "provision_account requires body_type ('json' or 'form'), fields object, and workflow object.".to_owned()
-            })?;
-            if body_type != "json" && body_type != "form" {
-                return Err("provision_account requires body_type ('json' or 'form'), fields object, and workflow object.".to_owned());
-            }
-            let fields_obj = args["fields"].as_object().ok_or_else(|| {
-                "provision_account requires body_type ('json' or 'form'), fields object, and workflow object.".to_owned()
-            })?;
-            validate_provision_fields(fields_obj)?;
             let wf_usage = validate_usage_descriptor(&args["workflow"])?;
-            let UsageDescriptor::HttpsResults {
-                approve_write_once,
-                ref request,
-                ..
-            } = wf_usage
-            else {
-                return Err("workflow must be an https_results descriptor with approve_write_once: true.".to_owned());
-            };
-            if approve_write_once != Some(true)
-                || !matches!(request.method, Some(HttpMethod::Post | HttpMethod::Put))
-            {
-                return Err("provision_account requires a POST or PUT https_results write with approve_write_once: true.".to_owned());
-            }
+            let contract_input = json!({
+                "vault": vault,
+                "entry": entry,
+                "account": account,
+                "receipt": receipt,
+                "workflow": serde_json::to_value(&wf_usage)
+                    .map_err(|e| format!("Invalid provision_account workflow: {e}"))?,
+                "body_type": args["body_type"],
+                "fields": args["fields"],
+            });
+            let contract: ProvisionAccountPayload = serde_json::from_value(contract_input)
+                .map_err(|e| format!("Invalid provision_account arguments: {e}"))?;
+            contract
+                .validate()
+                .map_err(|e| format!("Invalid provision_account request: {e}"))?;
 
-            payload.insert("vault".to_owned(), Value::String(vault));
-            payload.insert("entry".to_owned(), Value::String(entry));
-            payload.insert("receipt".to_owned(), Value::String(receipt));
+            payload.insert(
+                "vault".to_owned(),
+                Value::String(contract.vault.hyphenated().to_string()),
+            );
+            payload.insert(
+                "entry".to_owned(),
+                Value::String(contract.entry.hyphenated().to_string()),
+            );
+            payload.insert(
+                "receipt".to_owned(),
+                Value::String(contract.receipt.hyphenated().to_string()),
+            );
             payload.insert(
                 "provision".to_owned(),
                 json!({
-                    "entry": account,
-                    "body_type": body_type,
-                    "fields": Value::Object(fields_obj.clone())
+                    "entry": contract.account.hyphenated().to_string(),
+                    "body_type": contract.body_type,
+                    "fields": contract.fields,
                 }),
             );
             payload.insert(
                 "usage".to_owned(),
-                serde_json::to_value(&wf_usage).map_err(|_| "Invalid workflow usage descriptor.".to_owned())?,
+                serde_json::to_value(&contract.workflow)
+                    .map_err(|e| format!("Invalid provision_account workflow: {e}"))?,
             );
         }
         "list_vaults" => {}
         "list_entries" => {
             if let Some(v) = args.get("vault") {
-                payload.insert("vault".to_owned(), Value::String(parse_uuid_arg(v, "vault")?));
+                payload.insert(
+                    "vault".to_owned(),
+                    Value::String(parse_uuid_arg(v, "vault")?),
+                );
             }
             if let Some(fields_val) = args.get("fields") {
                 let arr = fields_val.as_array().ok_or_else(|| {
@@ -1322,7 +1457,10 @@ fn build_invocation(
             let entry = parse_uuid_arg(&args["entry"], "entry")?;
             payload.insert("entry".to_owned(), Value::String(entry));
             if let Some(v) = args.get("vault") {
-                payload.insert("vault".to_owned(), Value::String(parse_uuid_arg(v, "vault")?));
+                payload.insert(
+                    "vault".to_owned(),
+                    Value::String(parse_uuid_arg(v, "vault")?),
+                );
             }
             let has_action = args.contains_key("action");
             let has_usage = args.contains_key("usage");
@@ -1344,7 +1482,7 @@ fn build_invocation(
                     && !matches!(descriptor, UsageDescriptor::NetworkedCommand { .. })
                 {
                     return Err(
-                        "input_base64 is only valid with a networked_command usage.".to_owned(),
+                        "input_base64 is only valid with a networked_command usage.".to_owned()
                     );
                 }
                 has_command = matches!(
@@ -1369,8 +1507,8 @@ fn build_invocation(
                 payload.insert("action".to_owned(), Value::String(action.to_owned()));
                 if let Some(cmd_val) = args.get("command") {
                     let cmd_vec = parse_string_array(cmd_val, "Invalid command array.")?;
-                    let validated = validate_windows_command_path(&cmd_vec)
-                        .map_err(|e| e.to_string())?;
+                    let validated =
+                        validate_windows_command_path(&cmd_vec).map_err(|e| e.to_string())?;
                     payload.insert(
                         "command".to_owned(),
                         Value::Array(validated.into_iter().map(Value::String).collect()),
@@ -1399,7 +1537,9 @@ fn build_invocation(
 
             if let Some(b64_val) = args.get("input_base64") {
                 if !has_command {
-                    return Err("input_base64 must be a base64 string for a networked command.".to_owned());
+                    return Err(
+                        "input_base64 must be a base64 string for a networked command.".to_owned(),
+                    );
                 }
                 let b64_str = b64_val.as_str().ok_or_else(|| {
                     "input_base64 must be a base64 string for a networked command.".to_owned()
@@ -1408,9 +1548,7 @@ fn build_invocation(
                     .decode(b64_str)
                     .map_err(|_| "input_base64 must be valid base64.".to_owned())?;
                 if decoded.is_empty() || decoded.len() > UPLOAD_LIMIT {
-                    return Err(
-                        "Decoded input_base64 must be between 1 byte and 8 MiB.".to_owned(),
-                    );
+                    return Err("Decoded input_base64 must be between 1 byte and 8 MiB.".to_owned());
                 }
                 payload.insert(
                     "upload".to_owned(),
@@ -1460,7 +1598,9 @@ fn build_invocation(
                     "host_key_sha256 must be a valid SSH host key fingerprint.".to_owned()
                 })?;
                 if fp.is_empty() || fp.chars().count() > 128 || !is_printable_text(fp) {
-                    return Err("host_key_sha256 must be a valid SSH host key fingerprint.".to_owned());
+                    return Err(
+                        "host_key_sha256 must be a valid SSH host key fingerprint.".to_owned()
+                    );
                 }
                 payload.insert("host_key_sha256".to_owned(), Value::String(fp.to_owned()));
             }
@@ -1483,7 +1623,9 @@ fn build_invocation(
                     m,
                     1,
                     MAX_SSH_REUSE_MINUTES as i64,
-                    &format!("reuse_minutes must be an integer between 1 and {MAX_SSH_REUSE_MINUTES}."),
+                    &format!(
+                        "reuse_minutes must be an integer between 1 and {MAX_SSH_REUSE_MINUTES}."
+                    ),
                 )?;
                 payload.insert("reuse_minutes".to_owned(), Value::Number(mins.into()));
             }
@@ -1556,9 +1698,7 @@ fn build_invocation(
                     );
                     upload = Some(decoded);
                 } else if has_in {
-                    return Err(
-                        "Decoded input_base64 must be between 1 byte and 8 MiB.".to_owned(),
-                    );
+                    return Err("Decoded input_base64 must be between 1 byte and 8 MiB.".to_owned());
                 } else {
                     payload.insert("content_base64".to_owned(), Value::String(String::new()));
                 }
@@ -1579,7 +1719,11 @@ fn build_invocation(
                     payload.insert("encoding".to_owned(), Value::String(encoding.to_owned()));
                 }
                 if let Some(mb_val) = args.get("max_bytes") {
-                    let limit = if encoding == "base64" { 524_288 } else { 1_048_576 };
+                    let limit = if encoding == "base64" {
+                        524_288
+                    } else {
+                        1_048_576
+                    };
                     let mb = parse_strict_i64(
                         mb_val,
                         1,
@@ -1692,21 +1836,15 @@ fn json_scalar_strict_eq(actual: &Value, expected: &Value) -> bool {
 fn validate_enrollment_keys(req: &Map<String, Value>) -> Result<(), String> {
     const ALLOWED_TOP: &[&str] = &["identity", "project", "change_id", "mode", "items"];
     const ALLOWED_ITEM: &[&str] = &[
-        "vault",
-        "entry",
-        "group",
-        "edits",
-        "label",
-        "metadata",
-        "username",
-        "url",
-        "notes",
-        "action",
-        "uses",
-        "origins",
+        "vault", "entry", "group", "edits", "label", "metadata", "username", "url", "notes",
+        "action", "uses", "origins",
     ];
-    if req.keys().any(|k| !ALLOWED_TOP.contains(&k.as_str())) {
-        return Err("Unexpected field in request.".to_owned());
+    let unexpected_top = find_unexpected_keys(req, ALLOWED_TOP);
+    if !unexpected_top.is_empty() {
+        return Err(format!(
+            "Unexpected field(s) in request: {}.",
+            unexpected_top.join(", ")
+        ));
     }
     if let Some(cid) = req.get("change_id") {
         parse_uuid_arg(cid, "change_id")?;
@@ -1718,16 +1856,30 @@ fn validate_enrollment_keys(req: &Map<String, Value>) -> Result<(), String> {
     if items.is_empty() || items.len() > 32 {
         return Err("request.items must contain between 1 and 32 items.".to_owned());
     }
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let obj = item
             .as_object()
-            .ok_or_else(|| "request.items entries must be objects.".to_owned())?;
-        if obj.keys().any(|k| !ALLOWED_ITEM.contains(&k.as_str())) {
-            return Err("Unexpected field in request item.".to_owned());
+            .ok_or_else(|| format!("request.items[{idx}] must be a JSON object."))?;
+        let unexpected_item = find_unexpected_keys(obj, ALLOWED_ITEM);
+        if !unexpected_item.is_empty() {
+            return Err(format!(
+                "Unexpected field(s) in request.items[{idx}]: {}.",
+                unexpected_item.join(", ")
+            ));
+        }
+        let selectors: Vec<&str> = ["entry", "label", "group"]
+            .into_iter()
+            .filter(|k| obj.contains_key(*k))
+            .collect();
+        if selectors.len() > 1 {
+            return Err(format!(
+                "request.items[{idx}] must specify at most one of entry, label, or group (mutually exclusive; found: {}).",
+                selectors.join(", ")
+            ));
         }
         for key in ["vault", "entry", "group"] {
             if let Some(v) = obj.get(key) {
-                parse_uuid_arg(v, key)?;
+                parse_uuid_arg(v, &format!("request.items[{idx}].{key}"))?;
             }
         }
     }
@@ -1748,35 +1900,48 @@ fn validate_edit_request_json(val: &Value) -> Result<Value, String> {
     const ALLOWED_FIELDS: &[&str] = &["title", "username", "url", "notes", "name"];
     let obj = val
         .as_object()
-        .ok_or_else(|| "Invalid vault edit request.".to_owned())?;
-    if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
-        return Err("Invalid vault edit request.".to_owned());
+        .ok_or_else(|| "request must be a JSON object.".to_owned())?;
+    let unexpected = find_unexpected_keys(obj, ALLOWED_KEYS);
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "Unexpected field(s) in vault edit request: {}.",
+            unexpected.join(", ")
+        ));
     }
     if let Some(fields) = obj.get("fields") {
         let f_obj = fields
             .as_object()
-            .ok_or_else(|| "Invalid vault edit request.".to_owned())?;
-        if f_obj.keys().any(|k| !ALLOWED_FIELDS.contains(&k.as_str())) {
-            return Err("Invalid vault edit request.".to_owned());
+            .ok_or_else(|| "request.fields must be a JSON object.".to_owned())?;
+        let unexpected_fields = find_unexpected_keys(f_obj, ALLOWED_FIELDS);
+        if !unexpected_fields.is_empty() {
+            return Err(format!(
+                "Unexpected field(s) in request.fields: {}.",
+                unexpected_fields.join(", ")
+            ));
         }
     }
-    let parsed: EditRequest =
-        serde_json::from_value(val.clone()).map_err(|_| "Invalid vault edit request.".to_owned())?;
+    let parsed: EditRequest = serde_json::from_value(val.clone())
+        .map_err(|e| format!("Invalid vault edit request: {e}"))?;
     if parsed.operation == EditOperation::MoveInto {
-        return Err("Invalid vault edit request.".to_owned());
+        return Err(
+            "Operation 'move_into' is a group scope permission, not an edit request operation."
+                .to_owned(),
+        );
     }
-    parsed.validate().map_err(|e| e.to_string())?;
-    serde_json::to_value(&parsed).map_err(|_| "Invalid vault edit request.".to_owned())
+    parsed
+        .validate()
+        .map_err(|e| format!("Invalid vault edit request: {e}"))?;
+    serde_json::to_value(&parsed).map_err(|e| format!("Failed to encode vault edit request: {e}"))
 }
 
 fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
     let obj = val
         .as_object()
-        .ok_or_else(|| "Invalid usage descriptor.".to_owned())?;
+        .ok_or_else(|| "usage must be a JSON object.".to_owned())?;
     let kind = obj
         .get("type")
         .and_then(Value::as_str)
-        .ok_or_else(|| "Invalid usage descriptor.".to_owned())?;
+        .ok_or_else(|| "usage.type must be one of: browser, https, https_results, local_command, networked_command.".to_owned())?;
     let allowed: &[&str] = match kind {
         "local_command" => &["type", "command"],
         "networked_command" => &[
@@ -1816,35 +1981,57 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
             "success_id",
             "success_url",
         ],
-        _ => return Err("Invalid usage descriptor.".to_owned()),
+        other => {
+            return Err(format!(
+                "Unsupported usage.type '{other}'; expected one of: browser, https, https_results, local_command, networked_command."
+            ));
+        }
     };
-    if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err("Invalid usage descriptor.".to_owned());
+    let unexpected = find_unexpected_keys(obj, allowed);
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "Unexpected field(s) in {kind} usage descriptor: {}.",
+            unexpected.join(", ")
+        ));
     }
     if kind == "https_results" {
         if let Some(login) = obj.get("login").and_then(Value::as_object) {
             const LOGIN_KEYS: &[&str] = &["path", "method", "headers", "form", "json", "capture"];
-            if login.keys().any(|k| !LOGIN_KEYS.contains(&k.as_str())) {
-                return Err("Invalid usage descriptor.".to_owned());
+            let extra = find_unexpected_keys(login, LOGIN_KEYS);
+            if !extra.is_empty() {
+                return Err(format!(
+                    "Unexpected field(s) in https_results.login: {}.",
+                    extra.join(", ")
+                ));
             }
         }
         if let Some(req) = obj.get("request").and_then(Value::as_object) {
             const REQ_KEYS: &[&str] =
                 &["path", "auth", "method", "headers", "query", "json", "form"];
-            if req.keys().any(|k| !REQ_KEYS.contains(&k.as_str())) {
-                return Err("Invalid usage descriptor.".to_owned());
+            let extra = find_unexpected_keys(req, REQ_KEYS);
+            if !extra.is_empty() {
+                return Err(format!(
+                    "Unexpected field(s) in https_results.request: {}.",
+                    extra.join(", ")
+                ));
             }
         }
         if let Some(res) = obj.get("result").and_then(Value::as_object) {
             const RES_KEYS: &[&str] = &["path", "columns", "scalar", "headers"];
-            if res.keys().any(|k| !RES_KEYS.contains(&k.as_str())) {
-                return Err("Invalid usage descriptor.".to_owned());
+            let extra = find_unexpected_keys(res, RES_KEYS);
+            if !extra.is_empty() {
+                return Err(format!(
+                    "Unexpected field(s) in https_results.result: {}.",
+                    extra.join(", ")
+                ));
             }
         }
     }
-    let descriptor: UsageDescriptor =
-        serde_json::from_value(val.clone()).map_err(|_| "Invalid usage descriptor.".to_owned())?;
-    descriptor.validate().map_err(|e| e.to_string())?;
+    let descriptor: UsageDescriptor = serde_json::from_value(val.clone())
+        .map_err(|e| format!("Invalid {kind} usage descriptor: {e}"))?;
+    descriptor
+        .validate()
+        .map_err(|e| format!("Invalid {kind} usage descriptor: {e}"))?;
     Ok(descriptor)
 }
 
@@ -1871,231 +2058,73 @@ fn validate_workflow_request_json(val: &Value) -> Result<Value, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "request must be a JSON object.".to_owned())?;
-    if obj.keys().any(|k| !WF_KEYS.contains(&k.as_str())) {
-        return Err("Invalid workflow manifest.".to_owned());
+    let unexpected = find_unexpected_keys(obj, WF_KEYS);
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "Unexpected field(s) in workflow manifest: {}.",
+            unexpected.join(", ")
+        ));
     }
     if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
-        for step in steps {
+        for (idx, step) in steps.iter().enumerate() {
             let s_obj = step
                 .as_object()
-                .ok_or_else(|| "Invalid workflow manifest.".to_owned())?;
-            if s_obj.keys().any(|k| !STEP_KEYS.contains(&k.as_str())) {
-                return Err("Invalid workflow manifest.".to_owned());
+                .ok_or_else(|| format!("workflow.steps[{idx}] must be a JSON object."))?;
+            let extra = find_unexpected_keys(s_obj, STEP_KEYS);
+            if !extra.is_empty() {
+                return Err(format!(
+                    "Unexpected field(s) in workflow.steps[{idx}]: {}.",
+                    extra.join(", ")
+                ));
             }
         }
     }
-    let manifest: WorkflowManifest =
-        serde_json::from_value(val.clone()).map_err(|_| "Invalid workflow manifest.".to_owned())?;
-    manifest.validate().map_err(|e| e.to_string())?;
+    let manifest: WorkflowManifest = serde_json::from_value(val.clone())
+        .map_err(|e| format!("Invalid workflow manifest: {e}"))?;
+    manifest
+        .validate()
+        .map_err(|e| format!("Invalid workflow manifest: {e}"))?;
     Ok(val.clone())
 }
 
-fn validate_guest_workflow_keys(val: &Value) -> Result<(), String> {
-    const ALLOWED: &[&str] = &[
-        "origin",
-        "certificate_sha256",
-        "login",
-        "body_type",
-        "command_field",
-        "job_query",
-        "argument_prefix",
-        "submit",
-        "poll",
-    ];
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "Invalid guest workflow.".to_owned())?;
-    if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
-        return Err("Invalid guest workflow.".to_owned());
+fn validate_guest_command(cmd: &str, body_type: BodyEncoding) -> Result<(), String> {
+    if cmd.is_empty() || cmd.len() > MAX_GUEST_TEXT || !cmd.is_ascii() {
+        return Err(format!(
+            "guest_command must be a non-empty ASCII string of at most {MAX_GUEST_TEXT} bytes."
+        ));
     }
-    for req_key in [
-        "origin",
-        "submit",
-        "poll",
-        "body_type",
-        "command_field",
-        "job_query",
-    ] {
-        if !obj.contains_key(req_key) {
-            return Err("Invalid guest workflow.".to_owned());
+    for ch in cmd.chars() {
+        if ch == '\0' || (!is_printable_char(ch) && !matches!(ch, '\n' | '\r' | '\t')) {
+            return Err(
+                "guest_command must not contain NUL or non-printable control characters (only \\n, \\r, and \\t are allowed)."
+                    .to_owned(),
+            );
         }
-    }
-    let submit = obj["submit"]
-        .as_object()
-        .ok_or_else(|| "Invalid guest submit block.".to_owned())?;
-    if submit.len() != 2
-        || !submit.get("request").is_some_and(Value::is_object)
-        || !submit.get("job_path").is_some_and(Value::is_string)
-    {
-        return Err("Invalid guest submit block.".to_owned());
-    }
-    let poll = obj["poll"]
-        .as_object()
-        .ok_or_else(|| "Invalid guest poll block.".to_owned())?;
-    if poll.len() != 2
-        || !poll.get("request").is_some_and(Value::is_object)
-        || !poll.get("result").is_some_and(Value::is_object)
-    {
-        return Err("Invalid guest poll block.".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_console_request_keys(val: &Value) -> Result<(), String> {
-    const ALLOWED: &[&str] = &["origin", "certificate_sha256", "login", "connect", "socket"];
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "Invalid console descriptor.".to_owned())?;
-    if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
-        return Err("Invalid console descriptor.".to_owned());
-    }
-    for req_key in ["origin", "login", "connect", "socket"] {
-        if !obj.get(req_key).is_some_and(|v| {
-            if req_key == "origin" {
-                v.is_string()
-            } else {
-                v.is_object()
-            }
-        }) {
-            return Err("Invalid console descriptor.".to_owned());
+        if body_type == BodyEncoding::Form && matches!(ch, '\n' | '\r' | '\t') {
+            return Err(
+                "guest_command with body_type 'form' cannot contain line breaks or tabs; use body_type 'json' for multiline commands."
+                    .to_owned(),
+            );
         }
     }
     Ok(())
 }
 
-fn validate_console_events(val: &Value) -> Result<(), String> {
+fn parse_and_validate_console_events(val: &Value) -> Result<Vec<ConsoleInputEvent>, String> {
     let arr = val
         .as_array()
-        .ok_or_else(|| "events must be a list of console input events.".to_owned())?;
-    if arr.is_empty() || arr.len() > 16 {
-        return Err("Use one to sixteen console input events.".to_owned());
-    }
-    for event in arr {
-        let obj = event
-            .as_object()
-            .ok_or_else(|| "Invalid console input.".to_owned())?;
-        if obj.len() == 1 && obj.contains_key("key") {
-            let key = obj["key"]
-                .as_str()
-                .ok_or_else(|| "Invalid key specification.".to_owned())?;
-            validate_console_key_spec(key)?;
-        } else if obj.len() == 1 && obj.contains_key("text") {
-            let text = obj["text"]
-                .as_str()
-                .ok_or_else(|| "Invalid console text event.".to_owned())?;
-            if text.is_empty()
-                || text.len() > 160
-                || !text.chars().all(|ch| (' '..='~').contains(&ch))
-            {
-                return Err("Invalid console text event.".to_owned());
-            }
-        } else if obj.len() == 2 && obj.contains_key("x") && obj.contains_key("y") {
-            parse_strict_i64(&obj["x"], 0, 2047, "Invalid console pointer coordinate.")?;
-            parse_strict_i64(&obj["y"], 0, 2047, "Invalid console pointer coordinate.")?;
-        } else {
-            return Err(
-                "Use a supported key, printable ASCII text, or a click coordinate.".to_owned(),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn is_named_console_key(s: &str) -> bool {
-    matches!(
-        s,
-        "BackSpace"
-            | "Tab"
-            | "Enter"
-            | "Escape"
-            | "Home"
-            | "Left"
-            | "Up"
-            | "Right"
-            | "Down"
-            | "PageUp"
-            | "PageDown"
-            | "End"
-            | "Insert"
-            | "Delete"
-            | "Del"
-            | "F1"
-            | "F2"
-            | "F3"
-            | "F4"
-            | "F5"
-            | "F6"
-            | "F7"
-            | "F8"
-            | "F9"
-            | "F10"
-            | "F11"
-            | "F12"
-    )
-}
-
-fn is_single_printable_ascii(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!((chars.next(), chars.next()), (Some(c), None) if (' '..='~').contains(&c))
-}
-
-fn validate_console_key_spec(spec: &str) -> Result<(), String> {
-    if is_named_console_key(spec) || is_single_printable_ascii(spec) {
-        return Ok(());
-    }
-    if spec.contains('+') {
-        let parts: Vec<&str> = if let Some(prefix) = spec.strip_suffix("++") {
-            let mut v: Vec<&str> = prefix.split('+').collect();
-            v.push("+");
-            v
-        } else {
-            spec.split('+').collect()
-        };
-        if parts.len() >= 2 && parts.len() <= 5 {
-            let (mods, base) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
-            if (is_named_console_key(base) || is_single_printable_ascii(base))
-                && mods.iter().all(|m| !m.is_empty())
-            {
-                let mut seen = HashSet::new();
-                for m in mods {
-                    let canonical = match m.to_ascii_lowercase().as_str() {
-                        "ctrl" | "control" => "ctrl",
-                        "alt" => "alt",
-                        "shift" => "shift",
-                        "super" | "meta" => "super",
-                        _ => return Err("Unsupported key modifier.".to_owned()),
-                    };
-                    if !seen.insert(canonical) {
-                        return Err("Unsupported key modifier.".to_owned());
-                    }
-                }
-                return Ok(());
-            }
-        }
-    }
-    Err("Unsupported key specification.".to_owned())
-}
-
-fn validate_provision_fields(fields: &Map<String, Value>) -> Result<(), String> {
-    if !fields.contains_key("password")
-        || fields.keys().any(|k| k != "password" && k != "username")
-    {
-        return Err(
-            "provision_account fields must specify password and optional username.".to_owned(),
-        );
-    }
-    let mut lower_names = HashSet::new();
-    for val in fields.values() {
-        let s = val.as_str().ok_or_else(|| {
-            "provision_account field names must be short ASCII identifiers.".to_owned()
+        .ok_or_else(|| "events must be a list of 1 to 16 console input events.".to_owned())?;
+    let mut events = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let ev: ConsoleInputEvent = serde_json::from_value(item.clone()).map_err(|_| {
+            format!(
+                "Invalid console_input event at events[{idx}]: use {{\"key\":\"...\"}}, {{\"text\":\"...\"}}, or {{\"x\":0..2047,\"y\":0..2047}}."
+            )
         })?;
-        if !provision_field_regex().is_match(s) || !lower_names.insert(s.to_ascii_lowercase()) {
-            return Err(
-                "provision_account field names must be unique ASCII identifiers.".to_owned(),
-            );
-        }
+        events.push(ev);
     }
-    Ok(())
+    validate_console_inputs(&events).map_err(|e| format!("Invalid console_input events: {e}"))?;
+    Ok(events)
 }
 
 #[derive(Debug)]
@@ -2130,7 +2159,7 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
                 } else {
                     Err(e)
                 }
-            })
+            })?;
     }
     #[cfg(not(unix))]
     {
@@ -2140,8 +2169,11 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
             } else {
                 Err(e)
             }
-        })
+        })?;
     }
+    keeper_win_sandbox::restrict_path_to_owner(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+    Ok(())
 }
 
 fn verify_private_dir_metadata(meta: &std::fs::Metadata) -> std::io::Result<()> {
@@ -2195,7 +2227,8 @@ fn load_or_create_token(profile_dir: &Path, create: bool) -> Result<String, Toke
             if !create {
                 return Err(TokenError::Uninitialized);
             }
-            write_new_token_file(profile_dir, &token_path).map_err(|_| TokenError::UnsafeStorage)?;
+            write_new_token_file(profile_dir, &token_path)
+                .map_err(|_| TokenError::UnsafeStorage)?;
         }
         Err(_) => return Err(TokenError::UnsafeStorage),
     }
@@ -2222,7 +2255,13 @@ fn write_new_token_file(profile_dir: &Path, token_path: &Path) -> std::io::Resul
         f.write_all(payload.as_bytes())?;
         f.sync_all()?;
         drop(f);
+        keeper_win_sandbox::restrict_path_to_owner(&tmp_path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
         std::fs::rename(&tmp_path, token_path)?;
+        keeper_win_sandbox::restrict_path_to_owner(token_path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
         Ok(())
     })();
 

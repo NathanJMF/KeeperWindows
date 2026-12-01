@@ -13,6 +13,10 @@ pub mod workflow;
 pub(crate) mod sandbox;
 pub(crate) mod util;
 
+pub use keeper_policy;
+pub use keeper_transports;
+pub use keeper_vault;
+
 pub use console::{ConsoleAccess, MAX_CONSOLE_PNG_BYTES, MAX_CONSOLES, MAX_REUSABLE_CONSOLES};
 pub use error::{BrokerError, BrokerResult, protocol_error_to_json};
 pub use guest::{GUEST_JOB_SECONDS, GuestAccess, MAX_GUEST_JOBS, MAX_JOBS_PER_TOKEN};

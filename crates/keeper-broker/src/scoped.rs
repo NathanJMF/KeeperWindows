@@ -3,9 +3,11 @@
 //! execution, write receipts, and vault edit workflows.
 
 use async_trait::async_trait;
+use keeper_core::contracts::{BodyEncoding, ProvisionAccountFields, ProvisionAccountPayload};
 use keeper_core::json_guard::{REQUEST_MAX_DEPTH, canonical_json_ascii};
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{ENTRY_FIELDS, ErrorCode, PROTOCOL_VERSION, ProtocolError, UPLOAD_LIMIT};
+use keeper_core::scrub::scrub_multiline_output;
 use keeper_core::totp::entry_totp;
 use keeper_core::usage::{
     CredentialUse, EditOperation, EditRequest, HttpMethod, HttpsAuth, PasswordSource,
@@ -14,12 +16,12 @@ use keeper_core::usage::{
 use keeper_policy::{
     ActionType, ActivityStore, Approval, ApprovalOutcome, ApprovalQueue, Attribution,
     BeginActivity, ChangeMode, Choice, ClaimOutcome, EditPolicy, EditPreview, EnrollRequest,
-    ExtensionStatus, FinishActivity, Grant, GrantStatus, GrantStore, Item, Scope,
-    UnlockedEntrySnapshot, UnlockedVaultSnapshot, Workspace, now_unix_secs,
+    ExtensionStatus, FinishActivity, Grant, GrantStatus, GrantStore, Item, ReviewActionKey, Scope,
+    ScopedAutoApprovalKey, UnlockedEntrySnapshot, UnlockedVaultSnapshot, Workspace, now_unix_secs,
 };
 use keeper_transports::contract::{
-    AccountProvisionRequest, HttpsActionRequest, HttpsResultRequest, SecretMaterial,
-    TransportBackend, TransportError,
+    AccountProvisionRequest, BrowserSignInSpec, HttpsActionRequest, HttpsResultRequest,
+    SecretMaterial, TransportBackend, TransportError,
 };
 use keeper_vault::{
     EditCommitOutcome, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText, VaultEditSpec,
@@ -39,8 +41,8 @@ use zeroize::Zeroizing;
 use crate::error::{BrokerError, BrokerResult, protocol_error_to_json};
 use crate::util::{
     decode_base64, opt_bool_field, opt_i64_field, opt_string_field, opt_uuid_field, proto_err,
-    reject_unknown_keys, req_nonempty_str, req_u64_field, req_uuid_field, scrub_detail, sha256_hex,
-    uuid_str, validate_params_safe,
+    reject_token_echo_in_params, reject_unknown_keys, req_nonempty_str, req_u64_field,
+    req_uuid_field, scrub_detail, sha256_hex, uuid_str, validate_params_safe,
 };
 use crate::vault_provider::VaultSecretProvider;
 
@@ -446,6 +448,19 @@ impl ScopedBroker {
                 EditPolicy::preview(workspace, activity, token_id, request_id)?
             };
             let vault_id = preview.record.request.vault;
+            let old_username = preview
+                .record
+                .request
+                .entry
+                .and_then(|eid| {
+                    state.workspace.session(vault_id).and_then(|sess| {
+                        sess.entries
+                            .iter()
+                            .find(|e| e.id == eid)
+                            .map(|e| e.username.clone())
+                    })
+                })
+                .unwrap_or_default();
             let mut commit_outcome: Option<EditCommitOutcome> = None;
 
             let resp = {
@@ -454,27 +469,48 @@ impl ScopedBroker {
                     grants,
                     activity,
                 } = &mut *state;
-                EditPolicy::approve(
+                EditPolicy::approve_staged(
                     workspace,
                     grants,
                     activity,
                     &preview,
                     pw_for_task.as_deref(),
                     now,
-                    |prev| {
+                    |prev, ws, grants, activity, mark_dispatched| {
                         let spec = edit_preview_to_vault_spec(prev, pw_for_task.as_deref())?;
+                        let req = &prev.record.request;
+                        let mut pre_commit_err: Option<keeper_policy::PolicyError> = None;
+                        let mut gate = || -> bool {
+                            if let Err(err) = pre_commit_invalidate_and_dispatch(
+                                ws,
+                                grants,
+                                activity,
+                                req,
+                                &old_username,
+                                now,
+                                mark_dispatched,
+                            ) {
+                                pre_commit_err = Some(err);
+                                return false;
+                            }
+                            true
+                        };
                         let outcome = handle
-                            .block_on(vault.apply_edit(
-                                prev.record.request.vault,
-                                prev.record.request.id,
+                            .block_on(vault.apply_edit_staged(
+                                req.vault,
+                                req.id,
                                 &spec,
+                                &mut gate,
                             ))
                             .map_err(|e| {
+                                if let Some(err) = pre_commit_err.take() {
+                                    return err;
+                                }
                                 keeper_policy::PolicyError::Protocol(
                                     crate::error::map_vault_error(e, &[]),
                                 )
                             })?;
-                        let result_str = match prev.record.request.operation {
+                        let result_str = match req.operation {
                             EditOperation::CreateEntry | EditOperation::CreateGroup => {
                                 Some(uuid_str(outcome.id))
                             }
@@ -494,8 +530,8 @@ impl ScopedBroker {
         .await
         .map_err(|e| proto_err(ErrorCode::Unavailable, format!("Edit task failed: {e}")))??;
 
-        if let Some((vault_id, req, outcome)) = post_vault_update {
-            self.apply_post_edit_workspace_sync(vault_id, &req, outcome)?;
+        if let Some((vault_id, _req, outcome)) = post_vault_update {
+            self.apply_post_edit_workspace_sync(vault_id, outcome)?;
         }
         Ok(resp)
     }
@@ -516,7 +552,6 @@ impl ScopedBroker {
     fn apply_post_edit_workspace_sync(
         &self,
         vault_id: Uuid,
-        req: &EditRequest,
         outcome: EditCommitOutcome,
     ) -> BrokerResult<()> {
         let converted = convert_owner_snapshot(outcome.snapshot);
@@ -531,40 +566,15 @@ impl ScopedBroker {
                 let _ = state.workspace.registry.upsert(updated);
             }
         }
-        if let Some(entry_id) = req.entry {
-            let new_username = req.fields.get("username").map(String::as_str).unwrap_or("");
-            let username_changed = req.fields.contains_key("username");
-            if outcome.credential_rotated || username_changed {
-                let _ = state.workspace.registry.invalidate_entry_credentials(
-                    vault_id,
-                    entry_id,
-                    if username_changed { "" } else { new_username },
-                    new_username,
-                    outcome.credential_rotated,
-                    req.password_source == Some(PasswordSource::Generate),
-                );
-                if let Some(rev) = state.workspace.credential_revision(vault_id, entry_id) {
-                    let now = now_unix_secs();
-                    let grant_ids: Vec<Uuid> = state.grants.records().keys().copied().collect();
-                    let BrokerState {
-                        workspace,
-                        grants,
-                        activity,
-                    } = &mut *state;
-                    for gid in grant_ids {
-                        let _ = grants.refresh_rotated_credential(
-                            workspace, activity, gid, vault_id, entry_id, &rev, now,
-                        );
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
     /// Validates the wire envelope (`version == 1`, non-empty `operation`, strict JSON, optional
-    /// `context` -> [`Attribution`], no forbidden credential values in parameters) and returns the
-    /// parsed operation, attribution, token string, and request map.
+    /// `context` -> [`Attribution`], bearer-token echo rejection).
+    ///
+    /// Security (P0-1): strictly structural only! Entry secrets are NEVER checked here prior to
+    /// rate-limiting, token authentication, and scope authorization; callers must invoke
+    /// [`ScopedBroker::check_params_against_secrets`] after loading authorized secrets.
     pub(crate) async fn parse_and_check_request<'a>(
         &self,
         req_val: &'a Value,
@@ -598,80 +608,41 @@ impl ScopedBroker {
             if tok.trim().is_empty() || tok.len() > 512 {
                 return Err(proto_err(ErrorCode::InvalidRequest, "Invalid token format.").into());
             }
+            reject_token_echo_in_params(obj, tok)?;
         }
 
         let attribution = parse_attribution(obj.get("context"))?;
         let upload_bytes = validate_upload_decl(obj, operation, ctx.upload.as_deref())?;
 
-        let secrets = self.collect_entry_secrets_for_request(obj).await;
-        if !secrets.is_empty() {
-            let borrowed: Vec<&str> = secrets.iter().map(|s| s.as_str()).collect();
-            validate_params_safe(req_val, &borrowed, REQUEST_MAX_DEPTH)?;
-        }
-
         Ok(ParsedEnvelope {
+            raw: req_val,
             obj,
             operation,
             token,
             attribution,
             upload_bytes,
-            secrets,
         })
     }
 
-    async fn collect_entry_secrets_for_request(
+    /// Rejects any request payload that echoes an authorized entry's loaded secrets.
+    /// Must only be called AFTER rate-limiting, authentication, and scope authorization.
+    pub(crate) fn check_params_against_secrets(
         &self,
-        obj: &Map<String, Value>,
-    ) -> Vec<Zeroizing<String>> {
-        let mut candidates: Vec<(Uuid, Uuid)> = Vec::new();
-        if let Ok(Some(vault)) = opt_uuid_field(obj, "vault") {
-            if let Ok(Some(entry)) = opt_uuid_field(obj, "entry") {
-                candidates.push((vault, entry));
-            }
-            if let Some(prov) = obj.get("provision").and_then(Value::as_object) {
-                if let Ok(Some(acct)) = opt_uuid_field(prov, "entry") {
-                    candidates.push((vault, acct));
-                }
-            }
-            if let Ok(Some(sudo_entry)) = opt_uuid_field(obj, "sudo_entry") {
-                candidates.push((vault, sudo_entry));
-            }
+        req_val: &Value,
+        secrets: &[Zeroizing<String>],
+    ) -> BrokerResult<()> {
+        if secrets.is_empty() {
+            return Ok(());
         }
-        let mut out = Vec::new();
-        for (vault_id, entry_id) in candidates {
-            if let Ok(SecretPayload::Password { password, .. }) =
-                self.inner.vault.get_secret(vault_id, entry_id, SecretPurpose::Password).await
-            {
-                let pw = Zeroizing::new(password.as_str().to_owned());
-                if !pw.is_empty() {
-                    out.push(pw);
-                }
-            }
-            if let Ok(SecretPayload::Totp { totp_secret, .. }) =
-                self.inner.vault.get_secret(vault_id, entry_id, SecretPurpose::Totp).await
-            {
-                let s = Zeroizing::new(totp_secret.as_str().to_owned());
-                if !s.is_empty() {
-                    out.push(s);
-                }
-            }
-            if let Ok(view) = self.inner.vault.read_entry_view(vault_id, entry_id).await {
-                for key in view.custom_attribute_keys {
-                    if let Ok(SecretPayload::CustomAttribute { value, .. }) = self
-                        .inner
-                        .vault
-                        .get_secret(vault_id, entry_id, SecretPurpose::CustomAttribute { name: key })
-                        .await
-                    {
-                        let z = Zeroizing::new(value.as_str().to_owned());
-                        if !z.is_empty() {
-                            out.push(z);
-                        }
-                    }
-                }
-            }
+        let borrowed: Vec<&str> = secrets
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !borrowed.is_empty() {
+            validate_params_safe(req_val, &borrowed, REQUEST_MAX_DEPTH)?;
         }
-        out
+        Ok(())
     }
 
     /// Enforces sliding-window rate limits (`48`/caller, `240`/broker separated between active
@@ -831,7 +802,6 @@ impl ScopedBroker {
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         let env = self.parse_and_check_request(req_val, ctx).await?;
-        secrets_out.extend(env.secrets.clone());
 
         let allow_workflow_token = env.operation == "access_status";
         let _charged = self.charge_rate_limit(
@@ -843,13 +813,13 @@ impl ScopedBroker {
         )?;
 
         match env.operation {
-            "discover" => self.handle_discover(&env).await,
+            "discover" => self.handle_discover(&env, &ctx.caller).await,
             "request_access" => self.handle_request_access(&env, &ctx.caller).await,
             "access_status" => self.handle_access_status(&env, &ctx.caller).await,
             "extend_access" => self.handle_extend_access(&env, &ctx.caller).await,
             "release_entry" => self.handle_release_entry(&env, &ctx.caller).await,
-            "list_vaults" => self.handle_list_vaults(&env, &ctx.caller).await,
-            "list_entries" => self.handle_list_entries(&env, &ctx.caller, secrets_out).await,
+            "list_vaults" => self.handle_list_vaults(&env, ctx).await,
+            "list_entries" => self.handle_list_entries(&env, ctx, secrets_out).await,
             "use_password" => self.handle_use_password(&env, ctx, secrets_out).await,
             "request_edit" => self.handle_request_edit(&env, &ctx.caller).await,
             "edit_status" => self.handle_edit_status(&env, &ctx.caller).await,
@@ -862,7 +832,11 @@ impl ScopedBroker {
         }
     }
 
-    async fn handle_discover(&self, env: &ParsedEnvelope<'_>) -> BrokerResult<Value> {
+    async fn handle_discover(
+        &self,
+        env: &ParsedEnvelope<'_>,
+        caller: &CallerIdentity,
+    ) -> BrokerResult<Value> {
         reject_unknown_keys(
             env.obj,
             &["version", "operation", "vault", "summary", "query", "context", "token"],
@@ -876,10 +850,47 @@ impl ScopedBroker {
             }
         }
         let state = self.inner.state.lock();
+        let event_id = state.activity.begin(BeginActivity {
+            uid: caller.uid,
+            os_sid: caller.os_sid.as_deref(),
+            context: &env.attribution,
+            action: "Discover vaults",
+            ..Default::default()
+        })?;
         if state.workspace.paused {
+            let _ = state.activity.finish(
+                event_id,
+                FinishActivity {
+                    outcome: "Blocked",
+                    detail: Some("Agent access is paused."),
+                    ..Default::default()
+                },
+            );
             return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
         }
-        let resp = state.workspace.discover(vault_filter, summary, query)?;
+        let resp = match state.workspace.discover(vault_filter, summary, query) {
+            Ok(resp) => resp,
+            Err(err) => {
+                let detail = err.to_string();
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        detail: Some(&detail),
+                        ..Default::default()
+                    },
+                );
+                return Err(err.into());
+            }
+        };
+        state.activity.authorize(event_id, "Discovery catalog")?;
+        state.activity.finish(
+            event_id,
+            FinishActivity {
+                outcome: "Succeeded",
+                ..Default::default()
+            },
+        )?;
         Ok(serde_json::to_value(resp).map_err(|_| proto_err(ErrorCode::InvalidResponse, ""))?)
     }
 
@@ -938,14 +949,12 @@ impl ScopedBroker {
         };
         let now = now_unix_secs();
         let mut state = self.inner.state.lock();
-        if state.workspace.paused {
-            return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
-        }
         let BrokerState {
             workspace,
             grants,
             activity,
         } = &mut *state;
+        // Queueing pending access requests is permitted while paused (only auto-approval is blocked).
         let status = grants.enroll(
             workspace,
             activity,
@@ -1016,7 +1025,8 @@ impl ScopedBroker {
             None => None,
         };
         let extension_id = opt_uuid_field(env.obj, "extension_id")?;
-        let grant = self.require_active_grant(caller, env.token.as_deref(), false, true)?;
+        // Queueing an extension request is permitted while paused (only auto-approval is blocked).
+        let grant = self.require_active_grant(caller, env.token.as_deref(), false, false)?;
         let now = now_unix_secs();
         let mut state = self.inner.state.lock();
         let BrokerState {
@@ -1088,45 +1098,112 @@ impl ScopedBroker {
     async fn handle_list_vaults(
         &self,
         env: &ParsedEnvelope<'_>,
-        caller: &CallerIdentity,
+        ctx: &BrokerRequestContext,
     ) -> BrokerResult<Value> {
         reject_unknown_keys(env.obj, &["version", "operation", "token", "context"])?;
-        let grant = self.require_active_grant(caller, env.token.as_deref(), false, true)?;
-        let state = self.inner.state.lock();
-        let allowed_vaults: HashSet<Uuid> = grant.scope.iter().map(|s| s.vault).collect();
-        let vaults: Vec<Value> = state
-            .workspace
-            .registry
-            .registrations()
-            .iter()
-            .filter(|reg| {
-                allowed_vaults.contains(&reg.id) && state.workspace.session(reg.id).is_some()
-            })
-            .map(|reg| {
-                json!({
-                    "id": uuid_str(reg.id),
-                    "name": reg.name,
-                })
-            })
-            .collect();
+        let grant = self.require_active_grant(&ctx.caller, env.token.as_deref(), false, true)?;
+        let (vaults, vault_names, requires_review, event_id) = {
+            let state = self.inner.state.lock();
+            let allowed_vaults: HashSet<Uuid> = grant.scope.iter().map(|s| s.vault).collect();
+            let mut vaults = Vec::new();
+            let mut names = Vec::new();
+            for reg in state.workspace.registry.registrations() {
+                if allowed_vaults.contains(&reg.id) && state.workspace.session(reg.id).is_some() {
+                    names.push(reg.name.clone());
+                    vaults.push(json!({
+                        "id": uuid_str(reg.id),
+                        "name": reg.name,
+                    }));
+                }
+            }
+            let review = state.workspace.requires_review(ReviewActionKey::ListVaults);
+            let tok_str = uuid_str(grant.id);
+            let event_id = state.activity.begin(BeginActivity {
+                uid: ctx.caller.uid,
+                os_sid: ctx.caller.os_sid.as_deref(),
+                context: &env.attribution,
+                action: "List vaults",
+                token: Some(&tok_str),
+                agent: Some(&grant.identity),
+                project: Some(&grant.project),
+                ..Default::default()
+            })?;
+            (vaults, names, review, event_id)
+        };
+
+        if requires_review {
+            let approved = self
+                .request_owner_approval(
+                    ctx,
+                    &grant,
+                    &env.attribution,
+                    "List vaults".to_owned(),
+                    vault_names,
+                    None,
+                    |_| {},
+                )
+                .await;
+            if let Err(err) = approved {
+                let err_detail = err.to_string();
+                let state = self.inner.state.lock();
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Declined",
+                        detail: Some(&err_detail),
+                        ..Default::default()
+                    },
+                );
+                return Err(err);
+            }
+        }
+
+        {
+            let state = self.inner.state.lock();
+            state.activity.authorize(
+                event_id,
+                if requires_review {
+                    "Approved once"
+                } else {
+                    "Approved token"
+                },
+            )?;
+            state.activity.finish(
+                event_id,
+                FinishActivity {
+                    outcome: "Succeeded",
+                    ..Default::default()
+                },
+            )?;
+        }
+
         Ok(json!({ "vaults": vaults }))
     }
 
     async fn handle_list_entries(
         &self,
         env: &ParsedEnvelope<'_>,
-        caller: &CallerIdentity,
+        ctx: &BrokerRequestContext,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         reject_unknown_keys(
             env.obj,
-            &["version", "operation", "token", "vault", "fields", "context"],
+            &[
+                "version",
+                "operation",
+                "token",
+                "vault",
+                "fields",
+                "include_reviewed",
+                "context",
+            ],
         )?;
         let requested_fields = parse_entry_fields(env.obj.get("fields"))?;
+        let _include_reviewed = opt_bool_field(env.obj, "include_reviewed", false)?;
         let explicit_vault = opt_uuid_field(env.obj, "vault")?;
-        let grant = self.require_active_grant(caller, env.token.as_deref(), false, true)?;
+        let grant = self.require_active_grant(&ctx.caller, env.token.as_deref(), false, true)?;
 
-        let (vault_id, entry_scopes, reg_name) = {
+        let (vault_id, entry_scopes, reg_name, requires_review, event_id) = {
             let state = self.inner.state.lock();
             let vault_id = resolve_target_vault(&state.workspace, &grant, explicit_vault)?;
             let Some(reg) = state.workspace.registry.get(vault_id) else {
@@ -1143,8 +1220,61 @@ impl ScopedBroker {
                 .filter(|s| s.vault == vault_id && s.metadata && s.entry.is_some())
                 .cloned()
                 .collect();
-            (vault_id, scopes, reg.name.clone())
+            if requested_fields.contains(&"notes") && !scopes.iter().any(|s| s.notes) {
+                return Err(proto_err(
+                    ErrorCode::Ineligible,
+                    "Grant does not permit reading entry notes.",
+                )
+                .into());
+            }
+            let review = state.workspace.requires_review(ReviewActionKey::ListEntries);
+            let vid_str = uuid_str(vault_id);
+            let tok_str = uuid_str(grant.id);
+            let event_id = state.activity.begin(BeginActivity {
+                uid: ctx.caller.uid,
+                os_sid: ctx.caller.os_sid.as_deref(),
+                context: &env.attribution,
+                action: "List entries",
+                vault: Some(&reg.name),
+                vault_id: Some(&vid_str),
+                token: Some(&tok_str),
+                agent: Some(&grant.identity),
+                project: Some(&grant.project),
+                ..Default::default()
+            })?;
+            (vault_id, scopes, reg.name.clone(), review, event_id)
         };
+
+        if requires_review {
+            let mut scope_lines = vec![reg_name.clone()];
+            if !requested_fields.is_empty() {
+                scope_lines.push(format!("Visible fields: {}", requested_fields.join(", ")));
+            }
+            let approved = self
+                .request_owner_approval(
+                    ctx,
+                    &grant,
+                    &env.attribution,
+                    "List entries".to_owned(),
+                    scope_lines,
+                    None,
+                    |_| {},
+                )
+                .await;
+            if let Err(err) = approved {
+                let err_detail = err.to_string();
+                let state = self.inner.state.lock();
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Declined",
+                        detail: Some(&err_detail),
+                        ..Default::default()
+                    },
+                );
+                return Err(err);
+            }
+        }
 
         let entry_ids: Vec<Uuid> = {
             let mut set = BTreeSet::new();
@@ -1169,16 +1299,35 @@ impl ScopedBroker {
 
         let mut rows = Vec::with_capacity(views.len());
         for view in views {
-            if requested_fields.contains(&"notes")
-                && scope_by_entry.get(&view.id).is_some_and(|f| f.2)
-            {
-                if let Ok(SecretPayload::Password { password, .. }) =
-                    self.inner
-                        .vault
-                        .get_secret(vault_id, view.id, SecretPurpose::Password)
-                        .await
+            let (allow_user, allow_url, allow_notes) =
+                scope_by_entry.get(&view.id).copied().unwrap_or((false, false, false));
+            let mut entry_secrets: Vec<Zeroizing<String>> = Vec::new();
+            if requested_fields.contains(&"notes") && allow_notes {
+                if let Ok(SecretPayload::Password { password, .. }) = self
+                    .inner
+                    .vault
+                    .get_secret(vault_id, view.id, SecretPurpose::Password)
+                    .await
                 {
-                    secrets_out.push(Zeroizing::new(password.as_str().to_owned()));
+                    let z = Zeroizing::new(password.as_str().to_owned());
+                    if !z.is_empty() {
+                        secrets_out.push(z.clone());
+                        entry_secrets.push(z);
+                    }
+                }
+                if view.has_totp {
+                    if let Ok(SecretPayload::Totp { totp_secret, .. }) = self
+                        .inner
+                        .vault
+                        .get_secret(vault_id, view.id, SecretPurpose::Totp)
+                        .await
+                    {
+                        let z = Zeroizing::new(totp_secret.as_str().to_owned());
+                        if !z.is_empty() {
+                            secrets_out.push(z.clone());
+                            entry_secrets.push(z);
+                        }
+                    }
                 }
                 for key in &view.custom_attribute_keys {
                     if let Ok(SecretPayload::CustomAttribute { value, .. }) = self
@@ -1191,7 +1340,11 @@ impl ScopedBroker {
                         )
                         .await
                     {
-                        secrets_out.push(Zeroizing::new(value.as_str().to_owned()));
+                        let z = Zeroizing::new(value.as_str().to_owned());
+                        if !z.is_empty() {
+                            secrets_out.push(z.clone());
+                            entry_secrets.push(z);
+                        }
                     }
                 }
             }
@@ -1202,8 +1355,6 @@ impl ScopedBroker {
                 "group_path".to_owned(),
                 Value::Array(view.group_path.into_iter().map(Value::String).collect()),
             );
-            let (allow_user, allow_url, allow_notes) =
-                scope_by_entry.get(&view.id).copied().unwrap_or((false, false, false));
             if requested_fields.contains(&"username") && allow_user {
                 item.insert("username".to_owned(), Value::String(view.username));
             }
@@ -1211,7 +1362,9 @@ impl ScopedBroker {
                 item.insert("url".to_owned(), Value::String(view.url));
             }
             if requested_fields.contains(&"notes") && allow_notes {
-                item.insert("notes".to_owned(), Value::String(view.notes));
+                let secret_refs: Vec<&str> = entry_secrets.iter().map(|s| s.as_str()).collect();
+                let (scrubbed_notes, _) = scrub_multiline_output(&view.notes, &secret_refs, 4096);
+                item.insert("notes".to_owned(), Value::String(scrubbed_notes));
             }
             if requested_fields.contains(&"has_totp") {
                 item.insert("has_totp".to_owned(), Value::Bool(view.has_totp));
@@ -1238,24 +1391,18 @@ impl ScopedBroker {
 
         {
             let state = self.inner.state.lock();
-            let vid_str = uuid_str(vault_id);
-            let tok_str = uuid_str(grant.id);
-            let event_id = state.activity.begin(BeginActivity {
-                uid: caller.uid,
-                os_sid: caller.os_sid.as_deref(),
-                context: &env.attribution,
-                action: "List entries",
-                vault: Some(&reg_name),
-                vault_id: Some(&vid_str),
-                token: Some(&tok_str),
-                agent: Some(&grant.identity),
-                project: Some(&grant.project),
-                ..Default::default()
-            })?;
+            state.activity.authorize(
+                event_id,
+                if requires_review {
+                    "Approved once"
+                } else {
+                    "Approved token"
+                },
+            )?;
             state.activity.finish(
                 event_id,
                 FinishActivity {
-                    outcome: "Approved",
+                    outcome: "Succeeded",
                     ..Default::default()
                 },
             )?;
@@ -1273,7 +1420,8 @@ impl ScopedBroker {
             env.obj,
             &["version", "operation", "token", "request", "context"],
         )?;
-        let grant = self.require_active_grant(caller, env.token.as_deref(), false, true)?;
+        // Queueing pending edits is permitted while paused/locked (only auto-execution is blocked).
+        let grant = self.require_active_grant(caller, env.token.as_deref(), false, false)?;
         let req_val = env
             .obj
             .get("request")
@@ -1286,62 +1434,98 @@ impl ScopedBroker {
         let vault = Arc::clone(&self.inner.vault);
         let handle = Handle::current();
         let attribution = env.attribution.clone();
-        let req_clone = edit_req.clone();
 
         let (resp, post_vault_update) = tokio::task::spawn_blocking(move || -> BrokerResult<_> {
             let now = now_unix_secs();
             let mut state = inner.state.lock();
-            if state.workspace.session(edit_req.vault).is_none() {
-                return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
-            }
-            let mut commit_outcome: Option<EditCommitOutcome> = None;
             let vault_id = edit_req.vault;
+            let live = !state.workspace.paused && state.workspace.session(vault_id).is_some();
+            let old_username = edit_req
+                .entry
+                .and_then(|eid| {
+                    state.workspace.session(vault_id).and_then(|sess| {
+                        sess.entries
+                            .iter()
+                            .find(|e| e.id == eid)
+                            .map(|e| e.username.clone())
+                    })
+                })
+                .unwrap_or_default();
+            let mut commit_outcome: Option<EditCommitOutcome> = None;
             let resp = {
                 let BrokerState {
                     workspace,
                     grants,
                     activity,
                 } = &mut *state;
-                EditPolicy::submit(
+                let mut apply_staged = |prev: &EditPreview,
+                                        ws: &mut Workspace,
+                                        grants: &mut GrantStore,
+                                        activity: &ActivityStore,
+                                        mark_dispatched: &mut (dyn FnMut() -> keeper_policy::PolicyResult<()> + Send)|
+                 -> keeper_policy::PolicyResult<Option<String>> {
+                    let spec = edit_preview_to_vault_spec(prev, None)?;
+                    let req = &prev.record.request;
+                    let mut pre_commit_err: Option<keeper_policy::PolicyError> = None;
+                    let mut gate = || -> bool {
+                        if let Err(err) = pre_commit_invalidate_and_dispatch(
+                            ws,
+                            grants,
+                            activity,
+                            req,
+                            &old_username,
+                            now,
+                            mark_dispatched,
+                        ) {
+                            pre_commit_err = Some(err);
+                            return false;
+                        }
+                        true
+                    };
+                    let outcome = handle
+                        .block_on(vault.apply_edit_staged(
+                            req.vault,
+                            req.id,
+                            &spec,
+                            &mut gate,
+                        ))
+                        .map_err(|e| {
+                            if let Some(err) = pre_commit_err.take() {
+                                return err;
+                            }
+                            keeper_policy::PolicyError::Protocol(crate::error::map_vault_error(
+                                e,
+                                &[],
+                            ))
+                        })?;
+                    let result_str = match req.operation {
+                        EditOperation::CreateEntry | EditOperation::CreateGroup => {
+                            Some(uuid_str(outcome.id))
+                        }
+                        _ => None,
+                    };
+                    commit_outcome = Some(outcome);
+                    Ok(result_str)
+                };
+                EditPolicy::submit_staged(
                     workspace,
                     grants,
                     activity,
                     &grant,
                     edit_req,
                     Some(attribution),
-                    true,
+                    live,
                     now,
-                    Some(|prev: &EditPreview| {
-                        let spec = edit_preview_to_vault_spec(prev, None)?;
-                        let outcome = handle
-                            .block_on(vault.apply_edit(
-                                prev.record.request.vault,
-                                prev.record.request.id,
-                                &spec,
-                            ))
-                            .map_err(|e| {
-                                keeper_policy::PolicyError::Protocol(
-                                    crate::error::map_vault_error(e, &[]),
-                                )
-                            })?;
-                        let result_str = match prev.record.request.operation {
-                            EditOperation::CreateEntry | EditOperation::CreateGroup => {
-                                Some(uuid_str(outcome.id))
-                            }
-                            _ => None,
-                        };
-                        commit_outcome = Some(outcome);
-                        Ok(result_str)
-                    }),
+                    if live { Some(&mut apply_staged) } else { None },
                 )?
             };
-            Ok((resp, commit_outcome.map(|o| (vault_id, req_clone, o))))
+            Ok((resp, commit_outcome.map(|o| (vault_id, o))))
         })
         .await
         .map_err(|e| proto_err(ErrorCode::Unavailable, format!("Edit task failed: {e}")))??;
 
-        if let Some((vault_id, req, outcome)) = post_vault_update {
-            self.apply_post_edit_workspace_sync(vault_id, &req, outcome)?;
+        if let Some((vault_id, outcome)) = post_vault_update {
+            self.apply_post_edit_workspace_sync(vault_id, outcome)?;
         }
         Ok(serde_json::to_value(resp).map_err(|_| proto_err(ErrorCode::InvalidResponse, ""))?)
     }
@@ -1375,14 +1559,55 @@ impl ScopedBroker {
             &["version", "operation", "token", "receipt", "context"],
         )?;
         let receipt = req_uuid_field(env.obj, "receipt")?;
-        let grant = self.require_active_grant(caller, env.token.as_deref(), false, false)?;
+        let grant = self.require_active_grant(caller, env.token.as_deref(), true, true)?;
         let state = self.inner.state.lock();
         let tok_str = uuid_str(grant.id);
         let rec_str = uuid_str(receipt);
         let row = state.activity.write_receipt(&tok_str, &rec_str)?;
         let Some(row) = row else {
-            return Err(proto_err(ErrorCode::Unavailable, "Write receipt not found.").into());
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
         };
+        if row.generation != grant.generation {
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
+        }
+        let Ok(vault_id) = Uuid::parse_str(&row.vault) else {
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
+        };
+        let Ok(entry_id) = Uuid::parse_str(&row.entry) else {
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
+        };
+        if state.workspace.session(vault_id).is_none() {
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
+        }
+        if state.workspace.credential_revision(vault_id, entry_id).as_deref()
+            != Some(row.revision.as_str())
+        {
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "This write receipt is unavailable for the current token or vault state.",
+            )
+            .into());
+        }
         let mut map = Map::new();
         map.insert("id".to_owned(), Value::String(row.id));
         map.insert("status".to_owned(), Value::String(row.stage.clone()));
@@ -1458,6 +1683,7 @@ impl ScopedBroker {
                     vault_id,
                     entry_id,
                     &act_id,
+                    env.raw,
                     ctx,
                     &env.attribution,
                     secrets_out,
@@ -1480,6 +1706,7 @@ impl ScopedBroker {
             entry_id,
             usage,
             raw_usage,
+            env.raw,
             receipt_id,
             provision_val,
             env.upload_bytes.clone(),
@@ -1497,6 +1724,7 @@ impl ScopedBroker {
         vault_id: Uuid,
         entry_id: Uuid,
         action_id: &str,
+        raw_req: &Value,
         ctx: &BrokerRequestContext,
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
@@ -1516,7 +1744,7 @@ impl ScopedBroker {
             });
             let Some(scope) = matching_scope else {
                 return Err(proto_err(
-                    ErrorCode::Declined,
+                    ErrorCode::Ineligible,
                     "Token does not grant access to that action.",
                 )
                 .into());
@@ -1540,7 +1768,9 @@ impl ScopedBroker {
             }
             let review = state
                 .workspace
-                .requires_review(binding.action.kind.review_operation());
+                .requires_review(binding.action.kind.review_action_key())
+                || (binding.action.kind == ActionType::Results
+                    && state.workspace.requires_review(ReviewActionKey::UseHttps));
             (
                 binding.action.clone(),
                 reg.name.clone(),
@@ -1613,6 +1843,7 @@ impl ScopedBroker {
         let secret = self
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
+        self.check_params_against_secrets(raw_req, secrets_out)?;
         let opaque = binding_action.opaque;
         let cert_pin = (!binding_action.certificate_sha256.is_empty())
             .then(|| binding_action.certificate_sha256.clone());
@@ -1662,9 +1893,7 @@ impl ScopedBroker {
                 let mut spec = CommandSandboxSpec::networked(
                     binding_action.command.clone(),
                     &origin,
-                    NetworkTransportSpec::ProxyCommandNamedPipe {
-                        pipe_endpoint: format!(r"\\.\pipe\keeper-prompt-{}", uuid_str(Uuid::new_v4())),
-                    },
+                    networked_transport_for_origin(&origin),
                     &binding_action.prompt_variable,
                     prompt_contains.clone(),
                     env_map.clone(),
@@ -1695,7 +1924,27 @@ impl ScopedBroker {
                     ActionType::Browser => "browser",
                     _ => unreachable!(),
                 };
-                let json_body = if binding_action.request_json.trim().is_empty() {
+                let browser_spec = if binding_action.kind == ActionType::Browser {
+                    let b = binding_action.browser.ok_or_else(|| {
+                        proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Browser sign-in action is missing browser form settings.",
+                        )
+                    })?;
+                    Some(BrowserSignInSpec {
+                        submit_url: b.submit_url,
+                        form_id: b.form_id,
+                        username_field: b.username_field,
+                        password_field: b.password_field,
+                        success_id: b.success_id,
+                        success_url: (!b.success_url.is_empty()).then_some(b.success_url),
+                    })
+                } else {
+                    None
+                };
+                let json_body = if browser_spec.is_some()
+                    || binding_action.request_json.trim().is_empty()
+                {
                     None
                 } else {
                     serde_json::from_str(&binding_action.request_json).ok()
@@ -1720,7 +1969,7 @@ impl ScopedBroker {
                     .https_action(HttpsActionRequest {
                         usage_type: usage_type.to_owned(),
                         url: binding_action.url,
-                        method: if binding_action.method.is_empty() {
+                        method: if browser_spec.is_some() || binding_action.method.is_empty() {
                             "GET".to_owned()
                         } else {
                             binding_action.method
@@ -1729,6 +1978,7 @@ impl ScopedBroker {
                         query,
                         json_body,
                         form_body: None,
+                        browser: browser_spec,
                         certificate_sha256: cert_pin,
                         pinned_certificates: pinned_certs,
                         timeout_secs: 30,
@@ -1792,6 +2042,7 @@ impl ScopedBroker {
         entry_id: Uuid,
         usage: UsageDescriptor,
         raw_usage: &Value,
+        raw_req: &Value,
         receipt_id: Option<Uuid>,
         provision_val: Option<&Value>,
         upload_bytes: Option<Vec<u8>>,
@@ -1819,44 +2070,30 @@ impl ScopedBroker {
         let requested_cert_pin = usage_cert_pin(&usage).map(str::to_owned);
         let is_write_results = is_write_results_usage(&usage);
 
-        if provision_val.is_some() {
-            let UsageDescriptor::HttpsResults {
-                approve_write_once,
-                ref request,
-                ..
-            } = usage
-            else {
-                return Err(proto_err(
-                    ErrorCode::InvalidRequest,
-                    "provision requires an https_results POST/PUT descriptor.",
-                )
-                .into());
-            };
-            if approve_write_once != Some(true)
-                || !matches!(request.method, Some(HttpMethod::Post | HttpMethod::Put))
-                || receipt_id.is_none()
-            {
-                return Err(proto_err(
+        let parsed_provision: Option<ProvisionAccountPayload> = if let Some(pv) = provision_val {
+            let rec_uuid = receipt_id.ok_or_else(|| {
+                proto_err(
                     ErrorCode::InvalidRequest,
                     "provision requires receipt and a POST/PUT https_results with approve_write_once.",
                 )
-                .into());
-            }
-        } else if is_write_results {
-            if receipt_id.is_none() {
+            })?;
+            Some(parse_provision_payload(
+                pv,
+                vault_id,
+                entry_id,
+                rec_uuid,
+                &usage,
+            )?)
+        } else {
+            if !is_write_results && receipt_id.is_some() {
                 return Err(proto_err(
                     ErrorCode::InvalidRequest,
-                    "Write https_results requests require a receipt UUID.",
+                    "receipt is only accepted on write https_results or account provision calls.",
                 )
                 .into());
             }
-        } else if receipt_id.is_some() {
-            return Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "receipt is only accepted on write https_results or account provision calls.",
-            )
-            .into());
-        }
+            None
+        };
 
         let (
             reg_name,
@@ -1864,7 +2101,7 @@ impl ScopedBroker {
             pinned_certs,
             unpinned_cert_to_prompt,
             expected_cert_pins,
-            requires_review,
+            needs_owner_approval,
         ) = {
             let mut state = self.inner.state.lock();
             if state.workspace.session(vault_id).is_none() {
@@ -1884,7 +2121,7 @@ impl ScopedBroker {
             });
             if !has_any_use_scope {
                 return Err(proto_err(
-                    ErrorCode::Declined,
+                    ErrorCode::Ineligible,
                     "Token does not approve this credential usage.",
                 )
                 .into());
@@ -1899,7 +2136,7 @@ impl ScopedBroker {
                 });
                 if !origin_allowed {
                     return Err(proto_err(
-                        ErrorCode::Declined,
+                        ErrorCode::Ineligible,
                         "Destination origin is outside approved token scope.",
                     )
                     .into());
@@ -1934,6 +2171,66 @@ impl ScopedBroker {
                             "Entry credentials changed since approval.",
                         )
                         .into());
+                    }
+                }
+            }
+
+            // Verify account entry scope, origin, released_entries, https_body permission, and
+            // credential_revision for account provisioning (Linux scoped_broker.py:390-407).
+            if let Some(ref prov) = parsed_provision {
+                let acct_id = prov.account;
+                let origin = usage_origin.as_deref().unwrap_or("");
+                if grant.released_entries.contains(&(vault_id, acct_id)) {
+                    return Err(proto_err(
+                        ErrorCode::Ineligible,
+                        "Account entry has been released from this grant.",
+                    )
+                    .into());
+                }
+                let acct_in_scope = grant.scope.iter().any(|s| {
+                    s.vault == vault_id
+                        && s.entry == Some(acct_id)
+                        && s.uses.contains(&CredentialUse::HttpsBody)
+                        && s.origins.iter().any(|o| o == origin)
+                });
+                if !acct_in_scope {
+                    return Err(proto_err(
+                        ErrorCode::Ineligible,
+                        "Grant does not permit https_body for the target account entry at this origin.",
+                    )
+                    .into());
+                }
+                let acct_rev = state.workspace.credential_revision(vault_id, acct_id);
+                if let Some(ref rev) = acct_rev {
+                    let acct_rev_matches = grant.scope.iter().any(|s| {
+                        s.vault == vault_id
+                            && s.entry == Some(acct_id)
+                            && s.uses.contains(&CredentialUse::HttpsBody)
+                            && s.origins.iter().any(|o| o == origin)
+                            && s.use_revision.as_deref() == Some(rev.as_str())
+                    });
+                    if !acct_rev_matches {
+                        let BrokerState {
+                            workspace,
+                            grants,
+                            activity,
+                        } = &mut *state;
+                        let refreshed = grants.refresh_rotated_credential(
+                            workspace,
+                            activity,
+                            grant.id,
+                            vault_id,
+                            acct_id,
+                            rev,
+                            now_unix_secs(),
+                        )?;
+                        if refreshed.is_none() {
+                            return Err(proto_err(
+                                ErrorCode::CredentialChanged,
+                                "Account entry credentials changed since approval.",
+                            )
+                            .into());
+                        }
                     }
                 }
             }
@@ -1999,27 +2296,48 @@ impl ScopedBroker {
                 }
             }
 
-            let op_name = match &usage {
-                UsageDescriptor::LocalCommand { .. } => "use_local_command",
-                UsageDescriptor::NetworkedCommand { .. } => "use_networked_command",
-                UsageDescriptor::Https { .. } => "use_https",
-                UsageDescriptor::HttpsResults { .. } => {
-                    if is_write_results {
-                        "write_results"
-                    } else {
-                        "read_results"
-                    }
+            let base_review = match &usage {
+                UsageDescriptor::LocalCommand { .. } => {
+                    state.workspace.requires_review(ReviewActionKey::UseLocalCommand)
                 }
-                UsageDescriptor::Browser { .. } => "use_browser",
+                UsageDescriptor::NetworkedCommand { .. } => {
+                    state.workspace.requires_review(ReviewActionKey::UseNetworkedCommand)
+                }
+                UsageDescriptor::Https { .. } => {
+                    state.workspace.requires_review(ReviewActionKey::UseHttps)
+                }
+                UsageDescriptor::HttpsResults { .. } => {
+                    state.workspace.requires_review(ReviewActionKey::ReadResults)
+                        || state.workspace.requires_review(ReviewActionKey::UseHttps)
+                }
+                UsageDescriptor::Browser { .. } => {
+                    state.workspace.requires_review(ReviewActionKey::UseBrowser)
+                }
             };
-            let review = state.workspace.requires_review(op_name);
+            let cert_auto_ok = prompt_cert.is_none();
+            let auto_approved_write = if parsed_provision.is_some() {
+                cert_auto_ok
+                    && !base_review
+                    && state
+                        .workspace
+                        .scoped_auto_approval_enabled(ScopedAutoApprovalKey::ProvisionAccount)
+            } else if is_write_results {
+                cert_auto_ok
+                    && !base_review
+                    && state
+                        .workspace
+                        .scoped_auto_approval_enabled(ScopedAutoApprovalKey::HttpsWriteOnce)
+            } else {
+                false
+            };
+            let needs_approval = base_review || (is_write_results && !auto_approved_write);
             (
                 reg_name,
                 current_rev,
                 cert_pins,
                 prompt_cert,
                 expected_pins,
-                review,
+                needs_approval,
             )
         };
 
@@ -2064,10 +2382,7 @@ impl ScopedBroker {
             });
             let canonical = canonical_json_ascii(&digest_input)?;
             let digest = sha256_hex(canonical.as_bytes());
-            let secondary_entry = provision_val
-                .and_then(|v| v.as_object())
-                .and_then(|p| opt_uuid_field(p, "entry").ok().flatten())
-                .map(uuid_str);
+            let secondary_entry = parsed_provision.as_ref().map(|p| uuid_str(p.account));
             let state = self.inner.state.lock();
             if let Some(ref acct) = secondary_entry {
                 if *acct == eid_str {
@@ -2113,7 +2428,7 @@ impl ScopedBroker {
                     UsageDescriptor::NetworkedCommand { .. } => "Networked command",
                     UsageDescriptor::Https { .. } => "HTTPS request",
                     UsageDescriptor::HttpsResults { .. } => {
-                        if provision_val.is_some() {
+                        if parsed_provision.is_some() {
                             "Provision account"
                         } else {
                             "HTTPS results"
@@ -2132,13 +2447,13 @@ impl ScopedBroker {
             })?
         };
 
-        if requires_review || is_write_results {
+        if needs_owner_approval {
             let res = self
                 .request_owner_approval(
                     ctx,
                     &grant,
                     attribution,
-                    if provision_val.is_some() {
+                    if parsed_provision.is_some() {
                         "Approve account provisioning".to_owned()
                     } else if is_write_results {
                         "Approve write request".to_owned()
@@ -2153,7 +2468,7 @@ impl ScopedBroker {
                         if is_write_results {
                             t.write_once = true;
                         }
-                        if provision_val.is_some() {
+                        if parsed_provision.is_some() {
                             t.provision_account = true;
                         }
                     },
@@ -2192,8 +2507,9 @@ impl ScopedBroker {
         let secret = self
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
+        self.check_params_against_secrets(raw_req, secrets_out)?;
 
-        if let Some(prov_val) = provision_val {
+        if let Some(prov) = parsed_provision {
             let rec_str = claimed_receipt.expect("checked above");
             return self
                 .execute_account_provision(
@@ -2202,7 +2518,9 @@ impl ScopedBroker {
                     requested_cert_pin,
                     active_pins,
                     raw_usage,
-                    prov_val,
+                    raw_req,
+                    provision_val.expect("checked above"),
+                    prov,
                     secret,
                     event_id,
                     &tok_str,
@@ -2250,9 +2568,7 @@ impl ScopedBroker {
                 let spec = CommandSandboxSpec::networked(
                     command.clone(),
                     &origin,
-                    NetworkTransportSpec::ProxyCommandNamedPipe {
-                        pipe_endpoint: format!(r"\\.\pipe\keeper-prompt-{}", uuid_str(Uuid::new_v4())),
-                    },
+                    networked_transport_for_origin(&origin),
                     &prompt_variable,
                     prompt_contains.clone(),
                     environment.clone(),
@@ -2304,6 +2620,7 @@ impl ScopedBroker {
                         query,
                         json_body: json,
                         form_body: None,
+                        browser: None,
                         certificate_sha256,
                         pinned_certificates: active_pins,
                         timeout_secs: 30,
@@ -2312,7 +2629,15 @@ impl ScopedBroker {
                     .await;
                 self.finish_https_action_audit(event_id, resp, secrets_out)
             }
-            UsageDescriptor::Browser { url, .. } => {
+            UsageDescriptor::Browser {
+                url,
+                submit_url,
+                form_id,
+                username_field,
+                password_field,
+                success_id,
+                success_url,
+            } => {
                 {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
@@ -2323,11 +2648,19 @@ impl ScopedBroker {
                     .https_action(HttpsActionRequest {
                         usage_type: "browser".to_owned(),
                         url,
-                        method: "POST".to_owned(),
+                        method: "GET".to_owned(),
                         headers: BTreeMap::new(),
                         query: BTreeMap::new(),
-                        json_body: Some(raw_usage.clone()),
+                        json_body: None,
                         form_body: None,
+                        browser: Some(BrowserSignInSpec {
+                            submit_url,
+                            form_id,
+                            username_field,
+                            password_field,
+                            success_id,
+                            success_url,
+                        }),
                         certificate_sha256: None,
                         pinned_certificates: active_pins,
                         timeout_secs: 30,
@@ -2377,15 +2710,16 @@ impl ScopedBroker {
                                 .payload
                                 .get("captured_id")
                                 .or_else(|| r.payload.get("captured_value"));
+                            let is_ack = r
+                                .payload
+                                .get("acknowledged")
+                                .and_then(Value::as_bool)
+                                == Some(true);
                             let _ = state.activity.advance_write(
                                 &tok_str,
                                 rec_str,
                                 "dispatching",
-                                if is_write_results {
-                                    "acknowledged"
-                                } else {
-                                    "succeeded"
-                                },
+                                if is_ack { "acknowledged" } else { "succeeded" },
                                 Some(r.status as i64),
                                 captured_val,
                             );
@@ -2397,6 +2731,16 @@ impl ScopedBroker {
                                 "dispatching",
                                 "failed",
                                 Some(r.status as i64),
+                                None,
+                            );
+                        }
+                        Err(TransportError::HttpStatus { status, .. }) => {
+                            let _ = state.activity.advance_write(
+                                &tok_str,
+                                rec_str,
+                                "dispatching",
+                                "failed",
+                                Some(*status as i64),
                                 None,
                             );
                         }
@@ -2425,17 +2769,22 @@ impl ScopedBroker {
         certificate_sha256: Option<String>,
         pinned_certificates: Vec<(String, String)>,
         raw_usage: &Value,
+        raw_req: &Value,
         provision_val: &Value,
+        parsed: ProvisionAccountPayload,
         secret: SecretMaterial,
         event_id: i64,
         tok_str: &str,
         rec_str: &str,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        let prov_obj = provision_val
-            .as_object()
-            .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "provision must be an object."))?;
-        let acct_entry_id = req_uuid_field(prov_obj, "entry")?;
+        let acct_entry_id = parsed.account;
+        // Linux-parity non-destructive semantics: read the EXISTING account entry's stored
+        // username/password; NEVER overwrite the vault entry with a random password.
+        let account_secret = self
+            .load_secret_material(vault_id, acct_entry_id, false, secrets_out)
+            .await?;
+        self.check_params_against_secrets(raw_req, secrets_out)?;
 
         {
             let state = self.inner.state.lock();
@@ -2460,84 +2809,96 @@ impl ScopedBroker {
                 descriptor: raw_usage.clone(),
                 provision: provision_val.clone(),
                 secret,
+                account_secret: Some(account_secret),
             })
             .await;
 
+        let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match resp {
             Ok(outcome) => {
-                secrets_out.push(outcome.generated_password.clone());
-                let spec = VaultEditSpec::ReplacePassword {
-                    entry_id: acct_entry_id,
-                    password: Some(SecretText::new(outcome.generated_password.as_str())),
-                    generate_password: false,
-                };
-                let edit_outcome =
-                    match self.inner.vault.apply_edit(vault_id, Uuid::new_v4(), &spec).await {
-                        Ok(o) => o,
-                        Err(err) => {
-                            let err_detail = err.to_string();
-                            let state = self.inner.state.lock();
-                            let _ = state.activity.advance_write(
-                                tok_str,
-                                rec_str,
-                                "dispatching",
-                                "uncertain",
-                                None,
-                                None,
-                            );
-                            let _ = state.activity.finish(
-                                event_id,
-                                FinishActivity {
-                                    outcome: "Failed",
-                                    detail: Some(&err_detail),
-                                    ..Default::default()
-                                },
-                            );
-                            return Err(err.into());
-                        }
-                    };
-                let synth_edit = EditRequest {
-                    id: Uuid::new_v4(),
-                    operation: EditOperation::ReplacePassword,
-                    vault: vault_id,
-                    entry: Some(acct_entry_id),
-                    group: None,
-                    parent: None,
-                    fields: BTreeMap::new(),
-                    password_source: None,
-                };
-                self.apply_post_edit_workspace_sync(vault_id, &synth_edit, edit_outcome)?;
+                if !outcome.generated_password.is_empty() {
+                    secrets_out.push(outcome.generated_password.clone());
+                }
                 let status_code = outcome
                     .payload
                     .get("http_status")
                     .and_then(Value::as_u64)
                     .unwrap_or(200) as i64;
+                let is_ack = outcome
+                    .payload
+                    .get("acknowledged")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                let stage = if is_ack { "acknowledged" } else { "succeeded" };
                 {
                     let state = self.inner.state.lock();
                     state.activity.advance_write(
                         tok_str,
                         rec_str,
                         "dispatching",
-                        "succeeded",
+                        stage,
                         Some(status_code),
                         None,
                     )?;
                     state.activity.finish(
                         event_id,
                         FinishActivity {
-                            outcome: "Succeeded",
+                            outcome: if is_ack { "Acknowledged" } else { "Succeeded" },
                             status: Some(status_code),
                             ..Default::default()
                         },
                     )?;
                 }
+                let mut result_obj = match outcome.payload {
+                    Value::Object(map) => map,
+                    _ => Map::new(),
+                };
+                result_obj
+                    .entry("outcome".to_owned())
+                    .or_insert_with(|| Value::String(stage.to_owned()));
+                result_obj
+                    .entry("http_status".to_owned())
+                    .or_insert_with(|| Value::Number(status_code.into()));
+                if !is_ack {
+                    result_obj
+                        .entry("data".to_owned())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                }
+                Ok(Value::Object(result_obj))
+            }
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                {
+                    let state = self.inner.state.lock();
+                    let _ = state.activity.advance_write(
+                        tok_str,
+                        rec_str,
+                        "dispatching",
+                        "failed",
+                        Some(status as i64),
+                        None,
+                    );
+                    let _ = state.activity.finish(
+                        event_id,
+                        FinishActivity {
+                            outcome: "Failed",
+                            status: Some(status as i64),
+                            detail: Some(&clean),
+                            ..Default::default()
+                        },
+                    );
+                }
                 Ok(json!({
-                    "outcome": "succeeded",
-                    "http_status": status_code,
+                    "outcome": "failed",
+                    "http_status": status,
+                    "error_detail": clean,
                 }))
             }
             Err(err) => {
-                let err_detail = err.to_string();
+                let clean = scrub_detail(&err.to_string(), &borrowed);
                 let state = self.inner.state.lock();
                 let _ = state.activity.advance_write(
                     tok_str,
@@ -2551,7 +2912,7 @@ impl ScopedBroker {
                     event_id,
                     FinishActivity {
                         outcome: "Uncertain",
-                        detail: Some(&err_detail),
+                        detail: Some(&clean),
                         ..Default::default()
                     },
                 );
@@ -2601,14 +2962,21 @@ impl ScopedBroker {
                 if !seed.is_empty() {
                     secrets_out.push(seed.clone());
                 }
-                let settings_str = settings.as_ref().and_then(|s| serde_json::to_string(s).ok());
-                if let Ok((code, _)) = entry_totp(
-                    Some(seed.as_str()),
-                    None,
-                    Some(seed.as_str()),
-                    settings_str.as_deref(),
-                    None,
-                ) {
+                let totp_res = if seed.trim().to_ascii_lowercase().starts_with("otpauth://") {
+                    entry_totp(Some(seed.as_str()), None, None, None, None)
+                } else {
+                    let raw_settings = settings
+                        .as_ref()
+                        .map(|s| format!("{};{}", s.period, s.digits));
+                    entry_totp(
+                        None,
+                        None,
+                        Some(seed.as_str()),
+                        raw_settings.as_deref(),
+                        None,
+                    )
+                };
+                if let Ok((code, _)) = totp_res {
                     secrets_out.push(code.clone());
                     totp_code = Some(code);
                 }
@@ -2657,7 +3025,7 @@ impl ScopedBroker {
     }
 
     /// Submits an [`Approval`] ticket on [`ApprovalQueue::wait_async`] and maps outcomes to
-    /// [`ProtocolError`] (`Declined`, `WaitElapsed`, `Revoked`).
+    /// [`ProtocolError`] (`Declined`, `Expired`, `Revoked`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn request_owner_approval(
         &self,
@@ -2681,14 +3049,36 @@ impl ScopedBroker {
         ticket.os_sid = ctx.caller.os_sid.clone();
         ticket.identity = grant.identity.clone();
         ticket.project = grant.project.clone();
-        ticket.requested = grant.requested;
+        ticket.requested = now_unix_secs();
         configure(&mut ticket);
 
+        let is_workflow_enrollment = ticket.workflow_enrollment;
         let live = Arc::clone(&ctx.live);
+        let inner = Arc::clone(&self.inner);
+        let grant_id = grant.id;
+        let grant_gen = grant.generation;
+        let grant_rev_gen = grant.revocation_generation;
         let outcome = self
             .inner
             .approvals
-            .wait_async(ticket, move || (live)())
+            .wait_async(ticket, move || {
+                if !(live)() {
+                    return false;
+                }
+                let state = inner.state.lock();
+                if state.workspace.paused {
+                    return false;
+                }
+                if is_workflow_enrollment {
+                    return true;
+                }
+                let Some(current) = state.grants.get(grant_id) else {
+                    return false;
+                };
+                GrantStore::is_active(Some(current), now_unix_secs())
+                    && current.generation == grant_gen
+                    && current.revocation_generation == grant_rev_gen
+            })
             .await?;
 
         match outcome {
@@ -2699,7 +3089,7 @@ impl ScopedBroker {
             )
             .into()),
             ApprovalOutcome::Expired => Err(proto_err(
-                ErrorCode::WaitElapsed,
+                ErrorCode::Expired,
                 "Owner approval request timed out.",
             )
             .into()),
@@ -2790,6 +3180,26 @@ impl ScopedBroker {
                     "http_status": resp.status,
                 }))
             }
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        status: Some(status as i64),
+                        detail: Some(&clean),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(json!({
+                    "outcome": "failed",
+                    "http_status": status,
+                    "error_detail": clean,
+                }))
+            }
             Err(err) => {
                 let clean = scrub_detail(&err.to_string(), &borrowed);
                 let outcome = match err {
@@ -2878,6 +3288,26 @@ impl ScopedBroker {
                     "http_status": resp.status,
                 }))
             }
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        status: Some(status as i64),
+                        detail: Some(&clean),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(json!({
+                    "outcome": "failed",
+                    "http_status": status,
+                    "error_detail": clean,
+                }))
+            }
             Err(err) => {
                 let clean = scrub_detail(&err.to_string(), &borrowed);
                 let outcome = match err {
@@ -2903,12 +3333,120 @@ impl ScopedBroker {
 
 /// Validated inbound broker envelope before operation dispatch.
 pub(crate) struct ParsedEnvelope<'a> {
+    pub raw: &'a Value,
     pub obj: &'a Map<String, Value>,
     pub operation: &'a str,
     pub token: Option<String>,
     pub attribution: Attribution,
     pub upload_bytes: Option<Vec<u8>>,
-    pub secrets: Vec<Zeroizing<String>>,
+}
+
+/// Pre-commit gate invoked after KDBX staging succeeds and before atomic commit:
+/// 1. Rotates entry credential revision if password or username is changing (including clearing
+///    username to `""`) and refreshes grants for generated rotations.
+/// 2. Transitions `edit_requests.status` from `"applying"` to `"dispatched"`.
+fn pre_commit_invalidate_and_dispatch(
+    workspace: &mut Workspace,
+    grants: &mut GrantStore,
+    activity: &ActivityStore,
+    req: &EditRequest,
+    old_username: &str,
+    now: f64,
+    mark_dispatched: &mut (dyn FnMut() -> keeper_policy::PolicyResult<()> + Send),
+) -> keeper_policy::PolicyResult<()> {
+    if let Some(entry_id) = req.entry {
+        let password_changed = req.operation == EditOperation::ReplacePassword;
+        let username_field = req.fields.get("username").map(String::as_str);
+        let username_changed = username_field.is_some_and(|u| u != old_username);
+        if password_changed || username_changed {
+            let new_username = username_field.unwrap_or(old_username);
+            let generated = req.password_source == Some(PasswordSource::Generate);
+            workspace.registry.invalidate_entry_credentials(
+                req.vault,
+                entry_id,
+                old_username,
+                new_username,
+                password_changed,
+                generated,
+            )?;
+            if let Some(rev) = workspace.credential_revision(req.vault, entry_id) {
+                let grant_ids: Vec<Uuid> = grants.records().keys().copied().collect();
+                for gid in grant_ids {
+                    let _ = grants.refresh_rotated_credential(
+                        workspace, activity, gid, req.vault, entry_id, &rev, now,
+                    );
+                }
+            }
+        }
+    }
+    mark_dispatched()
+}
+
+/// Selects the appropriate sandbox network relay transport for `origin` (`Socks5HttpsProxy` for
+/// `https://` destinations like `git.exe`/`curl.exe`, `ProxyCommandNamedPipe` for `tcp://`).
+fn networked_transport_for_origin(origin: &str) -> NetworkTransportSpec {
+    if origin.starts_with("https://") {
+        NetworkTransportSpec::Socks5HttpsProxy {
+            relay_port: 1,
+            socks_username: format!("keeper-{}", uuid_str(Uuid::new_v4())),
+        }
+    } else {
+        NetworkTransportSpec::ProxyCommandNamedPipe {
+            pipe_endpoint: format!(r"\\.\pipe\keeper-prompt-{}", uuid_str(Uuid::new_v4())),
+        }
+    }
+}
+
+/// Parses and validates an inbound `use_password` `provision` block against `ProvisionAccountPayload`.
+fn parse_provision_payload(
+    provision_val: &Value,
+    vault: Uuid,
+    entry: Uuid,
+    receipt: Uuid,
+    usage: &UsageDescriptor,
+) -> BrokerResult<ProvisionAccountPayload> {
+    let prov_obj = provision_val.as_object().ok_or_else(|| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            "Provide an account entry and destination body fields.",
+        )
+    })?;
+    reject_unknown_keys(prov_obj, &["entry", "body_type", "fields"])?;
+    let account = req_uuid_field(prov_obj, "entry")?;
+    let body_type: BodyEncoding = serde_json::from_value(
+        prov_obj
+            .get("body_type")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|_| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            "provision.body_type must be 'json' or 'form'.",
+        )
+    })?;
+    let fields: ProvisionAccountFields = serde_json::from_value(
+        prov_obj.get("fields").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|_| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            "Bind the account password and optional username to named fields.",
+        )
+    })?;
+    let payload = ProvisionAccountPayload {
+        vault,
+        entry,
+        account,
+        receipt,
+        workflow: usage.clone(),
+        body_type,
+        fields,
+    };
+    payload
+        .validate()
+        .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+    Ok(payload)
 }
 
 /// Converts a [`keeper_vault::OwnerSnapshot`] into a [`keeper_policy::UnlockedVaultSnapshot`].

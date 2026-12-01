@@ -764,7 +764,7 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
             ssh_host_keys: Vec::new(),
         });
     }
-    let err = GrantStore::merge_add_items(&big_scope, &[item_1.clone()]).unwrap_err();
+    let err = GrantStore::merge_add_items(&big_scope, std::slice::from_ref(&item_1)).unwrap_err();
     assert!(err.to_string().contains("32"));
 
     // Shrinking via mode: "replace" bumps revocation_generation.
@@ -895,7 +895,7 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
         &ws,
         &AutoApprovalTarget::PermissionChange {
             token_id: grant_id,
-            items: &[item_1.clone()],
+            items: std::slice::from_ref(&item_1),
             mode: ChangeMode::Replace,
         },
         now + 17.0

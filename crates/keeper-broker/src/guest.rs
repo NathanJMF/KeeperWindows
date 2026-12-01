@@ -2,12 +2,16 @@
 //! per-token/global active job tracking, reuse permits, SQLite write receipt coordination, and
 //! secret-scrubbed status polling.
 
+use keeper_core::contracts::GuestWorkflowDescriptor;
 use keeper_core::json_guard::canonical_json_ascii;
 use keeper_core::origin::Destination;
-use keeper_core::protocol::{CONSOLE_SECONDS, ErrorCode, MAX_GUEST_REUSE_MINUTES, MAX_GUEST_TEXT};
-use keeper_core::usage::{CredentialUse, HttpMethod, UsageDescriptor};
-use keeper_policy::{Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore, now_unix_secs};
-use keeper_transports::contract::{HttpsResultRequest, SecretMaterial};
+use keeper_core::protocol::{CONSOLE_SECONDS, ErrorCode, MAX_GUEST_REUSE_MINUTES};
+use keeper_core::usage::{CaptureValue, CredentialUse};
+use keeper_policy::{
+    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
+    GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
+};
+use keeper_transports::contract::{HttpsResultRequest, SecretMaterial, TransportError};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -38,7 +42,7 @@ const MAX_GUEST_PERMITS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GuestPermitKey {
     token_id: Uuid,
-    generation: u64,
+    revocation_generation: u64,
     uid: i64,
     os_sid: Option<String>,
     vault_id: Uuid,
@@ -64,10 +68,8 @@ struct TrackedGuestJob {
     origin: String,
     certificate_sha256: Option<String>,
     pinned_certificates: Vec<(String, String)>,
-    descriptor: Value,
-    outcome: String,
-    http_status: Option<u16>,
-    data: Option<Value>,
+    workflow: GuestWorkflowDescriptor,
+    remote_job_id: CaptureValue,
     expires_at: Instant,
     released: bool,
 }
@@ -130,7 +132,6 @@ impl GuestAccess {
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         let env = self.scoped.parse_and_check_request(req_val, ctx).await?;
-        secrets_out.extend(env.secrets.clone());
 
         let _ = self.scoped.charge_rate_limit(
             &ctx.caller,
@@ -168,13 +169,6 @@ impl GuestAccess {
                 let entry_id = req_uuid_field(env.obj, "entry")?;
                 let receipt_id = req_uuid_field(env.obj, "receipt")?;
                 let command = req_nonempty_str(env.obj, "command")?.to_owned();
-                if command.len() > MAX_GUEST_TEXT || command.chars().any(|c| c == '\0' || c.is_control()) {
-                    return Err(proto_err(
-                        ErrorCode::InvalidRequest,
-                        "Invalid guest command text.",
-                    )
-                    .into());
-                }
                 let has_reuse = env.obj.contains_key("reuse_minutes");
                 let reuse_minutes = match opt_u64_field(env.obj, "reuse_minutes")? {
                     Some(m) if m <= MAX_GUEST_REUSE_MINUTES => Some(m),
@@ -196,8 +190,14 @@ impl GuestAccess {
                     entry_id,
                     receipt_id,
                     workflow_val,
+                    req_val,
                     command,
-                    if has_reuse { Some(reuse_minutes.unwrap_or(0)) } else { None },
+                    if has_reuse {
+                        Some(reuse_minutes.unwrap_or(0))
+                    } else {
+                        None
+                    },
+                    false,
                     ctx,
                     &env.attribution,
                     secrets_out,
@@ -211,7 +211,7 @@ impl GuestAccess {
                 )?;
                 let grant =
                     self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, false)?;
+                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
                 let receipt_id = req_uuid_field(env.obj, "receipt")?;
                 self.guest_status(&grant, &ctx.caller, receipt_id, secrets_out)
                     .await
@@ -244,41 +244,35 @@ impl GuestAccess {
         entry_id: Uuid,
         receipt_id: Uuid,
         workflow_val: Value,
+        raw_req: &Value,
         command: String,
         reuse_minutes: Option<u64>,
+        approved_step: bool,
         ctx: &BrokerRequestContext,
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        let usage: UsageDescriptor = serde_json::from_value(workflow_val.clone()).map_err(|e| {
-            proto_err(
-                ErrorCode::InvalidRequest,
-                format!("Invalid guest workflow descriptor: {e}"),
-            )
-        })?;
-        usage.validate()?;
-        let UsageDescriptor::HttpsResults {
-            ref origin,
-            ref certificate_sha256,
-            ref request,
-            ..
-        } = usage
-        else {
-            return Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "guest_run workflow must be an https_results descriptor.",
-            )
-            .into());
-        };
-        if !matches!(request.method, None | Some(HttpMethod::Post | HttpMethod::Put)) {
-            return Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "guest_run workflow must use POST or PUT.",
-            )
-            .into());
-        }
-        let origin_url = Destination::parse_https_origin(origin)?.url();
-        let requested_pin = certificate_sha256.clone();
+        let parsed: GuestWorkflowDescriptor =
+            serde_json::from_value(workflow_val.clone()).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid guest workflow descriptor: {e}"),
+                )
+            })?;
+        let validated = parsed
+            .validate()
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        validated
+            .validate_command(&command)
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        let submit_usage = validated
+            .build_submit_usage(&command)
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        submit_usage.validate()?;
+        let submit_desc_val = serde_json::to_value(&submit_usage)
+            .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid guest submit descriptor."))?;
+        let origin_url = Destination::parse_https_origin(&validated.origin)?.url();
+        let requested_pin = validated.certificate_sha256.clone();
 
         // Enforce active capacity bounds before claiming receipt/secrets.
         {
@@ -306,8 +300,16 @@ impl GuestAccess {
         }
 
         // Check scope authorization, credential revision, and TLS pin state.
-        let needs_https_body = usage_requests_https_body(&usage, false);
-        let (reg_name, current_rev, mut pinned_certs, prompt_cert, expected_pins, guest_auto) = {
+        let needs_https_body = usage_requests_https_body(&submit_usage, false);
+        let (
+            reg_name,
+            current_rev,
+            mut pinned_certs,
+            prompt_cert,
+            expected_pins,
+            guest_reuse_enabled,
+            guest_first_auto,
+        ) = {
             let mut st = self.scoped.lock_state();
             if st.workspace.session(vault_id).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
@@ -327,7 +329,7 @@ impl GuestAccess {
             });
             if !allowed {
                 return Err(proto_err(
-                    ErrorCode::Declined,
+                    ErrorCode::Ineligible,
                     "Token does not approve guest https_results access for this entry/origin.",
                 )
                 .into());
@@ -384,7 +386,7 @@ impl GuestAccess {
                         fp,
                     );
                     expected = auto_pins;
-                    if auto_ok {
+                    if auto_ok || approved_step {
                         st.grants.trust_result_certificate(
                             grant.id,
                             grant.generation,
@@ -405,9 +407,25 @@ impl GuestAccess {
                 }
             }
 
-            let guest_auto = st.workspace.guest_auto_approval_enabled("guest_run")
-                && !st.workspace.requires_review("guest_run");
-            (reg_name, rev, pins_vec, need_cert_prompt, expected, guest_auto)
+            let reuse_enabled = st
+                .workspace
+                .guest_auto_approval_enabled(GuestAutoApprovalKey::GuestRun);
+            let first_auto = reuse_enabled
+                && need_cert_prompt.is_none()
+                && !st.workspace.requires_review(ReviewActionKey::UseHttps)
+                && !st.workspace.requires_review(ReviewActionKey::ReadResults)
+                && st
+                    .workspace
+                    .scoped_auto_approval_enabled(ScopedAutoApprovalKey::GuestFirstUse);
+            (
+                reg_name,
+                rev,
+                pins_vec,
+                need_cert_prompt,
+                expected,
+                reuse_enabled,
+                first_auto,
+            )
         };
 
         if let Some(fp) = prompt_cert {
@@ -487,28 +505,34 @@ impl GuestAccess {
             })?
         };
 
-        // Check cached reuse permit or prompt owner.
+        // Check cached reuse permit (bound to revocation_generation) or prompt owner.
         let permit_key = GuestPermitKey {
             token_id: grant.id,
-            generation: grant.generation,
+            revocation_generation: grant.revocation_generation,
             uid: ctx.caller.uid,
             os_sid: ctx.caller.os_sid.clone(),
             vault_id,
             entry_id,
             origin: origin_url.clone(),
         };
-        let mut reuse_expires_in: Option<i64> = {
+        let mut reuse_expires_in: Option<i64> = if guest_reuse_enabled {
             let mut gs = self.state.lock();
             gs.prune();
             let now = gs.now();
             gs.permits.get(&permit_key).map(|p| {
                 ((p.expires_at + p.clock_offset).saturating_duration_since(now)).as_secs() as i64
             })
+        } else {
+            None
         };
 
-        let needs_prompt = !guest_auto && reuse_expires_in.is_none();
+        let needs_prompt = !approved_step && !guest_first_auto && reuse_expires_in.is_none();
         if needs_prompt {
-            let req_mins = reuse_minutes.unwrap_or(0) as u32;
+            let req_mins = if guest_reuse_enabled {
+                reuse_minutes.unwrap_or(0) as u32
+            } else {
+                0
+            };
             let approval_res = self
                 .scoped
                 .request_owner_approval(
@@ -546,22 +570,24 @@ impl GuestAccess {
                 );
                 return Err(err);
             }
-            if let Some(mins) = reuse_minutes {
-                let ttl_secs = (mins * 60) as i64;
-                let mut gs = self.state.lock();
-                if mins > 0 && gs.permits.len() < MAX_GUEST_PERMITS {
-                    let now = gs.now();
-                    gs.permits.insert(
-                        permit_key,
-                        GuestPermit {
-                            expires_at: now + Duration::from_secs(mins * 60),
-                            clock_offset: Duration::ZERO,
-                        },
-                    );
+            if guest_reuse_enabled {
+                if let Some(mins) = reuse_minutes {
+                    let ttl_secs = (mins * 60) as i64;
+                    let mut gs = self.state.lock();
+                    if mins > 0 && gs.permits.len() < MAX_GUEST_PERMITS {
+                        let now = gs.now();
+                        gs.permits.insert(
+                            permit_key,
+                            GuestPermit {
+                                expires_at: now + Duration::from_secs(mins * 60),
+                                clock_offset: Duration::ZERO,
+                            },
+                        );
+                    }
+                    reuse_expires_in = Some(ttl_secs);
                 }
-                reuse_expires_in = Some(ttl_secs);
             }
-        } else if reuse_minutes.is_some() && reuse_expires_in.is_none() {
+        } else if guest_reuse_enabled && reuse_minutes.is_some() && reuse_expires_in.is_none() {
             reuse_expires_in = Some((reuse_minutes.unwrap_or(0) * 60) as i64);
         }
 
@@ -583,12 +609,7 @@ impl GuestAccess {
             .scoped
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
-
-        let mut dispatch_desc = workflow_val;
-        if let Some(obj) = dispatch_desc.as_object_mut() {
-            obj.insert("command".to_owned(), Value::String(command));
-            obj.insert("receipt".to_owned(), Value::String(rec_str.clone()));
-        }
+        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
 
         let resp = self
             .scoped
@@ -597,7 +618,7 @@ impl GuestAccess {
                 origin: origin_url.clone(),
                 certificate_sha256: requested_pin.clone(),
                 pinned_certificates: pinned_certs.clone(),
-                descriptor: dispatch_desc.clone(),
+                descriptor: submit_desc_val,
                 upload: None,
                 session_cache_key: Some(tok_str.clone()),
                 secret,
@@ -607,30 +628,27 @@ impl GuestAccess {
         let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match resp {
             Ok(res) if (200..300).contains(&res.status) => {
-                let wire_outcome = if res.payload.get("acknowledged").and_then(Value::as_bool) == Some(true) {
-                    "acknowledged"
-                } else {
-                    "succeeded"
+                let remote_job_id = extract_guest_job_id(&res.payload)?;
+                GuestWorkflowDescriptor::validate_job_id(&remote_job_id)
+                    .map_err(|e| proto_err(ErrorCode::InvalidResponse, e.to_string()))?;
+                let cap_json = match &remote_job_id {
+                    CaptureValue::Int(n) => Value::Number((*n).into()),
+                    CaptureValue::Text(s) => Value::String(s.clone()),
                 };
-                let data = res.payload.get("data").cloned();
                 {
                     let st = self.scoped.lock_state();
                     st.activity.advance_write(
                         &tok_str,
                         &rec_str,
                         "dispatching",
-                        wire_outcome,
+                        "succeeded",
                         Some(res.status as i64),
-                        res.payload.get("captured_id"),
+                        Some(&cap_json),
                     )?;
                     st.activity.finish(
                         event_id,
                         FinishActivity {
-                            outcome: if wire_outcome == "acknowledged" {
-                                "Acknowledged"
-                            } else {
-                                "Succeeded"
-                            },
+                            outcome: "Succeeded",
                             status: Some(res.status as i64),
                             ..Default::default()
                         },
@@ -652,10 +670,8 @@ impl GuestAccess {
                             origin: origin_url,
                             certificate_sha256: requested_pin,
                             pinned_certificates: pinned_certs,
-                            descriptor: dispatch_desc,
-                            outcome: wire_outcome.to_owned(),
-                            http_status: Some(res.status),
-                            data,
+                            workflow: validated,
+                            remote_job_id,
                             expires_at: now + Duration::from_secs(GUEST_JOB_SECONDS),
                             released: false,
                         },
@@ -663,7 +679,7 @@ impl GuestAccess {
                 }
                 let mut map = Map::new();
                 map.insert("id".to_owned(), Value::String(rec_str));
-                map.insert("outcome".to_owned(), Value::String(wire_outcome.to_owned()));
+                map.insert("outcome".to_owned(), Value::String("succeeded".to_owned()));
                 map.insert("http_status".to_owned(), Value::Number(res.status.into()));
                 if reuse_minutes.is_some() {
                     map.insert(
@@ -703,6 +719,42 @@ impl GuestAccess {
                 }
                 Ok(Value::Object(map))
             }
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                let st = self.scoped.lock_state();
+                let _ = st.activity.advance_write(
+                    &tok_str,
+                    &rec_str,
+                    "dispatching",
+                    "failed",
+                    Some(status as i64),
+                    None,
+                );
+                st.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        status: Some(status as i64),
+                        detail: Some(&clean),
+                        ..Default::default()
+                    },
+                )?;
+                let mut map = Map::new();
+                map.insert("id".to_owned(), Value::String(rec_str));
+                map.insert("outcome".to_owned(), Value::String("failed".to_owned()));
+                map.insert("http_status".to_owned(), Value::Number(status.into()));
+                map.insert("error_detail".to_owned(), Value::String(clean));
+                if reuse_minutes.is_some() {
+                    map.insert(
+                        "reuse_expires_in".to_owned(),
+                        Value::Number(reuse_expires_in.unwrap_or(0).into()),
+                    );
+                }
+                Ok(Value::Object(map))
+            }
             Err(err) => {
                 let clean = scrub_detail(&err.to_string(), &borrowed);
                 let st = self.scoped.lock_state();
@@ -725,6 +777,7 @@ impl GuestAccess {
                 let mut map = Map::new();
                 map.insert("id".to_owned(), Value::String(rec_str));
                 map.insert("outcome".to_owned(), Value::String("uncertain".to_owned()));
+                map.insert("error_detail".to_owned(), Value::String(clean));
                 if reuse_minutes.is_some() {
                     map.insert(
                         "reuse_expires_in".to_owned(),
@@ -762,33 +815,25 @@ impl GuestAccess {
         {
             return Err(proto_err(ErrorCode::Revoked, "Guest job access was revoked.").into());
         }
+        {
+            let st = self.scoped.lock_state();
+            if st.workspace.session(job.vault_id).is_none() {
+                return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
+            }
+        }
 
-        // If already terminal with cached data, return directly; if acknowledged/pending, poll transport.
-        if job.outcome == "succeeded" {
-            return Ok(json!({
-                "id": uuid_str(job.receipt_id),
-                "outcome": "succeeded",
-                "http_status": job.http_status.unwrap_or(200),
-                "data": job.data.unwrap_or_else(|| Value::Array(Vec::new())),
-            }));
-        }
-        if job.outcome == "failed" {
-            return Ok(json!({
-                "id": uuid_str(job.receipt_id),
-                "outcome": "failed",
-                "http_status": job.http_status.unwrap_or(500),
-            }));
-        }
+        // Always execute live poll.request with job_query bound to the captured remote_job_id.
+        let poll_usage = job
+            .workflow
+            .build_poll_usage(&job.remote_job_id)
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        let poll_desc_val = serde_json::to_value(&poll_usage)
+            .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid guest poll descriptor."))?;
 
         let secret = self
             .scoped
             .load_secret_material(job.vault_id, job.entry_id, false, secrets_out)
             .await?;
-        let mut status_desc = job.descriptor.clone();
-        if let Some(obj) = status_desc.as_object_mut() {
-            obj.insert("status_poll".to_owned(), Value::Bool(true));
-            obj.insert("receipt".to_owned(), Value::String(uuid_str(job.receipt_id)));
-        }
         let resp = self
             .scoped
             .transport_backend()
@@ -796,37 +841,46 @@ impl GuestAccess {
                 origin: job.origin.clone(),
                 certificate_sha256: job.certificate_sha256.clone(),
                 pinned_certificates: job.pinned_certificates.clone(),
-                descriptor: status_desc,
+                descriptor: poll_desc_val,
                 upload: None,
                 session_cache_key: Some(uuid_str(grant.id)),
                 secret,
             })
-            .await?;
+            .await;
 
-        if (200..300).contains(&resp.status) {
-            let rows = resp
-                .payload
-                .get("data")
-                .cloned()
-                .unwrap_or_else(|| Value::Array(Vec::new()));
-            let mut gs = self.state.lock();
-            if let Some(tracked) = gs.jobs.get_mut(&receipt_id) {
-                tracked.outcome = "succeeded".to_owned();
-                tracked.http_status = Some(resp.status);
-                tracked.data = Some(rows.clone());
+        let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
+        match resp {
+            Ok(res) if (200..300).contains(&res.status) => {
+                let rows = res
+                    .payload
+                    .get("data")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                Ok(json!({
+                    "id": uuid_str(job.receipt_id),
+                    "outcome": "succeeded",
+                    "http_status": res.status,
+                    "data": rows,
+                }))
             }
-            Ok(json!({
-                "id": uuid_str(receipt_id),
-                "outcome": "succeeded",
-                "http_status": resp.status,
-                "data": rows,
-            }))
-        } else {
-            Ok(json!({
-                "id": uuid_str(receipt_id),
+            Ok(res) => Ok(json!({
+                "id": uuid_str(job.receipt_id),
                 "outcome": "failed",
-                "http_status": resp.status,
-            }))
+                "http_status": res.status,
+            })),
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                Ok(json!({
+                    "id": uuid_str(job.receipt_id),
+                    "outcome": "failed",
+                    "http_status": status,
+                    "error_detail": clean,
+                }))
+            }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -858,5 +912,39 @@ impl GuestAccess {
             "id": uuid_str(receipt_id),
             "outcome": "released",
         }))
+    }
+}
+
+/// Extracts the remote guest job identifier (`CaptureValue`) from a submit response's projected
+/// `data` rows (`[{ "job_id": <val> }]`) or top-level `captured_id` / `job_id`.
+fn extract_guest_job_id(payload: &Value) -> BrokerResult<CaptureValue> {
+    let raw = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|row| {
+            row.get("job_id")
+                .or_else(|| row.get("pid"))
+                .or_else(|| row.get("id"))
+        })
+        .or_else(|| payload.get("captured_id"))
+        .or_else(|| payload.get("job_id"))
+        .ok_or_else(|| {
+            proto_err(
+                ErrorCode::InvalidResponse,
+                "Guest submit response did not return a job identifier.",
+            )
+        })?;
+
+    if let Some(n) = raw.as_u64() {
+        Ok(CaptureValue::Int(n))
+    } else if let Some(s) = raw.as_str() {
+        Ok(CaptureValue::Text(s.to_owned()))
+    } else {
+        Err(proto_err(
+            ErrorCode::InvalidResponse,
+            "Guest job identifier must be a positive integer or safe string.",
+        )
+        .into())
     }
 }

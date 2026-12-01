@@ -221,7 +221,10 @@ pub fn run_worker_stdio<R: Read, W: Write>(
         return Err(TransportError::TooLarge);
     }
 
-    let response = extract_forms_from_html(&req.url, &req.html_bytes)?;
+    let mut response = extract_forms_from_html(&req.url, &req.html_bytes)?;
+    if let Some(ref target_id) = req.check_element_id {
+        response.element_id_count = Some(count_elements_with_id(&req.html_bytes, target_id));
+    }
     let out_val = serde_json::to_value(&response).map_err(|e| {
         TransportError::Unavailable(format!("response serialization failed: {e}"))
     })?;
@@ -294,12 +297,16 @@ pub fn extract_forms_from_html(
 
             let mut item = Map::new();
             item.insert("tag".to_string(), Value::String(tag.to_string()));
-            item.insert("type".to_string(), Value::String(input_type));
+            item.insert("type".to_string(), Value::String(input_type.clone()));
             if let Some(name) = c_attr.attr("name") {
                 item.insert("name".to_string(), Value::String(truncate_attr(name, 256)));
             }
             if let Some(id) = c_attr.attr("id") {
                 item.insert("id".to_string(), Value::String(truncate_attr(id, 256)));
+            }
+            if tag == "input" && input_type == "hidden" {
+                let val = c_attr.attr("value").unwrap_or("");
+                item.insert("value".to_string(), Value::String(truncate_attr(val, 1024)));
             }
             if let Some(ac) = c_attr.attr("autocomplete") {
                 item.insert(
@@ -325,7 +332,22 @@ pub fn extract_forms_from_html(
     Ok(BrowserFormResponse {
         url: page_url.to_string(),
         forms,
+        element_id_count: None,
     })
+}
+
+/// Counts elements with exact `id == target_id` in static HTML using script-disabled DOM parsing.
+pub fn count_elements_with_id(html_bytes: &[u8], target_id: &str) -> usize {
+    if html_bytes.len() > MAX_HTML_INPUT_BYTES || target_id.is_empty() {
+        return 0;
+    }
+    let html_str = String::from_utf8_lossy(html_bytes);
+    let document = Html::parse_document(&html_str);
+    let selector = Selector::parse("[id]").expect("valid static CSS selector");
+    document
+        .select(&selector)
+        .filter(|el| el.value().attr("id") == Some(target_id))
+        .count()
 }
 
 fn resolve_same_origin_base(doc: &Html, page: &Url) -> Option<Url> {

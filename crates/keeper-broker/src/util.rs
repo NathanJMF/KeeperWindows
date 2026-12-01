@@ -50,7 +50,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
         return Ok(Vec::new());
     }
     let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("Base64 length must be a multiple of 4.");
     }
 
@@ -67,7 +67,7 @@ pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
 
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     let num_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let v0 = decode_val(chunk[0])?;
         let v1 = decode_val(chunk[1])?;
@@ -347,6 +347,30 @@ pub(crate) fn validate_params_safe(
             ErrorCode::InvalidRequest,
             "Credential values must not appear in request parameters.",
         ));
+    }
+    Ok(())
+}
+
+/// Rejects requests that echo the bearer `token` credential inside any other parameter
+/// (matching Linux `scoped_broker.py:250-257`).
+pub(crate) fn reject_token_echo_in_params(
+    obj: &Map<String, Value>,
+    token: &str,
+) -> Result<(), ProtocolError> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    let needle = [Zeroizing::new(token.to_owned())];
+    for (k, v) in obj {
+        if k == "token" || k == "credential" {
+            continue;
+        }
+        if k.contains(token) || value_contains_any_variant(v, &needle) {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "Do not include the token credential inside request parameters.",
+            ));
+        }
     }
     Ok(())
 }

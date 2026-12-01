@@ -56,7 +56,9 @@ fn create_temp_kdbx4_fixture() -> TempVaultFixture {
     )
     .expect("create temporary KDBX4 vault");
 
-    let group_id = vault.create_group(None, "Cloud").expect("create Cloud group");
+    let group_id = vault
+        .create_group(None, "Cloud")
+        .expect("create Cloud group");
     let entry_id = vault
         .create_entry(
             group_id,
@@ -172,7 +174,11 @@ async fn live_vault_unlock_discovery_keyring_and_zero_secret_leak_in_dtos() {
     let groups = svc.list_groups(&vault_id_str).await.expect("list groups");
     assert_eq!(groups.len(), 1);
     let entries = svc
-        .list_entries(&vault_id_str, Some(&fixture.group_id.to_string()), Some("github"))
+        .list_entries(
+            &vault_id_str,
+            Some(&fixture.group_id.to_string()),
+            Some("github"),
+        )
         .await
         .expect("list entries");
     assert_eq!(entries.len(), 1);
@@ -185,7 +191,9 @@ async fn live_vault_unlock_discovery_keyring_and_zero_secret_leak_in_dtos() {
         .await
         .expect("get entry detail");
     assert!(detail.totp_remaining_seconds.is_some());
-    assert!(detail.custom_attribute_keys.contains(&"Environment".to_owned()));
+    assert!(detail
+        .custom_attribute_keys
+        .contains(&"Environment".to_owned()));
 
     // Ensure zero plaintext secrets ever serialize across vault/group/entry DTOs.
     let dto_dump = format!(
@@ -209,8 +217,11 @@ async fn live_vault_unlock_discovery_keyring_and_zero_secret_leak_in_dtos() {
     assert!(!relocked_open.locked);
 
     // Forget saved credential -> unlock(None) now requires password again.
-    svc.forget_saved_password(&vault_id_str)
+    let forgotten = svc
+        .forget_saved_password(&vault_id_str)
+        .await
         .expect("forget keyring credential");
+    assert!(!forgotten.has_saved_password);
     let _ = svc.lock_vault(&vault_id_str).await.expect("lock vault");
     let missing_pw_err = svc
         .unlock_vault(&vault_id_str, None, false)
@@ -248,7 +259,9 @@ async fn live_clipboard_privacy_flags_ttl_autoclear_and_zero_plaintext_in_receip
     assert!(!receipt_json.contains(TOTP_SEED));
     assert!(svc.has_clipboard_secret());
 
-    let clip_backend = svc.mock_clipboard_backend().expect("mock clipboard backend");
+    let clip_backend = svc
+        .mock_clipboard_backend()
+        .expect("mock clipboard backend");
     assert_eq!(clip_backend.current_text().as_deref(), Some(ENTRY_PW));
     // Verify Windows exclusion privacy flags: CanIncludeInClipboardHistory = 0 & Cloud = 0.
     assert_eq!(clip_backend.privacy_flags(), (true, Some(0), Some(0)));
@@ -459,26 +472,66 @@ async fn live_scoped_broker_request_routing_grant_edit_and_sqlite_activity_e2e()
         .expect("unlock vault");
     svc.set_agent_paused(false).await.expect("unpause agent");
 
-    // Verify Windows client setup & upstream KeeperWindows.git metadata defaults, and require
-    // owner review for `update_entry` edits so agent edit requests surface in ReviewModal.
+    // Verify Windows client setup & upstream KeeperWindows.git metadata defaults, and toggle
+    // `update_entry` switch OFF (`false`) so owner review is required for agent edit requests.
     let updated_settings: AccessSettingsDto = svc
         .update_settings(SettingsUpdateDto {
             retention_days: Some(45),
-            toggle_review_action: Some(("update_entry".to_owned(), true)),
+            toggle_review_action: Some(("update_entry".to_owned(), false)),
             ..Default::default()
         })
         .await
         .expect("update settings");
     assert_eq!(updated_settings.retention_days, 45);
+    assert!(
+        updated_settings
+            .review_actions
+            .contains(&"update_entry".to_owned()),
+        "UI switch OFF must require review (`update_entry` in review_actions)"
+    );
+    let update_entry_opt = updated_settings
+        .action_options
+        .iter()
+        .find(|o| o.key == "update_entry")
+        .expect("update_entry option");
+    assert!(!update_entry_opt.enabled);
+
+    // Verify `read_results` switch ON (`true`) enables auto-approve (`review_results == false`),
+    // and switching it back OFF (`false`) restores owner review (`review_results == true`).
+    let results_on = svc
+        .update_settings(SettingsUpdateDto {
+            toggle_review_action: Some(("read_results".to_owned(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable read_results auto-approve");
+    assert!(!results_on.review_results);
+    let results_off = svc
+        .update_settings(SettingsUpdateDto {
+            toggle_review_action: Some(("read_results".to_owned(), false)),
+            ..Default::default()
+        })
+        .await
+        .expect("disable read_results auto-approve");
+    assert!(results_off.review_results);
+
+    assert!(updated_settings.mcp_command.ends_with("keeper-connect.exe"));
     assert!(updated_settings
-        .mcp_command
-        .ends_with("keeper-connect.exe"));
-    assert_eq!(updated_settings.agent_clients.len(), 5);
+        .vscode_mcp_json_snippet
+        .contains("\"servers\""));
+    assert_eq!(updated_settings.agent_clients.len(), 6);
+    assert!(updated_settings
+        .agent_clients
+        .iter()
+        .any(|c| c.key == "antigravity" && c.id == "antigravity"));
     assert_eq!(
         svc.installation_metadata().repository_url,
         DEFAULT_UPSTREAM_REPO
     );
-    assert!(is_allowed_navigation_url("https://tauri.localhost/index.html", false));
+    assert!(is_allowed_navigation_url(
+        "https://tauri.localhost/index.html",
+        false
+    ));
 
     // 1. Agent submits request_access through BrokerService (same path as Named Pipe / socket).
     let caller = test_caller();
@@ -532,7 +585,10 @@ async fn live_scoped_broker_request_routing_grant_edit_and_sqlite_activity_e2e()
         .await
         .expect("approve access request");
 
-    let grants = svc.list_grants(Some("claude-code")).await.expect("list grants");
+    let grants = svc
+        .list_grants(Some("claude-code"))
+        .await
+        .expect("list grants");
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].status, GrantStatus::Active);
 
@@ -673,7 +729,10 @@ async fn live_add_and_remove_vault_persists_across_reopen() {
     let missing_err = svc
         .add_vault(
             None,
-            dir.path().join("Missing.kdbx").to_string_lossy().into_owned(),
+            dir.path()
+                .join("Missing.kdbx")
+                .to_string_lossy()
+                .into_owned(),
             None,
         )
         .await
@@ -682,11 +741,7 @@ async fn live_add_and_remove_vault_persists_across_reopen() {
 
     // Adding the real .kdbx derives name when omitted.
     let added = svc
-        .add_vault(
-            None,
-            second_vault_path.to_string_lossy().into_owned(),
-            None,
-        )
+        .add_vault(None, second_vault_path.to_string_lossy().into_owned(), None)
         .await
         .expect("add vault");
     assert_eq!(added.name, "ExtraVault");
@@ -724,5 +779,531 @@ async fn live_add_and_remove_vault_persists_across_reopen() {
         true,
     )
     .expect("reopen service");
-    assert!(reopened.list_vaults().await.expect("list reopened").is_empty());
+    assert!(reopened
+        .list_vaults()
+        .await
+        .expect("list reopened")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn live_desktop_unlock_preserves_manual_pause_and_resumes_when_previously_active() {
+    let fixture = create_temp_kdbx4_fixture();
+    let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live service");
+
+    // Enable resume_on_desktop_unlock.
+    svc.update_settings(SettingsUpdateDto {
+        resume_on_desktop_unlock: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable resume_on_desktop_unlock");
+
+    // 1. Owner manually pauses Agent Access, locks desktop, then unlocks desktop -> MUST stay paused!
+    let paused = svc.set_agent_paused(true).await.expect("manual pause");
+    assert!(paused.agent_paused);
+
+    let locked = svc.set_desktop_locked(true).await.expect("lock desktop");
+    assert!(locked.desktop_locked);
+    assert!(locked.agent_paused);
+
+    let unlocked_still_paused = svc.set_desktop_locked(false).await.expect("unlock desktop");
+    assert!(!unlocked_still_paused.desktop_locked);
+    assert!(
+        unlocked_still_paused.agent_paused,
+        "desktop unlock MUST NEVER unpause Agent Access when owner manually paused it"
+    );
+
+    // 2. Owner resumes Agent Access, locks desktop (pauses immediately), then unlocks -> auto-resumes!
+    let active = svc.set_agent_paused(false).await.expect("resume agent");
+    assert!(!active.agent_paused);
+
+    let locked2 = svc.set_desktop_locked(true).await.expect("lock desktop 2");
+    assert!(locked2.desktop_locked);
+    assert!(locked2.agent_paused);
+
+    let unlocked_resumed = svc
+        .set_desktop_locked(false)
+        .await
+        .expect("unlock desktop 2");
+    assert!(!unlocked_resumed.desktop_locked);
+    assert!(
+        !unlocked_resumed.agent_paused,
+        "desktop unlock should resume when resume_on_desktop_unlock is on and owner had not manually paused"
+    );
+}
+
+#[tokio::test]
+async fn live_ambiguous_candidates_require_explicit_selection_and_has_password_is_accurate() {
+    let dir = tempdir().expect("tempdir");
+    let data_dir = dir.path().join("keeper-data");
+    let vault_path = dir.path().join("ambig.kdbx");
+
+    let mut vault = KdbxVault::create_new(
+        "Ambiguous Vault",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new(MASTER_PW.to_owned()),
+        None,
+        true,
+    )
+    .expect("create KDBX4");
+    let group_id = vault.create_group(None, "Services").expect("create group");
+    let entry_with_pw = vault
+        .create_entry(
+            group_id,
+            CreateEntryInput {
+                title: "Shared API Key".to_owned(),
+                username: "prod-user".to_owned(),
+                url: "https://prod.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("ProdSecret!123".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .expect("create entry 1");
+    let entry_without_pw = vault
+        .create_entry(
+            group_id,
+            CreateEntryInput {
+                title: "Shared API Key".to_owned(),
+                username: "note-only-user".to_owned(),
+                url: "https://staging.example.com".to_owned(),
+                notes: Some("No password set on this entry".to_owned()),
+                password: None,
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .expect("create entry 2");
+    vault.save_to_new_file(&vault_path).expect("save vault");
+    let vault_id = vault.root_uuid();
+
+    let cfg = LiveWorkspaceConfig::for_data_dir(&data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live");
+    svc.register_vault(Some(vault_id), "Ambiguous Vault", vault_path, None)
+        .expect("register");
+    let vid = vault_id.to_string();
+    svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
+        .await
+        .expect("unlock");
+    svc.set_agent_paused(false).await.expect("unpause");
+
+    // Verify `has_password` is true for entry_with_pw and false for entry_without_pw!
+    let rows = svc
+        .list_entries(&vid, None, None)
+        .await
+        .expect("list entries");
+    let row_pw = rows
+        .iter()
+        .find(|r| r.id == entry_with_pw.to_string())
+        .expect("row with pw");
+    let row_no_pw = rows
+        .iter()
+        .find(|r| r.id == entry_without_pw.to_string())
+        .expect("row without pw");
+    assert!(row_pw.has_password);
+    assert!(!row_no_pw.has_password);
+
+    let detail_pw = svc
+        .get_entry_detail(&vid, &entry_with_pw.to_string())
+        .await
+        .expect("detail pw");
+    let detail_no_pw = svc
+        .get_entry_detail(&vid, &entry_without_pw.to_string())
+        .await
+        .expect("detail no pw");
+    assert!(detail_pw.has_password);
+    assert!(!detail_no_pw.has_password);
+
+    // Submit a label-based request matching BOTH "Shared API Key" entries.
+    let resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": AGENT_TOKEN,
+                "request": {
+                    "identity": "antigravity",
+                    "project": "KeeperWindows",
+                    "items": [{
+                        "label": "Shared API Key",
+                        "metadata": true,
+                        "username": true
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: test_caller(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(resp["status"], "pending");
+
+    let reviews = svc.list_pending_reviews().await.expect("list pending");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].resources.len(), 1);
+    assert_eq!(reviews[0].resources[0].candidates.len(), 2);
+    assert_eq!(
+        reviews[0].resources[0].selected_candidate_id, None,
+        "ambiguous candidates must NOT auto-select first candidate"
+    );
+
+    // Approving without choosing a candidate must fail validation!
+    svc.open_review_modal(&reviews[0].request_id)
+        .await
+        .expect("open modal");
+    let missing_choice = svc
+        .submit_review_decision(mouse_decision(&reviews[0].request_id, "approve"))
+        .await
+        .expect_err("ambiguous approval without explicit choice must fail");
+    assert!(matches!(missing_choice, ServiceError::Validation(_)));
+
+    // Re-open with a fresh request or choose explicitly on a second grant to verify explicit choice works.
+    let chosen_id = reviews[0].resources[0].candidates[0].id.clone();
+    let token2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let resp2 = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": token2,
+                "request": {
+                    "identity": "codex",
+                    "project": "KeeperWindows",
+                    "items": [{
+                        "label": "Shared API Key",
+                        "metadata": true,
+                        "username": true
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: test_caller(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(resp2["status"], "pending");
+    let reviews2 = svc.list_pending_reviews().await.expect("list pending 2");
+    let second_review = reviews2
+        .iter()
+        .find(|r| r.identity == "codex")
+        .expect("codex review");
+    assert_eq!(second_review.resources[0].selected_candidate_id, None);
+    svc.open_review_modal(&second_review.request_id)
+        .await
+        .expect("open modal 2");
+    let mut approve2 = mouse_decision(&second_review.request_id, "approve");
+    approve2.selected_resource_ids = vec![chosen_id];
+    svc.submit_review_decision(approve2)
+        .await
+        .expect("explicit candidate selection approves cleanly");
+}
+
+#[tokio::test]
+async fn live_access_display_statuses_and_activity_grouping_cap_and_search() {
+    let fixture = create_temp_kdbx4_fixture();
+    let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live");
+    let vid = fixture.vault_id.to_string();
+
+    svc.register_vault(
+        Some(fixture.vault_id),
+        "Work Vault",
+        fixture.vault_path.clone(),
+        None,
+    )
+    .expect("register");
+    svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
+        .await
+        .expect("unlock");
+    svc.set_agent_paused(false).await.expect("unpause");
+
+    // 1. Enroll and approve an active grant, then submit a permission change -> "Permission Change Pending".
+    let caller = test_caller();
+    let enroll = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": AGENT_TOKEN,
+                "request": {
+                    "identity": "claude-code",
+                    "project": "KeeperWindows",
+                    "items": [{
+                        "vault": fixture.vault_id,
+                        "entry": fixture.entry_id,
+                        "metadata": true,
+                        "uses": ["https"],
+                        "origins": ["https://api.github.com/"]
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(enroll["status"], "pending");
+
+    let reviews = svc.list_pending_reviews().await.expect("pending");
+    let grant_review = &reviews[0];
+    svc.open_review_modal(&grant_review.request_id)
+        .await
+        .expect("open");
+    svc.submit_review_decision(mouse_decision(&grant_review.request_id, "approve"))
+        .await
+        .expect("approve");
+
+    // Rotate credential nonce -> grant displays singular "Credential Changed".
+    {
+        let mut st = svc.scoped_broker().lock_state();
+        st.workspace
+            .registry
+            .invalidate_entry_credentials(
+                fixture.vault_id,
+                fixture.entry_id,
+                "old",
+                "new",
+                true,
+                false,
+            )
+            .expect("invalidate credentials");
+    }
+    let stale_grants = svc.list_grants(None).await.expect("list stale grants");
+    assert_eq!(stale_grants[0].display_status, "Credential Changed");
+
+    // Re-approve credentials -> back to "Active".
+    let reapproved = svc
+        .reapprove_grant_credentials(&stale_grants[0].id)
+        .await
+        .expect("reapprove");
+    assert_eq!(reapproved.display_status, "Active");
+
+    // Submit an extension request -> "Extension Pending".
+    let ext_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "extend_access",
+                "token": AGENT_TOKEN,
+                "days": 14
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(ext_resp["status"], "pending");
+    let ext_grants = svc.list_grants(None).await.expect("list ext grants");
+    assert_eq!(ext_grants[0].display_status, "Extension Pending");
+
+    // Submit a permission change request -> "Permission Change Pending".
+    let ch_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": AGENT_TOKEN,
+                "request": {
+                    "change_id": Uuid::new_v4(),
+                    "mode": "add",
+                    "items": [{
+                        "vault": fixture.vault_id,
+                        "entry": fixture.entry_id,
+                        "metadata": true,
+                        "username": true,
+                        "url": true
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(ch_resp["status"], "pending");
+    let ch_grants = svc.list_grants(None).await.expect("list ch grants");
+    assert_eq!(ch_grants[0].display_status, "Permission Change Pending");
+
+    // 2. Seed SQLite ActivityStore with workflow, edit, token, and operation events + >1000 rows
+    //    to verify grouping keys, 1,000-row unfiltered cap, and destination/note/detail search!
+    let store = ActivityStore::new(fixture.data_dir.join("activity.sqlite"));
+    let tok_id = stale_grants[0].id.clone();
+    let wf_id = Uuid::new_v4().to_string();
+    let edit_id = Uuid::new_v4().to_string();
+    let entry_id_str = fixture.entry_id.to_string();
+
+    let op_ctx = Attribution {
+        model: Some("claude-opus".to_owned()),
+        chat: Some("Deploy".to_owned()),
+        chat_id: Some("chat-1".to_owned()),
+        note: Some("unique-release-note-xyz".to_owned()),
+    };
+    let op_event = store
+        .begin(keeper_policy::BeginActivity {
+            context: &op_ctx,
+            action: "Use password · HTTPS Bearer Token",
+            destination: Some("https://api.github.com/releases"),
+            entry: Some(&entry_id_str),
+            vault: Some("Work Vault"),
+            vault_id: Some(&vid),
+            token: Some(&tok_id),
+            agent: Some("claude-code"),
+            project: Some("KeeperWindows"),
+            entry_title: Some("GitHub Release Token"),
+            ..Default::default()
+        })
+        .expect("begin op");
+    store
+        .finish(
+            op_event,
+            keeper_policy::FinishActivity {
+                outcome: "Succeeded",
+                detail: Some("unique-detail-ok-777"),
+                ..Default::default()
+            },
+        )
+        .expect("finish op");
+
+    let wf_event = store
+        .begin(keeper_policy::BeginActivity {
+            action: "Run workflow",
+            agent: Some("claude-code"),
+            token: Some(&tok_id),
+            workflow_id: Some(&wf_id),
+            workflow_step: Some("step-1"),
+            ..Default::default()
+        })
+        .expect("begin workflow");
+    store
+        .finish(
+            wf_event,
+            keeper_policy::FinishActivity {
+                outcome: "Succeeded",
+                ..Default::default()
+            },
+        )
+        .expect("finish workflow");
+
+    store
+        .begin(keeper_policy::BeginActivity {
+            action: "Request edit · Update Entry",
+            agent: Some("claude-code"),
+            token: Some(&tok_id),
+            edit_request_id: Some(&edit_id),
+            ..Default::default()
+        })
+        .expect("begin edit");
+
+    // Verify grouping keys!
+    let dest_match = svc
+        .list_activity(&ActivityFilter {
+            action: Some("api.github.com/releases".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("filter by destination");
+    assert_eq!(dest_match.len(), 1);
+    assert_eq!(
+        dest_match[0].group_key,
+        format!(
+            "operation:{tok_id}:Use password · HTTPS Bearer Token:{vid}:{}:https://api.github.com/releases",
+            fixture.entry_id
+        )
+    );
+
+    let note_match = svc
+        .list_activity(&ActivityFilter {
+            action: Some("unique-release-note-xyz".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("filter by note");
+    assert_eq!(note_match.len(), 1);
+
+    let detail_match = svc
+        .list_activity(&ActivityFilter {
+            outcome: Some("unique-detail-ok-777".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("filter by detail");
+    assert_eq!(detail_match.len(), 1);
+
+    let all_rows = svc
+        .list_activity(&ActivityFilter::default())
+        .await
+        .expect("list all");
+    let wf_row = all_rows
+        .iter()
+        .find(|r| r.action == "Run workflow")
+        .expect("workflow row");
+    assert_eq!(wf_row.group_key, format!("workflow:{tok_id}:{wf_id}"));
+    assert_eq!(wf_row.group_title, "Workflow");
+
+    let edit_row = all_rows
+        .iter()
+        .find(|r| r.edit_request_id.as_deref() == Some(edit_id.as_str()))
+        .expect("edit row");
+    assert_eq!(edit_row.group_key, format!("edit:{tok_id}:{edit_id}"));
+    assert_eq!(edit_row.group_title, "Update Entry");
+
+    let token_row = all_rows
+        .iter()
+        .find(|r| r.action == "Request token")
+        .expect("token row");
+    assert_eq!(token_row.group_key, format!("token:{tok_id}"));
+    assert_eq!(token_row.group_title, "Access token");
+
+    // Insert 1,010 additional rows -> unfiltered query caps at 1,000, filtered query finds older row!
+    for i in 0..1_010 {
+        let bulk_ctx = Attribution {
+            chat_id: Some("chat-bulk".to_owned()),
+            note: Some(format!("bulk-row-{i}")),
+            ..Default::default()
+        };
+        let id = store
+            .begin(keeper_policy::BeginActivity {
+                context: &bulk_ctx,
+                action: "Discover resources",
+                ..Default::default()
+            })
+            .expect("begin bulk");
+        store
+            .finish(
+                id,
+                keeper_policy::FinishActivity {
+                    outcome: "Succeeded",
+                    ..Default::default()
+                },
+            )
+            .expect("finish bulk");
+    }
+    let capped = svc
+        .list_activity(&ActivityFilter::default())
+        .await
+        .expect("capped unfiltered");
+    assert_eq!(capped.len(), 1_000);
+
+    // Older row beyond the 1,000 cap is STILL found when a filter is supplied!
+    let found_older = svc
+        .list_activity(&ActivityFilter {
+            action: Some("unique-release-note-xyz".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("filtered beyond cap");
+    assert_eq!(found_older.len(), 1);
 }

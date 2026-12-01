@@ -160,7 +160,10 @@ pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) 
     if !INPUT_PATH_TOOLS.contains(&tool_name) {
         return (Some(line.to_vec()), None);
     }
-    let Some(args_obj) = params_obj.get_mut("arguments").and_then(Value::as_object_mut) else {
+    let Some(args_obj) = params_obj
+        .get_mut("arguments")
+        .and_then(Value::as_object_mut)
+    else {
         return (Some(line.to_vec()), None);
     };
     if !args_obj.contains_key("input_path") {
@@ -174,7 +177,9 @@ pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) 
     };
 
     if args_obj.contains_key("input_base64") || args_obj.contains_key("content_base64") {
-        return error_reply("Pass only one of input_path, input_base64, or content_base64, not both.");
+        return error_reply(
+            "Pass only one of input_path, input_base64, or content_base64, not both.",
+        );
     }
 
     let Some(path_str) = args_obj.get("input_path").and_then(Value::as_str) else {

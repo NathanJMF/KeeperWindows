@@ -170,8 +170,9 @@ fn create_private_dir_single(dir: &Path) -> io::Result<()> {
 }
 
 fn verify_owner_dir(path: &Path, private: bool) -> Result<(), CliError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| CliError::Usage("Keeper requires an owner-controlled directory.".to_owned()))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        CliError::Usage("Keeper requires an owner-controlled directory.".to_owned())
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CliError::Usage(
             "Keeper requires an owner-controlled directory.".to_owned(),
@@ -254,11 +255,8 @@ pub fn create_session(
         file.write_all(&json_bytes)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        {
-            apply_windows_owner_only_acl(&meta_path)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
-        }
+        keeper_win_sandbox::restrict_path_to_owner(&meta_path)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
         Ok(())
     })();
 
@@ -280,7 +278,10 @@ pub fn create_session(
 }
 
 /// Validates and loads the profile anchor directory and registration metadata from `base_dir`.
-pub fn load_session(base_dir: &Path, profile: &str) -> Result<(PathBuf, SessionMetadata), CliError> {
+pub fn load_session(
+    base_dir: &Path,
+    profile: &str,
+) -> Result<(PathBuf, SessionMetadata), CliError> {
     if !is_valid_profile_name(profile) {
         return Err(CliError::Usage(
             "Use the profile returned by keeper-agent begin for this task.".to_owned(),
@@ -289,15 +290,17 @@ pub fn load_session(base_dir: &Path, profile: &str) -> Result<(PathBuf, SessionM
     ensure_session_base_dir(base_dir)?;
 
     let meta_path = base_dir.join(format!("{profile}.json"));
-    let meta = std::fs::symlink_metadata(&meta_path)
-        .map_err(|_| CliError::Usage("The task registration is unavailable or unsafe.".to_owned()))?;
+    let meta = std::fs::symlink_metadata(&meta_path).map_err(|_| {
+        CliError::Usage("The task registration is unavailable or unsafe.".to_owned())
+    })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CliError::Usage(
             "The task registration is unavailable or unsafe.".to_owned(),
         ));
     }
 
-    let unsafe_err = || CliError::Usage("The task registration is unavailable or unsafe.".to_owned());
+    let unsafe_err =
+        || CliError::Usage("The task registration is unavailable or unsafe.".to_owned());
     let file = File::open(&meta_path).map_err(|_| unsafe_err())?;
     let fmeta = file.metadata().map_err(|_| unsafe_err())?;
 
@@ -409,9 +412,8 @@ pub fn default_session_base_dir() -> Result<PathBuf, CliError> {
 pub fn default_broker_endpoint() -> Result<String, CliError> {
     #[cfg(windows)]
     {
-        let owner_sid = current_windows_user_sid().map_err(|_| {
-            CliError::Usage("Could not resolve owner broker endpoint.".to_owned())
-        })?;
+        let owner_sid = current_windows_user_sid()
+            .map_err(|_| CliError::Usage("Could not resolve owner broker endpoint.".to_owned()))?;
         keeper_win_sandbox::ipc::broker_pipe_path(&owner_sid)
             .map_err(|_| CliError::Usage("Could not resolve owner broker endpoint.".to_owned()))
     }
@@ -582,19 +584,15 @@ mod win_security {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const SDDL_REVISION_1: u32 = 1;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
     const ERROR_ALREADY_EXISTS: i32 = 183;
 
     #[repr(C)]
@@ -611,17 +609,6 @@ mod win_security {
         data3: 0x4FCF,
         data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
     };
-
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut c_void,
-        attributes: u32,
-    }
-
-    #[repr(C)]
-    struct TokenUser {
-        user: SidAndAttributes,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -654,8 +641,6 @@ mod win_security {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
         fn CreateDirectoryW(
@@ -666,18 +651,6 @@ mod win_security {
 
     #[link(name = "advapi32")]
     extern "system" {
-        fn OpenProcessToken(
-            process_handle: *mut c_void,
-            desired_access: u32,
-            token_handle: *mut *mut c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token_handle: *mut c_void,
-            token_information_class: u32,
-            token_information: *mut c_void,
-            token_information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             string_security_descriptor: *const u16,
@@ -685,26 +658,6 @@ mod win_security {
             security_descriptor: *mut *mut c_void,
             security_descriptor_size: *mut u32,
         ) -> i32;
-        fn GetSecurityDescriptorOwner(
-            p_security_descriptor: *mut c_void,
-            p_owner: *mut *mut c_void,
-            lpb_owner_defaulted: *mut i32,
-        ) -> i32;
-        fn GetSecurityDescriptorDacl(
-            p_security_descriptor: *mut c_void,
-            lpb_dacl_present: *mut i32,
-            p_dacl: *mut *mut c_void,
-            lpb_dacl_defaulted: *mut i32,
-        ) -> i32;
-        fn SetNamedSecurityInfoW(
-            p_object_name: *mut u16,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
         fn GetNamedSecurityInfoW(
             p_object_name: *const u16,
             object_type: u32,
@@ -739,17 +692,6 @@ mod win_security {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(pv: *mut c_void);
-    }
-
-    struct HandleGuard(*mut c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
     }
 
     struct LocalMemGuard(*mut c_void);
@@ -801,40 +743,7 @@ mod win_security {
     }
 
     pub fn current_windows_user_sid() -> Result<String, String> {
-        let mut token: *mut c_void = std::ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err("OpenProcessToken failed".to_owned());
-        }
-        let _token_guard = HandleGuard(token);
-
-        let mut needed = 0u32;
-        let first = unsafe {
-            GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed)
-        };
-        if first == 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
-                return Err(format!("GetTokenInformation probe failed: {err}"));
-            }
-        }
-        if (needed as usize) < std::mem::size_of::<TokenUser>() {
-            return Err("GetTokenInformation returned invalid size".to_owned());
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if unsafe {
-            GetTokenInformation(
-                token,
-                TOKEN_USER_CLASS,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        } == 0
-        {
-            return Err("GetTokenInformation failed".to_owned());
-        }
-        let tu = unsafe { &*(buf.as_ptr() as *const TokenUser) };
-        sid_to_string(tu.user.sid)
+        keeper_win_sandbox::current_user_sid().map_err(|e| e.to_string())
     }
 
     pub fn create_windows_owner_only_dir(path: &Path, allow_existing: bool) -> Result<(), String> {
@@ -874,12 +783,7 @@ mod win_security {
     pub fn default_windows_local_app_data() -> Result<PathBuf, String> {
         let mut ptr: *mut u16 = std::ptr::null_mut();
         let hr = unsafe {
-            SHGetKnownFolderPath(
-                &FOLDERID_LOCAL_APP_DATA,
-                0,
-                std::ptr::null_mut(),
-                &mut ptr,
-            )
+            SHGetKnownFolderPath(&FOLDERID_LOCAL_APP_DATA, 0, std::ptr::null_mut(), &mut ptr)
         };
         if hr != 0 || ptr.is_null() {
             return Err(format!("SHGetKnownFolderPath failed: {hr:#x}"));
@@ -889,71 +793,6 @@ mod win_security {
             CoTaskMemFree(ptr.cast());
         }
         Ok(PathBuf::from(decoded?))
-    }
-
-    pub fn apply_windows_owner_only_acl(path: &Path) -> Result<(), String> {
-        let owner_sid = current_windows_user_sid()?;
-        let is_dir = std::fs::symlink_metadata(path)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let sddl = if is_dir {
-            format!("O:{owner_sid}D:P(A;OICI;GA;;;{owner_sid})")
-        } else {
-            format!("O:{owner_sid}D:P(A;;GA;;;{owner_sid})")
-        };
-        let sddl_w = to_wide_null_str(&sddl);
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_owned());
-        }
-        let _sd_guard = LocalMemGuard(sd);
-
-        let mut owner_psid: *mut c_void = std::ptr::null_mut();
-        let mut owner_defaulted = 0i32;
-        if unsafe { GetSecurityDescriptorOwner(sd, &mut owner_psid, &mut owner_defaulted) } == 0
-            || owner_psid.is_null()
-        {
-            return Err("GetSecurityDescriptorOwner failed".to_owned());
-        }
-
-        let mut dacl_present = 0i32;
-        let mut dacl: *mut c_void = std::ptr::null_mut();
-        let mut dacl_defaulted = 0i32;
-        if unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        } == 0
-            || dacl_present == 0
-            || dacl.is_null()
-        {
-            return Err("GetSecurityDescriptorDacl failed".to_owned());
-        }
-
-        let mut path_w = to_wide_null_path(path);
-        let rc = unsafe {
-            SetNamedSecurityInfoW(
-                path_w.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner_psid,
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!("SetNamedSecurityInfoW failed with code {rc}"));
-        }
-        Ok(())
     }
 
     pub fn verify_windows_owner_only(path: &Path) -> Result<(), String> {
@@ -1028,7 +867,8 @@ mod win_security {
                     }
                     let sid_str = sid_to_string(psid)?;
                     if !sid_str.eq_ignore_ascii_case(&owner_sid)
-                        && !sid_str.eq_ignore_ascii_case(keeper_win_sandbox::paths::LOCAL_SYSTEM_SID)
+                        && !sid_str
+                            .eq_ignore_ascii_case(keeper_win_sandbox::paths::LOCAL_SYSTEM_SID)
                     {
                         return Err(format!("untrusted SID {sid_str} has access"));
                     }
@@ -1042,8 +882,8 @@ mod win_security {
 
 #[cfg(windows)]
 pub(crate) use win_security::{
-    apply_windows_owner_only_acl, create_windows_owner_only_dir, current_windows_user_sid,
-    default_windows_local_app_data, verify_windows_owner_only,
+    create_windows_owner_only_dir, current_windows_user_sid, default_windows_local_app_data,
+    verify_windows_owner_only,
 };
 
 #[cfg(test)]
@@ -1090,14 +930,8 @@ mod tests {
 
         // 160 multi-byte Unicode scalar chars round-trip cleanly.
         let owl_160 = "🦉".repeat(160);
-        let uni = create_session(
-            &base,
-            &owl_160,
-            &owl_160,
-            Some(&owl_160),
-            Some(&owl_160),
-        )
-        .unwrap();
+        let uni =
+            create_session(&base, &owl_160, &owl_160, Some(&owl_160), Some(&owl_160)).unwrap();
         let (_, uni_meta) = load_session(&base, &uni.profile).unwrap();
         assert_eq!(uni_meta.identity, owl_160);
         assert_eq!(uni_meta.model.as_deref(), Some(owl_160.as_str()));
@@ -1218,7 +1052,13 @@ mod tests {
         let mut stdout3 = Vec::new();
         let mut stderr3 = Vec::new();
         let code3 = run_keeper_agent_with(
-            ["keeper-agent", "--socket", "/tmp/evil", "discover", "--json"],
+            [
+                "keeper-agent",
+                "--socket",
+                "/tmp/evil",
+                "discover",
+                "--json",
+            ],
             &base,
             fixed_endpoint,
             &transport,
@@ -1246,13 +1086,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeper_agent_access_status_and_enrollment_create_token_and_reject_mismatched_identity() {
+    async fn keeper_agent_access_status_and_enrollment_create_token_and_reject_mismatched_identity()
+    {
         let dir = tempdir().unwrap();
         let base = dir.path().join("agent-sessions");
         let (transport, acceptor) = MockCliTransport::channel();
         let fixed_endpoint = r"\\.\pipe\keeper-broker-S-1-5-21-1-2-3-1001";
 
-        let created = create_session(&base, "Forgejo Installer", "Forgejo Setup", None, None).unwrap();
+        let created =
+            create_session(&base, "Forgejo Installer", "Forgejo Setup", None, None).unwrap();
         let profile = created.profile.clone();
 
         // 1. Uninitialized access status --details --json returns exit 0 with registered identity/project
@@ -1371,7 +1213,14 @@ mod tests {
         let mut out_vaults = Vec::new();
         let mut err_vaults = Vec::new();
         let code_vaults = run_keeper_agent_with(
-            ["keeper-agent", "--profile", &profile, "vaults", "list", "--json"],
+            [
+                "keeper-agent",
+                "--profile",
+                &profile,
+                "vaults",
+                "list",
+                "--json",
+            ],
             &base,
             fixed_endpoint,
             &transport,

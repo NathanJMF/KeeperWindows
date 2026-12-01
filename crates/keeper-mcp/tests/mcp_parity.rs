@@ -16,7 +16,7 @@ use keeper_core::protocol::{
 };
 use keeper_win_sandbox::ipc::mock_pipe::MockPipeServer;
 use keeper_win_sandbox::ipc::{
-    build_connect_pipe_sddl, build_pipe_sddl, broker_pipe_path, connect_pipe_path,
+    broker_pipe_path, build_connect_pipe_sddl, build_pipe_sddl, connect_pipe_path,
     LocalTransportClient, LocalTransportServer, PipeServerConfig,
 };
 
@@ -100,10 +100,7 @@ fn all_27_tool_schemas_have_exact_hints_profiles_notes_and_windows_descriptions(
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("{name} missing profile"));
         assert_eq!(profile["type"], "string");
-        assert_eq!(
-            profile["pattern"],
-            "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
-        );
+        assert_eq!(profile["pattern"], "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$");
 
         if expected_without_note.contains(name) {
             assert!(
@@ -180,7 +177,10 @@ async fn initialize_ping_tools_list_and_strict_framing() {
         assert_eq!(resp["result"]["protocolVersion"], ver);
         assert_eq!(resp["result"]["serverInfo"]["name"], "Keeper");
         assert_eq!(resp["result"]["serverInfo"]["version"], "1");
-        assert_eq!(resp["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            resp["result"]["capabilities"],
+            json!({"tools": {}, "resources": {}})
+        );
         assert_eq!(resp["result"]["instructions"], SERVER_INSTRUCTIONS);
     }
 
@@ -241,7 +241,10 @@ async fn initialize_ping_tools_list_and_strict_framing() {
         .await
         .unwrap();
     assert!(out.is_ascii());
-    let lines: Vec<&[u8]> = out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&[u8]> = out
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
     assert_eq!(lines.len(), 2);
     let err_line: Value = serde_json::from_slice(lines[0]).unwrap();
     assert_eq!(err_line["error"]["code"], -32600);
@@ -554,7 +557,11 @@ async fn console_view_image_content_block_and_status_mode() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(dir.path().join("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
 
     let runner = McpRunner::new(
@@ -608,7 +615,11 @@ async fn guest_wait_exponential_backoff_strict_match_and_console_wait() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(dir.path().join("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
 
     let step = Arc::new(AtomicUsize::new(0));
@@ -618,7 +629,8 @@ async fn guest_wait_exponential_backoff_strict_match_and_console_wait() {
     let step_c = Arc::clone(&step);
     let ts_c = Arc::clone(&timestamps);
     let broker = Arc::new(MockBrokerTransport::with_handler(move |payload, _, _| {
-        ts_c.lock().push(tokio::time::Instant::now().duration_since(start));
+        ts_c.lock()
+            .push(tokio::time::Instant::now().duration_since(start));
         let n = step_c.fetch_add(1, Ordering::SeqCst);
         let op = payload["operation"].as_str().unwrap();
         if op == "guest_status" {
@@ -626,9 +638,15 @@ async fn guest_wait_exponential_backoff_strict_match_and_console_wait() {
             // Poll 2: running; Poll 3: running; Poll 4: matched 1!
             match n {
                 0 => Err(ProtocolError::new(ErrorCode::Busy, None)),
-                1 => Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": true}]})),
-                2 | 3 => Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": "running"}]})),
-                _ => Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": 1}]})),
+                1 => Ok(
+                    json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": true}]}),
+                ),
+                2 | 3 => Ok(
+                    json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": "running"}]}),
+                ),
+                _ => Ok(
+                    json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": 1}]}),
+                ),
             }
         } else {
             // console_view status_only polling
@@ -763,9 +781,17 @@ fn connect_input_path_validation_and_schema_interception() {
     let rewritten = process_incoming_line(&list_reply);
     let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
     let tools = parsed["result"]["tools"].as_array().unwrap();
-    assert!(tools[0]["inputSchema"]["properties"].get("input_path").is_none());
-    assert_eq!(tools[1]["inputSchema"]["properties"]["input_path"]["type"], "string");
-    assert_eq!(tools[2]["inputSchema"]["properties"]["input_path"]["type"], "string");
+    assert!(tools[0]["inputSchema"]["properties"]
+        .get("input_path")
+        .is_none());
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["input_path"]["type"],
+        "string"
+    );
+    assert_eq!(
+        tools[2]["inputSchema"]["properties"]["input_path"]["type"],
+        "string"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let regular_file = dir.path().join("payload.bin");
@@ -1076,7 +1102,10 @@ async fn end_to_end_connect_proxy_runner_and_local_pipe_broker_with_upload() {
     }
 
     let mut stdout_bytes = Vec::new();
-    let pipe_stream = connect_client.connect(connect_pipe.endpoint()).await.unwrap();
+    let pipe_stream = connect_client
+        .connect(connect_pipe.endpoint())
+        .await
+        .unwrap();
     proxy(
         stdin_bytes.as_slice(),
         &mut stdout_bytes,
@@ -1120,14 +1149,20 @@ async fn runner_validates_ssh_use_password_and_provision_account_rules() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(dir.path().join("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
 
     let broker = Arc::new(MockBrokerTransport::with_handler(|payload, _, _| {
         let op = payload["operation"].as_str().unwrap();
         match op {
             "use_password" => Ok(json!({"outcome": "dispatched"})),
-            "ssh_exec" => Ok(json!({"outcome": "succeeded", "exit_code": 0, "stdout": "ok", "stderr": ""})),
+            "ssh_exec" => {
+                Ok(json!({"outcome": "succeeded", "exit_code": 0, "stdout": "ok", "stderr": ""}))
+            }
             _ => Ok(json!({"outcome": "succeeded"})),
         }
     }));
@@ -1232,7 +1267,10 @@ async fn runner_validates_ssh_use_password_and_provision_account_rules() {
     assert_eq!(prov_res["isError"], Value::Bool(false));
 
     let calls = broker.calls();
-    assert_eq!(calls[0].upload.as_deref(), Some(b"stdin-secret-arg".as_slice()));
+    assert_eq!(
+        calls[0].upload.as_deref(),
+        Some(b"stdin-secret-arg".as_slice())
+    );
     assert_eq!(calls[1].timeout, Duration::from_secs(CLIENT_TIMEOUT + 90));
     assert_eq!(calls[1].payload["origin"], "ssh://bastion.internal:22");
     assert_eq!(calls[2].payload["operation"], "use_password");
@@ -1251,27 +1289,50 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(dir.path().join("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("token"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
     }
 
     let broker = Arc::new(MockBrokerTransport::with_handler(|payload, _, _| {
         let op = payload["operation"].as_str().unwrap();
         match op {
-            "extend_access" => Ok(json!({"status": "active", "expires_at": 1_800_000_000, "expires_in": 86400})),
+            "extend_access" => {
+                Ok(json!({"status": "active", "expires_at": 1_800_000_000, "expires_in": 86400}))
+            }
             "release_entry" => Ok(json!({"status": "released", "cancelled_change": false})),
-            "request_edit" | "edit_status" => Ok(json!({"id": uuid_v4_str(10), "status": "pending"})),
-            "write_status" => Ok(json!({"id": payload["receipt"], "status": "succeeded", "http_status": 200})),
-            "guest_run" => Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 202})),
-            "guest_status" => Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": "ok"}]})),
+            "request_edit" | "edit_status" => {
+                Ok(json!({"id": uuid_v4_str(10), "status": "pending"}))
+            }
+            "write_status" => {
+                Ok(json!({"id": payload["receipt"], "status": "succeeded", "http_status": 200}))
+            }
+            "guest_run" => {
+                Ok(json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 202}))
+            }
+            "guest_status" => Ok(
+                json!({"id": payload["receipt"], "outcome": "succeeded", "http_status": 200, "data": [{"state": "ok"}]}),
+            ),
             "guest_release" => Ok(json!({"id": payload["receipt"], "outcome": "released"})),
             "console_open" => Ok(json!({"console": uuid_v4_str(20), "expires_in": 900})),
             "console_input" | "console_close" => Ok(json!({"outcome": "succeeded"})),
-            "workflow_status" => Ok(json!({"id": payload["workflow"], "expires_in": 1800, "receipts": {}})),
+            "workflow_status" => {
+                Ok(json!({"id": payload["workflow"], "expires_in": 1800, "receipts": {}}))
+            }
             "workflow_run" => Ok(json!({"outcome": "succeeded", "http_status": 200, "data": []})),
             "list_vaults" => Ok(json!({"vaults": [{"id": uuid_v4_str(1), "name": "Work"}]})),
-            "list_entries" => Ok(json!({"entries": [{"id": uuid_v4_str(2), "title": "SSH", "group_path": ["Prod"], "username": "ops"}]})),
-            "ssh_download" => Ok(json!({"outcome": "succeeded", "remote_path": payload["remote_path"], "encoding": "text", "size": 5, "content": "hello"})),
-            _ => Err(ProtocolError::new(ErrorCode::Declined, Some("Owner\nrefused\taccess"))),
+            "list_entries" => Ok(
+                json!({"entries": [{"id": uuid_v4_str(2), "title": "SSH", "group_path": ["Prod"], "username": "ops"}]}),
+            ),
+            "ssh_download" => Ok(
+                json!({"outcome": "succeeded", "remote_path": payload["remote_path"], "encoding": "text", "size": 5, "content": "hello"}),
+            ),
+            _ => Err(ProtocolError::new(
+                ErrorCode::Declined,
+                Some("Owner\nrefused\taccess"),
+            )),
         }
     }));
 
@@ -1316,7 +1377,28 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
                 "vault": uuid_v4_str(1),
                 "entry": uuid_v4_str(2),
                 "reuse_minutes": 15,
-                "request": {"origin": "https://pve.example.com/", "login": {}, "connect": {}, "socket": {}}
+                "request": {
+                    "origin": "https://pve.example.com/",
+                    "login": {
+                        "path": "/api2/json/access/ticket",
+                        "form": {"username": "{{username}}", "password": "{{password}}"},
+                        "capture": {"cookie": "/data/ticket", "csrf": "/data/CSRFPreventionToken"}
+                    },
+                    "connect": {
+                        "method": "POST",
+                        "path": "/api2/json/nodes/pve/qemu/103/vncproxy",
+                        "auth": "session",
+                        "headers": {"Cookie": "PVEAuthCookie={{session.cookie}}", "CSRFPreventionToken": "{{session.csrf}}"},
+                        "form": {"websocket": "1"},
+                        "capture": {"vnc": "/data/ticket", "port": "/data/port", "vnc_password": "/data/password"}
+                    },
+                    "socket": {
+                        "path": "/api2/json/nodes/pve/qemu/103/vncwebsocket",
+                        "headers": {"Cookie": "PVEAuthCookie={{session.cookie}}"},
+                        "query": {"port": "{{session.port}}", "vncticket": "{{session.vnc}}"},
+                        "password": "{{session.vnc_password}}"
+                    }
+                }
             }
         }),
         json!({"name": "console_input", "arguments": {"console": uuid_v4_str(20), "events": [{"key": "Ctrl+C"}, {"text": "ls"}, {"x": 10, "y": 20}]}}),
@@ -1330,7 +1412,11 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
 
     for call in tool_calls {
         let res = runner.call_tool(&call).await;
-        assert_eq!(res["isError"], Value::Bool(false), "failed tool {call:?}: {res:?}");
+        assert_eq!(
+            res["isError"],
+            Value::Bool(false),
+            "failed tool {call:?}: {res:?}"
+        );
     }
 
     // Verify list_entries deduplicated fields.
@@ -1419,7 +1505,8 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
     {
         use std::os::unix::fs::PermissionsExt;
         let unsafe_dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(unsafe_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(unsafe_dir.path(), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         let err = McpRunner::new(
             broker.clone(),
             RunnerMode::FixedProfile {

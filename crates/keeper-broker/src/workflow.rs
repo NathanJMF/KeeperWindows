@@ -10,9 +10,10 @@ use keeper_core::usage::{
     CaptureValue, CredentialUse, WorkflowManifest, WorkflowStep, WorkflowStepKind,
 };
 use keeper_policy::{
-    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, Item, now_unix_secs,
+    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore, Item,
+    ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
 };
-use keeper_transports::contract::HttpsResultRequest;
+use keeper_transports::contract::{HttpsResultRequest, TransportError};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,7 +50,6 @@ struct WorkflowRecord {
     receipts: BTreeMap<String, Uuid>,
     completed: HashSet<String>,
     captures: HashMap<String, CaptureValue>,
-    next_step_idx: usize,
     expires_at: Instant,
 }
 
@@ -114,7 +114,6 @@ impl WorkflowAccess {
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         let env = self.scoped.parse_and_check_request(req_val, ctx).await?;
-        secrets_out.extend(env.secrets.clone());
 
         let _ = self.scoped.charge_rate_limit(
             &ctx.caller,
@@ -179,8 +178,16 @@ impl WorkflowAccess {
                         .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
                 let wf_id = req_uuid_field(env.obj, "workflow")?;
                 let step_name = req_nonempty_str(env.obj, "step")?.to_owned();
-                self.run_step(grant, ctx, &env.attribution, wf_id, &step_name, secrets_out)
-                    .await
+                self.run_step(
+                    grant,
+                    ctx,
+                    &env.attribution,
+                    wf_id,
+                    &step_name,
+                    req_val,
+                    secrets_out,
+                )
+                .await
             }
             other => Err(proto_err(
                 ErrorCode::InvalidRequest,
@@ -296,7 +303,7 @@ impl WorkflowAccess {
             });
             if !allowed {
                 return Err(proto_err(
-                    ErrorCode::Declined,
+                    ErrorCode::Ineligible,
                     "Token does not approve workflow origin or entry.",
                 )
                 .into());
@@ -337,25 +344,79 @@ impl WorkflowAccess {
 
         let is_enrollment = pending_workflow_draft.is_some();
         let has_cert = manifest.certificate_sha256.is_some();
-        self.scoped
-            .request_owner_approval(
-                ctx,
-                &grant,
-                attribution,
-                "Review workflow".to_owned(),
-                manifest
-                    .steps
-                    .iter()
-                    .map(|s| format!("{}: {:?}", s.name, s.kind))
-                    .collect(),
-                Some(origin_url.clone()),
-                |t| {
-                    t.workflow_review = true;
-                    t.workflow_enrollment = is_enrollment;
-                    t.trusts_certificate = has_cert;
-                },
-            )
-            .await?;
+        let (workflow_auto_approved, cert_pin_to_trust) = {
+            let st = self.scoped.lock_state();
+            let curr_rev = st
+                .workspace
+                .credential_revision(manifest.vault, manifest.entry)
+                .unwrap_or_default();
+            let mut cert_ok = true;
+            let mut cert_trust: Option<(String, String, Vec<Option<String>>)> = None;
+            if let Some(ref cert_fp) = manifest.certificate_sha256 {
+                let (pins, trusted, _first, changed) = GrantStore::result_certificate_status(
+                    &grant,
+                    manifest.vault,
+                    manifest.entry,
+                    &curr_rev,
+                    &origin_url,
+                    cert_fp,
+                );
+                if changed {
+                    return Err(proto_err(
+                        ErrorCode::Revoked,
+                        "Workflow TLS certificate pin mismatches previously approved pin.",
+                    )
+                    .into());
+                }
+                if !trusted {
+                    let (auto_pins, _t2, auto_pin) = st.grants.result_certificate_auto_pin(
+                        &st.workspace,
+                        &grant,
+                        manifest.vault,
+                        manifest.entry,
+                        &curr_rev,
+                        &origin_url,
+                        cert_fp,
+                    );
+                    cert_ok = auto_pin;
+                    cert_trust = Some((
+                        curr_rev,
+                        cert_fp.clone(),
+                        if auto_pins.is_empty() { pins } else { auto_pins },
+                    ));
+                }
+            }
+            let auto_ok = !is_enrollment
+                && cert_ok
+                && !st.workspace.requires_review(ReviewActionKey::UseHttps)
+                && !st.workspace.requires_review(ReviewActionKey::ReadResults)
+                && st
+                    .workspace
+                    .scoped_auto_approval_enabled(ScopedAutoApprovalKey::Workflow);
+            (auto_ok, cert_trust)
+        };
+
+        if !workflow_auto_approved {
+            self.scoped
+                .request_owner_approval(
+                    ctx,
+                    &grant,
+                    attribution,
+                    "Review workflow".to_owned(),
+                    manifest
+                        .steps
+                        .iter()
+                        .map(|s| format!("{}: {:?}", s.name, s.kind))
+                        .collect(),
+                    Some(origin_url.clone()),
+                    |t| {
+                        t.workflow_review = true;
+                        t.workflow_enrollment = is_enrollment;
+                        t.trusts_certificate = has_cert;
+                    },
+                )
+                .await?;
+        }
 
         let tok_str = uuid_str(grant.id);
         let wf_id_str = uuid_str(manifest.id);
@@ -363,6 +424,19 @@ impl WorkflowAccess {
             let mut st = self.scoped.lock_state();
             if let Some(draft) = pending_workflow_draft {
                 st.grants.issue_workflow(draft)?;
+            }
+            if let Some((curr_rev, cert_fp, expected_pins)) = cert_pin_to_trust {
+                let _ = st.grants.trust_result_certificate(
+                    grant.id,
+                    grant.generation,
+                    manifest.vault,
+                    manifest.entry,
+                    &curr_rev,
+                    &origin_url,
+                    &cert_fp,
+                    &expected_pins,
+                    now_unix_secs(),
+                );
             }
             match st.activity.claim_workflow(&tok_str, &wf_id_str, &digest)? {
                 ClaimOutcome::Claimed => {}
@@ -382,7 +456,14 @@ impl WorkflowAccess {
                 workflow_id: Some(&wf_id_str),
                 ..Default::default()
             })?;
-            st.activity.authorize(event_id, "Approved")?;
+            st.activity.authorize(
+                event_id,
+                if workflow_auto_approved {
+                    "Auto approved scoped workflow"
+                } else {
+                    "Approved"
+                },
+            )?;
             st.activity.finish(
                 event_id,
                 FinishActivity {
@@ -421,7 +502,6 @@ impl WorkflowAccess {
                     receipts: receipts.clone(),
                     completed: HashSet::new(),
                     captures: HashMap::new(),
-                    next_step_idx: 0,
                     expires_at: now + Duration::from_secs(expires_secs),
                 },
             );
@@ -460,6 +540,7 @@ impl WorkflowAccess {
         Ok(workflow_summary_json(&uuid_str(rec.manifest.id), rem, &rec.receipts))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_step(
         &self,
         grant: Grant,
@@ -467,9 +548,10 @@ impl WorkflowAccess {
         attribution: &Attribution,
         wf_id: Uuid,
         step_name: &str,
+        raw_req: &Value,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        let (rec_snapshot, step_idx, step) = {
+        let (rec_snapshot, step) = {
             let mut ws = self.state.lock();
             ws.prune();
             let Some(rec) = ws.workflows.get(&wf_id) else {
@@ -500,14 +582,9 @@ impl WorkflowAccess {
                 )
                 .into());
             }
-            if idx != rec.next_step_idx {
-                return Err(proto_err(
-                    ErrorCode::InvalidRequest,
-                    "Workflow steps must be executed in approved order.",
-                )
-                .into());
-            }
-            (rec.clone(), idx, rec.manifest.steps[idx].clone())
+            // Independent steps may execute in any order; declared {step}/$from capture
+            // dependencies are enforced during resolve_step_bindings/substitute_text_captures.
+            (rec.clone(), rec.manifest.steps[idx].clone())
         };
 
         let resolved_request = resolve_step_bindings(&step.request, &rec_snapshot.captures)?;
@@ -516,53 +593,40 @@ impl WorkflowAccess {
             None => None,
         };
 
-        let mut step_descriptor = Map::new();
-        step_descriptor.insert("type".to_owned(), Value::String("https_results".to_owned()));
-        step_descriptor.insert("origin".to_owned(), Value::String(rec_snapshot.origin.clone()));
-        if let Some(ref cert) = rec_snapshot.manifest.certificate_sha256 {
-            step_descriptor.insert("certificate_sha256".to_owned(), Value::String(cert.clone()));
-        }
-        if let Some(ref login) = rec_snapshot.manifest.login {
-            step_descriptor.insert(
-                "login".to_owned(),
-                serde_json::to_value(login).unwrap_or(Value::Null),
-            );
-        }
-        step_descriptor.insert("request".to_owned(), resolved_request);
-        let result_proj = step.result.clone().unwrap_or(keeper_core::usage::ResultProjection {
-            path: String::new(),
-            columns: Some(vec!["id".to_owned()]),
-            scalar: None,
-            headers: None,
-        });
-        step_descriptor.insert(
-            "result".to_owned(),
-            serde_json::to_value(&result_proj).unwrap_or_else(|_| json!({"path": ""})),
-        );
-        if matches!(step.kind, WorkflowStepKind::Write) {
-            step_descriptor.insert("approve_write_once".to_owned(), Value::Bool(true));
-        }
-
-        let desc_val = Value::Object(step_descriptor);
         let vault_id = rec_snapshot.manifest.vault;
         let entry_id = rec_snapshot.manifest.entry;
 
         match step.kind {
             WorkflowStepKind::Console => {
+                let mut console_desc = resolved_request;
+                if let Some(obj) = console_desc.as_object_mut() {
+                    obj.entry("origin".to_owned())
+                        .or_insert_with(|| Value::String(rec_snapshot.origin.clone()));
+                    if let Some(ref cert) = rec_snapshot.manifest.certificate_sha256 {
+                        obj.entry("certificate_sha256".to_owned())
+                            .or_insert_with(|| Value::String(cert.clone()));
+                    }
+                    if let Some(ref login) = rec_snapshot.manifest.login {
+                        obj.entry("login".to_owned())
+                            .or_insert_with(|| serde_json::to_value(login).unwrap_or(Value::Null));
+                    }
+                }
                 let res = self
                     .console
                     .open_console(
                         grant,
                         vault_id,
                         entry_id,
-                        desc_val,
+                        console_desc,
+                        raw_req,
                         None,
+                        true,
                         ctx,
                         attribution,
                         secrets_out,
                     )
                     .await?;
-                self.mark_step_done(wf_id, step_idx, step_name, None);
+                self.mark_step_done(wf_id, step_name, None);
                 Ok(res)
             }
             WorkflowStepKind::Guest => {
@@ -572,6 +636,19 @@ impl WorkflowAccess {
                 let cmd = resolved_cmd.ok_or_else(|| {
                     proto_err(ErrorCode::InvalidRequest, "Guest workflow step missing command.")
                 })?;
+                let mut guest_desc = resolved_request;
+                if let Some(obj) = guest_desc.as_object_mut() {
+                    obj.entry("origin".to_owned())
+                        .or_insert_with(|| Value::String(rec_snapshot.origin.clone()));
+                    if let Some(ref cert) = rec_snapshot.manifest.certificate_sha256 {
+                        obj.entry("certificate_sha256".to_owned())
+                            .or_insert_with(|| Value::String(cert.clone()));
+                    }
+                    if let Some(ref login) = rec_snapshot.manifest.login {
+                        obj.entry("login".to_owned())
+                            .or_insert_with(|| serde_json::to_value(login).unwrap_or(Value::Null));
+                    }
+                }
                 let res = self
                     .guest
                     .run_guest(
@@ -579,18 +656,49 @@ impl WorkflowAccess {
                         vault_id,
                         entry_id,
                         receipt_id,
-                        desc_val,
+                        guest_desc,
+                        raw_req,
                         cmd,
                         None,
+                        true,
                         ctx,
                         attribution,
                         secrets_out,
                     )
                     .await?;
-                self.mark_step_done(wf_id, step_idx, step_name, None);
+                self.mark_step_done(wf_id, step_name, None);
                 Ok(res)
             }
             WorkflowStepKind::Write => {
+                let mut step_descriptor = Map::new();
+                step_descriptor.insert("type".to_owned(), Value::String("https_results".to_owned()));
+                step_descriptor.insert("origin".to_owned(), Value::String(rec_snapshot.origin.clone()));
+                if let Some(ref cert) = rec_snapshot.manifest.certificate_sha256 {
+                    step_descriptor
+                        .insert("certificate_sha256".to_owned(), Value::String(cert.clone()));
+                }
+                if let Some(ref login) = rec_snapshot.manifest.login {
+                    step_descriptor.insert(
+                        "login".to_owned(),
+                        serde_json::to_value(login).unwrap_or(Value::Null),
+                    );
+                }
+                step_descriptor.insert("request".to_owned(), resolved_request);
+                let result_proj =
+                    step.result
+                        .clone()
+                        .unwrap_or(keeper_core::usage::ResultProjection {
+                            path: String::new(),
+                            columns: Some(vec!["id".to_owned()]),
+                            scalar: None,
+                            headers: None,
+                        });
+                step_descriptor.insert(
+                    "result".to_owned(),
+                    serde_json::to_value(&result_proj).unwrap_or_else(|_| json!({"path": ""})),
+                );
+                step_descriptor.insert("approve_write_once".to_owned(), Value::Bool(true));
+                let desc_val = Value::Object(step_descriptor);
                 let receipt_id = *rec_snapshot.receipts.get(step_name).ok_or_else(|| {
                     proto_err(ErrorCode::WorkflowUnavailable, "Missing step receipt.")
                 })?;
@@ -599,10 +707,10 @@ impl WorkflowAccess {
                     ctx,
                     attribution,
                     &rec_snapshot,
-                    step_idx,
                     &step,
                     receipt_id,
                     desc_val,
+                    raw_req,
                     secrets_out,
                 )
                 .await
@@ -617,10 +725,10 @@ impl WorkflowAccess {
         ctx: &BrokerRequestContext,
         attribution: &Attribution,
         rec: &WorkflowRecord,
-        step_idx: usize,
         step: &WorkflowStep,
         receipt_id: Uuid,
         descriptor: Value,
+        raw_req: &Value,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
         let tok_str = uuid_str(grant.id);
@@ -687,6 +795,7 @@ impl WorkflowAccess {
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
             .await?;
+        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
         let resp = self
             .scoped
             .transport_backend()
@@ -768,7 +877,7 @@ impl WorkflowAccess {
                     )?;
                 }
 
-                self.mark_step_done(rec.manifest.id, step_idx, &step.name, captured_for_step);
+                self.mark_step_done(rec.manifest.id, &step.name, captured_for_step);
 
                 if is_ack {
                     Ok(json!({
@@ -811,6 +920,35 @@ impl WorkflowAccess {
                     "http_status": res.status,
                 }))
             }
+            Err(TransportError::HttpStatus { status, body }) => {
+                let raw_detail = body
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| format!("HTTP request failed with status {status}."));
+                let clean = scrub_detail(&raw_detail, &borrowed);
+                let st = self.scoped.lock_state();
+                let _ = st.activity.advance_write(
+                    &tok_str,
+                    &rec_str,
+                    "dispatching",
+                    "failed",
+                    Some(status as i64),
+                    None,
+                );
+                st.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        status: Some(status as i64),
+                        detail: Some(&clean),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(json!({
+                    "outcome": "failed",
+                    "http_status": status,
+                    "error_detail": clean,
+                }))
+            }
             Err(err) => {
                 let clean = scrub_detail(&err.to_string(), &borrowed);
                 let st = self.scoped.lock_state();
@@ -841,16 +979,12 @@ impl WorkflowAccess {
     fn mark_step_done(
         &self,
         wf_id: Uuid,
-        step_idx: usize,
         step_name: &str,
         captured: Option<CaptureValue>,
     ) {
         let mut ws = self.state.lock();
         if let Some(rec) = ws.workflows.get_mut(&wf_id) {
             rec.completed.insert(step_name.to_owned());
-            if rec.next_step_idx == step_idx {
-                rec.next_step_idx = step_idx + 1;
-            }
             if let Some(cap) = captured {
                 rec.captures.insert(step_name.to_owned(), cap);
             }
