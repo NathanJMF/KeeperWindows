@@ -37,14 +37,57 @@ const MAX_CAPTURE_VALUE_LEN: usize = 4096;
 const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
 
+/// Maximum projected rows allowed in a single `https_results` response (`result_delivery.py:MAX_ROWS`).
+pub const MAX_ROWS: usize = 512;
+/// Maximum serialized byte size of a projected `https_results` JSON payload (`result_delivery.py:RESULT_LIMIT`).
+pub const RESULT_LIMIT: usize = 256 * 1024;
+
+const PRIVATE_RESULT_COLUMNS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "ticket",
+    "csrfpreventiontoken",
+    "authorization",
+    "cookie",
+    "setcookie",
+    "session",
+    "apikey",
+    "privatekey",
+    "accesstoken",
+    "refreshtoken",
+    "csrftoken",
+    "credential",
+    "credentials",
+];
+
 const FORBIDDEN_RESULT_HEADERS: &[&str] = &[
     "set-cookie",
     "set-cookie2",
     "authorization",
+    "authentication-info",
+    "x-auth-token",
+    "x-csrf-token",
     "proxy-authenticate",
     "www-authenticate",
     "cookie",
 ];
+
+fn is_private_result_column(name: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let whole = norm(name);
+    if PRIVATE_RESULT_COLUMNS.contains(&whole.as_str()) {
+        return true;
+    }
+    name.split('.')
+        .any(|seg| PRIVATE_RESULT_COLUMNS.contains(&norm(seg).as_str()))
+}
 
 #[derive(Debug, Clone)]
 struct CachedSession {
@@ -543,6 +586,20 @@ fn validate_projection_descriptor(proj: &ResultProjection) -> Result<(), Transpo
             return Err(TransportError::InvalidUsage(
                 "result.columns must contain 1 to 32 entries".to_string(),
             ));
+        }
+        for col in cols {
+            if col.trim().is_empty() || is_private_result_column(col) {
+                return Err(TransportError::InvalidUsage(format!(
+                    "result column '{col}' is private and cannot be projected"
+                )));
+            }
+        }
+    }
+    if let Some(scalar_col) = &proj.scalar {
+        if scalar_col.trim().is_empty() || is_private_result_column(scalar_col) {
+            return Err(TransportError::InvalidUsage(format!(
+                "result scalar column '{scalar_col}' is private and cannot be projected"
+            )));
         }
     }
     if let Some(hdrs) = &proj.headers {
@@ -1298,7 +1355,14 @@ fn build_projected_payload(
     if let Some(hdrs) = exported_headers {
         obj.insert("headers".to_string(), Value::Object(hdrs));
     }
-    Ok(Value::Object(obj))
+    let payload = Value::Object(obj);
+    let encoded_len = serde_json::to_vec(&payload)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len > RESULT_LIMIT {
+        return Err(TransportError::TooLarge);
+    }
+    Ok(payload)
 }
 
 fn project_headers(
@@ -1347,6 +1411,9 @@ fn project_json_result(doc: &Value, proj: &ResultProjection) -> Result<Value, Tr
                 target, cols,
             )?)])),
             Value::Array(items) => {
+                if items.len() > MAX_ROWS {
+                    return Err(TransportError::TooLarge);
+                }
                 let mut rows = Vec::with_capacity(items.len());
                 for item in items {
                     if !item.is_object() {
@@ -1390,10 +1457,20 @@ fn project_object_columns(
     let mut row = Map::new();
     let mut seen = BTreeSet::new();
     for col in cols {
+        if is_private_result_column(col) {
+            return Err(TransportError::InvalidUsage(format!(
+                "result column '{col}' is private and cannot be projected"
+            )));
+        }
         if !seen.insert(col.as_str()) {
             continue;
         }
         let val = extract_dotted_field(obj, col).unwrap_or(Value::Null);
+        if !is_json_scalar(&val) {
+            return Err(TransportError::Unavailable(format!(
+                "projected column '{col}' resolved to a non-scalar JSON value"
+            )));
+        }
         row.insert(col.clone(), val);
     }
     Ok(row)

@@ -41,6 +41,8 @@ const PROTECTED_OVERRIDE_VARS: &[&str] = &[
     "PROGRAMFILES(X86)",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "ALL_PROXY",
@@ -561,13 +563,56 @@ impl Drop for StagedInputFile {
     }
 }
 
+/// Safety margin (in seconds) by which the WFP filter lease must exceed the child Job Object
+/// timeout so dynamic WFP rules never expire while the AppContainer process is still running.
+#[cfg(any(windows, test))]
+pub(crate) const WFP_LEASE_SAFETY_MARGIN_SECS: u64 = 5;
+
+/// Computes `(wfp_lifetime_sec, effective_child_timeout)` guaranteeing that the WFP filter lease
+/// outlives the child Job Object timeout by at least [`WFP_LEASE_SAFETY_MARGIN_SECS`] seconds
+/// within `MIN_WFP_LIFETIME_SEC..=MAX_WFP_LIFETIME_SEC`.
+#[cfg(any(windows, test))]
+pub(crate) fn compute_wfp_lease_and_child_timeout(
+    requested_scope_timeout: std::time::Duration,
+) -> (u32, std::time::Duration) {
+    use keeper_win_sandbox::wfp::{MAX_WFP_LIFETIME_SEC, MIN_WFP_LIFETIME_SEC};
+
+    let wfp_lifetime_sec = u32::try_from(requested_scope_timeout.as_secs().saturating_add(60))
+        .unwrap_or(MAX_WFP_LIFETIME_SEC)
+        .clamp(MIN_WFP_LIFETIME_SEC, MAX_WFP_LIFETIME_SEC);
+    let max_child_secs = u64::from(wfp_lifetime_sec)
+        .saturating_sub(WFP_LEASE_SAFETY_MARGIN_SECS)
+        .max(1);
+    let effective_child_timeout =
+        requested_scope_timeout.min(std::time::Duration::from_secs(max_child_secs));
+    (wfp_lifetime_sec, effective_child_timeout)
+}
+
 /// Maps sandbox child completion (or timeout) to a broker [`CommandOutcome`] respecting `opaque`.
+///
+/// For `opaque == true`, once the child was actually launched, ANY post-dispatch outcome (exit 0,
+/// non-zero exit, missing exit status, or timeout) returns `Ok` with the true observed outcome
+/// (`"succeeded"`, `"failed"`, or `"timed_out"`) so `ScopedBroker::finish_command_audit` can log
+/// the real outcome to owner SQLite Activity while always returning `{"outcome":"dispatched"}`
+/// to the agent without a timeout oracle.
 #[cfg(any(windows, test))]
 pub(crate) fn map_command_exit_outcome(
     exit_code: Option<u32>,
     timed_out: bool,
     opaque: bool,
 ) -> BrokerResult<CommandOutcome> {
+    if opaque {
+        let observed = if timed_out {
+            "timed_out"
+        } else if exit_code == Some(0) {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        return Ok(CommandOutcome {
+            outcome: observed.to_owned(),
+        });
+    }
     if timed_out {
         return Err(BrokerError::Protocol(proto_err(
             ErrorCode::Unavailable,
@@ -580,13 +625,7 @@ pub(crate) fn map_command_exit_outcome(
             "Sandboxed command execution did not report an exit status.",
         )));
     };
-    let outcome = if opaque {
-        "dispatched"
-    } else if code == 0 {
-        "succeeded"
-    } else {
-        "failed"
-    };
+    let outcome = if code == 0 { "succeeded" } else { "failed" };
     Ok(CommandOutcome {
         outcome: outcome.to_owned(),
     })
@@ -640,9 +679,7 @@ mod windows_exec {
     use keeper_win_sandbox::appcontainer::windows_appcontainer::{
         export_windows_root_cas_to_pem, WinAppContainerProfile, WinJobObject,
     };
-    use keeper_win_sandbox::appcontainer::{
-        AppContainerLoopbackExemption, IsolatedSandboxDir, NetworkTransportSpec,
-    };
+    use keeper_win_sandbox::appcontainer::{IsolatedSandboxDir, NetworkTransportSpec};
     use keeper_win_sandbox::ipc::windows_pipe::{WindowsNamedPipeClient, WindowsNamedPipeServer};
     use keeper_win_sandbox::ipc::{build_pipe_sddl, LocalTransportServer, PipeServerConfig};
     use keeper_win_sandbox::paths::windows_paths::verify_trusted_executable;
@@ -652,8 +689,7 @@ mod windows_exec {
     use keeper_win_sandbox::wfp::windows_wfp::WindowsWfpManager;
     use keeper_win_sandbox::wfp::{
         validate_wfp_policy, wfp_pipe_path, NetworkIsolationMode, WfpBackend, WfpFilterPlan,
-        WfpHelperClient, WfpHelperRequest, WfpPolicyCheck, MAX_WFP_LIFETIME_SEC,
-        MIN_WFP_LIFETIME_SEC,
+        WfpHelperClient, WfpHelperRequest, WfpPolicyCheck,
     };
     use keeper_win_sandbox::SandboxError;
     use tokio::net::TcpStream;
@@ -661,8 +697,9 @@ mod windows_exec {
     use zeroize::Zeroizing;
 
     use super::{
-        build_isolated_environment, encode_utf16_env_block, map_command_exit_outcome,
-        unavailable_sandbox_error, SandboxLaunchPlan, SandboxNetworkPlan, StagedInputFile,
+        build_isolated_environment, compute_wfp_lease_and_child_timeout, encode_utf16_env_block,
+        map_command_exit_outcome, unavailable_sandbox_error, SandboxLaunchPlan, SandboxNetworkPlan,
+        StagedInputFile,
     };
     use crate::error::BrokerResult;
     use crate::scoped::{CommandOutcome, CommandRequest};
@@ -973,6 +1010,18 @@ mod windows_exec {
             }
         };
 
+        let (wfp_lease_lifetime_sec, effective_scope_timeout) = match &plan.network {
+            SandboxNetworkPlan::Networked {
+                transport: NetworkTransportSpec::Socks5HttpsProxy { .. },
+                ..
+            } => {
+                let (life, eff) =
+                    compute_wfp_lease_and_child_timeout(plan.spec.limits.scope_timeout);
+                (Some(life), eff)
+            }
+            _ => (None, plan.spec.limits.scope_timeout),
+        };
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
 
@@ -1136,7 +1185,7 @@ mod windows_exec {
 
             #[allow(clippy::missing_transmute_annotations)]
             let proc_raw: *mut c_void = unsafe { std::mem::transmute(proc_guard.raw()) };
-            let deadline = Instant::now() + blocking_plan.spec.limits.scope_timeout;
+            let deadline = Instant::now() + effective_scope_timeout;
             let mut timed_out = false;
             loop {
                 if blocking_cancel.load(Ordering::Acquire) {
@@ -1214,7 +1263,6 @@ mod windows_exec {
 
         let mut wfp_pipe_lease: Option<ActiveWfpPipeLease> = None;
         let mut wfp_direct_mgr: Option<WindowsWfpManager> = None;
-        let mut loopback_exemption: Option<AppContainerLoopbackExemption> = None;
         let mut prompt_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut proxy_pipe_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -1247,9 +1295,10 @@ mod windows_exec {
 
                     match transport {
                         NetworkTransportSpec::Socks5HttpsProxy { .. } => {
-                            let wfp_lifetime_sec = (plan.spec.limits.scope_timeout.as_secs().max(1)
-                                as u32)
-                                .clamp(MIN_WFP_LIFETIME_SEC, MAX_WFP_LIFETIME_SEC);
+                            let wfp_lifetime_sec = wfp_lease_lifetime_sec.unwrap_or_else(|| {
+                                compute_wfp_lease_and_child_timeout(plan.spec.limits.scope_timeout)
+                                    .0
+                            });
                             let wfp_pipe = wfp_pipe_path(&prep.owner_sid).map_err(|e| {
                                 unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                             })?;
@@ -1324,13 +1373,6 @@ mod windows_exec {
                             .map_err(|e| {
                                 unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                             })?;
-
-                            // Grant ephemeral AppContainer loopback exemption so the child can
-                            // reach 127.0.0.1:<relay_port> (revoked automatically on drop).
-                            loopback_exemption =
-                                Some(AppContainerLoopbackExemption::grant(&prep.ac_sid).map_err(
-                                    |e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets),
-                                )?);
                         }
                         NetworkTransportSpec::ProxyCommandNamedPipe { pipe_endpoint } => {
                             validate_wfp_policy(&WfpPolicyCheck {
@@ -1488,7 +1530,6 @@ mod windows_exec {
             let _ =
                 tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke)).await;
         }
-        drop(loopback_exemption);
         drop(wfp_direct_mgr);
         if let Some(r) = relay {
             r.shutdown().await;
@@ -1848,19 +1889,58 @@ mod tests {
     }
 
     #[test]
+    fn wfp_lease_lifetime_strictly_exceeds_effective_child_timeout() {
+        use keeper_win_sandbox::appcontainer::NETWORK_SCOPE_TIMEOUT;
+        use keeper_win_sandbox::wfp::MAX_WFP_LIFETIME_SEC;
+        use std::time::Duration;
+
+        // Default 22s networked scope timeout gets full 30s WFP lease (8s margin).
+        let (lease, child) = compute_wfp_lease_and_child_timeout(NETWORK_SCOPE_TIMEOUT);
+        assert_eq!(lease, MAX_WFP_LIFETIME_SEC);
+        assert_eq!(child, NETWORK_SCOPE_TIMEOUT);
+        assert!(u64::from(lease) >= child.as_secs() + WFP_LEASE_SAFETY_MARGIN_SECS);
+
+        // Oversized requested timeout is clamped strictly below lease - safety margin so
+        // the Job Object always terminates before WFP filters can expire.
+        let (lease_big, child_big) = compute_wfp_lease_and_child_timeout(Duration::from_secs(120));
+        assert_eq!(lease_big, MAX_WFP_LIFETIME_SEC);
+        assert!(u64::from(lease_big) >= child_big.as_secs() + WFP_LEASE_SAFETY_MARGIN_SECS);
+        assert_eq!(
+            child_big,
+            Duration::from_secs(u64::from(MAX_WFP_LIFETIME_SEC) - WFP_LEASE_SAFETY_MARGIN_SECS)
+        );
+    }
+
+    #[test]
     fn failure_mapping_and_exit_status_respect_opaque_and_scrub_secrets() {
+        // Opaque commands preserve the true observed outcome for owner SQLite Activity while
+        // `ScopedBroker::finish_command_audit` always returns `{"outcome":"dispatched"}` to agents.
         assert_eq!(
             map_command_exit_outcome(Some(0), false, true).unwrap(),
             CommandOutcome {
-                outcome: "dispatched".to_owned()
+                outcome: "succeeded".to_owned()
             }
         );
         assert_eq!(
             map_command_exit_outcome(Some(1), false, true).unwrap(),
             CommandOutcome {
-                outcome: "dispatched".to_owned()
+                outcome: "failed".to_owned()
             }
         );
+        assert_eq!(
+            map_command_exit_outcome(None, true, true).unwrap(),
+            CommandOutcome {
+                outcome: "timed_out".to_owned()
+            }
+        );
+        assert_eq!(
+            map_command_exit_outcome(None, false, true).unwrap(),
+            CommandOutcome {
+                outcome: "failed".to_owned()
+            }
+        );
+
+        // Non-opaque commands report exit status and fail closed on timeout / missing exit status.
         assert_eq!(
             map_command_exit_outcome(Some(0), false, false).unwrap(),
             CommandOutcome {
@@ -1874,10 +1954,9 @@ mod tests {
             }
         );
 
-        // Timeouts and missing exit codes fail closed with Unavailable (never fake success).
-        let timeout_opaque = map_command_exit_outcome(Some(0), true, true).unwrap_err();
+        let timeout_non_opaque = map_command_exit_outcome(Some(0), true, false).unwrap_err();
         assert_eq!(
-            timeout_opaque.into_protocol_error(&[]).error,
+            timeout_non_opaque.into_protocol_error(&[]).error,
             ErrorCode::Unavailable
         );
         let missing_code = map_command_exit_outcome(None, false, false).unwrap_err();
@@ -1908,5 +1987,104 @@ mod tests {
         );
         let err = run_sandboxed_command(req).await.unwrap_err();
         assert_eq!(err.into_protocol_error(&[]).error, ErrorCode::Unavailable);
+    }
+
+    /// Live Windows integration smoke test exercising the full production `SandboxCommandRunner`:
+    /// Medium-IL broker -> LocalSystem `KeeperWfpHelper` (`O:BAG:SY` pipe + 4 WFP ALE filters +
+    /// `AppContainerLoopbackExemption`) -> ephemeral Low-IL AppContainer + Job Object ->
+    /// `keeper-prompt.exe` over `S:(ML;;NW;;;LW)` Low-IL SACL prompt pipe -> secret verification
+    /// AND direct-egress block verification (`curl.exe --noproxy *`).
+    ///
+    /// Run explicitly on a machine with Keeper installed (`KeeperWfpHelper` service running and
+    /// `C:\ProgramData\Keeper\bin\keeper-prompt.exe` present):
+    /// `cargo test -p keeper-broker live_appcontainer_wfp_and_prompt_pipe_smoke -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[ignore = "requires installed KeeperWfpHelper service and C:\\ProgramData\\Keeper\\bin\\keeper-prompt.exe"]
+    #[tokio::test]
+    async fn live_appcontainer_wfp_and_prompt_pipe_smoke() {
+        // 1. Positive E2E: AppContainer receives CURL_CA_BUNDLE + GIT_SSL_CAINFO + default
+        //    KEEPER_GENERIC_PROMPT=1 and fetches exact secret via keeper-prompt.exe over Low-IL SACL pipe.
+        let cmd = vec![
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+            "/c".to_owned(),
+            concat!(
+                "if not defined CURL_CA_BUNDLE exit /b 11 & ",
+                "if not defined GIT_SSL_CAINFO exit /b 12 & ",
+                "for /f \"delims=\" %P in ('\"%GIT_ASKPASS%\" \"user@host password:\"') do ",
+                "(if \"%P\"==\"pw-live-ac-secret\" (exit /b 0) else (exit /b 13)) & ",
+                "exit /b 14"
+            )
+            .to_owned(),
+        ];
+        let spec = CommandSandboxSpec::networked(
+            cmd.clone(),
+            "https://example.com/",
+            NetworkTransportSpec::Socks5HttpsProxy {
+                relay_port: 49200,
+                socks_username: "kpr_smoke".to_owned(),
+            },
+            "GIT_ASKPASS",
+            None,
+            BTreeMap::new(),
+        );
+        let ok_req = CommandRequest {
+            command: cmd,
+            stdin: None,
+            input_bytes: None,
+            origin: Some("https://example.com/".to_owned()),
+            prompt_variable: Some("GIT_ASKPASS".to_owned()),
+            prompt_contains: None,
+            environment: BTreeMap::new(),
+            secret: sample_secret("pw-live-ac-secret"),
+            spec,
+            opaque: false,
+        };
+        let ok_out = run_sandboxed_command(ok_req)
+            .await
+            .expect("AppContainer networked_command + WFP + prompt pipe must succeed");
+        assert_eq!(
+            ok_out.outcome, "succeeded",
+            "expected cmd.exe exit 0 verifying env + keeper-prompt secret delivery"
+        );
+
+        // 2. Negative E2E: direct non-loopback egress bypassing HTTPS_PROXY MUST be blocked by WFP!
+        let egress_cmd = vec![
+            r"C:\Windows\System32\curl.exe".to_owned(),
+            "--noproxy".to_owned(),
+            "*".to_owned(),
+            "--max-time".to_owned(),
+            "3".to_owned(),
+            "https://1.1.1.1/".to_owned(),
+        ];
+        let egress_spec = CommandSandboxSpec::networked(
+            egress_cmd.clone(),
+            "https://example.com/",
+            NetworkTransportSpec::Socks5HttpsProxy {
+                relay_port: 49200,
+                socks_username: "kpr_smoke".to_owned(),
+            },
+            "GIT_ASKPASS",
+            None,
+            BTreeMap::new(),
+        );
+        let egress_req = CommandRequest {
+            command: egress_cmd,
+            stdin: None,
+            input_bytes: None,
+            origin: Some("https://example.com/".to_owned()),
+            prompt_variable: Some("GIT_ASKPASS".to_owned()),
+            prompt_contains: None,
+            environment: BTreeMap::new(),
+            secret: sample_secret("pw-live-ac-secret"),
+            spec: egress_spec,
+            opaque: false,
+        };
+        let egress_out = run_sandboxed_command(egress_req)
+            .await
+            .expect("WFP-blocked curl should exit cleanly with non-zero exit code");
+        assert_eq!(
+            egress_out.outcome, "failed",
+            "direct egress via curl --noproxy * MUST be blocked by WFP!"
+        );
     }
 }

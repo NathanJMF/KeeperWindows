@@ -105,6 +105,8 @@ const PROTECTED_ENV_VARS: &[&str] = &[
     "PROGRAMFILES(X86)",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "ALL_PROXY",
@@ -517,7 +519,10 @@ impl CommandSandboxSpec {
             }
 
             if let Some(pem) = trust_pem_path {
-                env.insert("SSL_CERT_FILE".into(), pem.to_string_lossy().into_owned());
+                let pem_str = pem.to_string_lossy().into_owned();
+                env.insert("SSL_CERT_FILE".into(), pem_str.clone());
+                env.insert("CURL_CA_BUNDLE".into(), pem_str.clone());
+                env.insert("GIT_SSL_CAINFO".into(), pem_str);
             }
             if let Some(prompt_exe) = prompt_exe_path {
                 env.insert(
@@ -532,8 +537,10 @@ impl CommandSandboxSpec {
             if let Some(pipe) = prompt_pipe_endpoint {
                 env.insert("KEEPER_PROMPT_PIPE".into(), pipe.to_owned());
             }
+            // Match Linux Keeper (`vault_worker.py:113`): dynamic networked commands default to
+            // case-insensitive "password" prompt matching when `prompt_contains` is omitted.
+            env.insert("KEEPER_GENERIC_PROMPT".into(), "1".into());
             if let Some(needle) = prompt_contains {
-                env.insert("KEEPER_GENERIC_PROMPT".into(), "1".into());
                 env.insert("KEEPER_PROMPT_CONTAINS".into(), needle.clone());
             }
 

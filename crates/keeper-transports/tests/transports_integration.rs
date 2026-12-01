@@ -1053,11 +1053,17 @@ impl russh_sftp::server::Handler for MockSftpSession {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let mut files = self.files.lock().await;
+        if pflags.contains(OpenFlags::CREATE)
+            && pflags.contains(OpenFlags::EXCLUDE)
+            && files.contains_key(&filename)
+        {
+            return Err(SftpStatus::Failure);
+        }
         if pflags.contains(OpenFlags::CREATE) || pflags.contains(OpenFlags::TRUNCATE) {
-            files.insert(filename.clone(), (Vec::new(), None));
+            files.insert(filename.clone(), (Vec::new(), attrs.permissions));
         } else if !files.contains_key(&filename) {
             return Err(SftpStatus::NoSuchFile);
         }
@@ -1123,6 +1129,26 @@ impl russh_sftp::server::Handler for MockSftpSession {
     ) -> Result<Status, Self::Error> {
         let mut files = self.files.lock().await;
         let entry = files.get_mut(&path).ok_or(SftpStatus::NoSuchFile)?;
+        entry.1 = attrs.permissions;
+        Ok(Status {
+            id,
+            status_code: SftpStatus::Ok,
+            error_message: "ok".to_string(),
+            language_tag: "en".to_string(),
+        })
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let Some((path, _)) = self.open_handles.get(&handle) else {
+            return Err(SftpStatus::Failure);
+        };
+        let mut files = self.files.lock().await;
+        let entry = files.get_mut(path).ok_or(SftpStatus::NoSuchFile)?;
         entry.1 = attrs.permissions;
         Ok(Status {
             id,
@@ -2139,4 +2165,220 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
         }
         other => panic!("expected HttpStatus(400), got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn https_results_enforces_scalar_only_projection_private_columns_headers_and_size_bounds() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, |req| async move {
+        match req.uri().path() {
+            "/nested" => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"data":{"id":1,"meta":{"password":"leaked","ok":true},"tags":["a","b"]}}"#,
+                )))
+                .unwrap(),
+            "/many-rows" => {
+                let rows: Vec<Value> = (0..513).map(|i| json!({ "id": i })).collect();
+                let body = serde_json::to_vec(&json!({ "rows": rows })).unwrap();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap()
+            }
+            "/huge-payload" => {
+                let big = "x".repeat(300 * 1024);
+                let body = serde_json::to_vec(&json!({ "rows": [{ "blob": big }] })).unwrap();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap()
+            }
+            _ => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .header("authentication-info", "nextnonce=abc")
+                .header("x-auth-token", "tok-1")
+                .header("x-csrf-token", "csrf-1")
+                .body(Full::new(Bytes::from_static(br#"{"id":1}"#)))
+                .unwrap(),
+        }
+    })
+    .await;
+    let origin = format!("https://127.0.0.1:{port}/");
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "ops".to_string(),
+        password: Zeroizing::new("secret-token-xyz".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Projecting an object column (bypassing PRIVATE_RESULT_COLUMNS) is rejected.
+    let obj_err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/nested", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/data", "columns": ["id", "meta"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(obj_err, TransportError::Unavailable(_)),
+        "{obj_err:?}"
+    );
+
+    // 2. Projecting an array column is also rejected.
+    let arr_err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/nested", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/data", "columns": ["id", "tags"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(arr_err, TransportError::Unavailable(_)),
+        "{arr_err:?}"
+    );
+
+    // 3. Private column names (including snake_case / dotted segments) are rejected.
+    for col in [
+        "password",
+        "api_key",
+        "meta.password",
+        "csrf_token",
+        "access_token",
+    ] {
+        let priv_err = backend
+            .https_results(HttpsResultRequest {
+                origin: origin.clone(),
+                certificate_sha256: Some(cert_fp.clone()),
+                pinned_certificates: Vec::new(),
+                descriptor: json!({
+                    "type": "https_results",
+                    "origin": origin,
+                    "request": { "path": "/nested", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "/data", "columns": [col] }
+                }),
+                upload: None,
+                session_cache_key: None,
+                secret: secret.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(priv_err, TransportError::InvalidUsage(_)),
+            "expected InvalidUsage for private column {col}, got {priv_err:?}"
+        );
+    }
+
+    // 4. Newly added forbidden headers are rejected.
+    for hdr in ["authentication-info", "X-Auth-Token", "x-csrf-token"] {
+        let hdr_err = backend
+            .https_results(HttpsResultRequest {
+                origin: origin.clone(),
+                certificate_sha256: Some(cert_fp.clone()),
+                pinned_certificates: Vec::new(),
+                descriptor: json!({
+                    "type": "https_results",
+                    "origin": origin,
+                    "request": { "path": "/ok", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"], "headers": [hdr] }
+                }),
+                upload: None,
+                session_cache_key: None,
+                secret: secret.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(hdr_err, TransportError::InvalidUsage(_)),
+            "expected InvalidUsage for forbidden header {hdr}, got {hdr_err:?}"
+        );
+    }
+
+    // 5. > 512 rows rejected with TooLarge.
+    let rows_err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/many-rows", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/rows", "columns": ["id"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rows_err, TransportError::TooLarge);
+
+    // 6. > 256 KiB projected result rejected with TooLarge.
+    let size_err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "request": { "path": "/huge-payload", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/rows", "columns": ["blob"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            secret,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(size_err, TransportError::TooLarge);
+}
+
+#[test]
+fn ssh_contains_forbidden_bytes_catches_multiline_pem_key_lines() {
+    let pem_key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHI=\r\nSENSITIVE_KEY_BODY_LINE_42_XYZ\r\n-----END OPENSSH PRIVATE KEY-----\r\n";
+    let secret = SecretMaterial {
+        username: "ops".to_string(),
+        password: Zeroizing::new("pw-123".to_string()),
+        ssh_private_key: Some(Zeroizing::new(pem_key.to_string())),
+        ..Default::default()
+    };
+
+    // Single leaked body line (even with LF-only vs CRLF key) is detected.
+    assert!(keeper_transports::ssh::contains_forbidden_bytes(
+        b"leaked: SENSITIVE_KEY_BODY_LINE_42_XYZ\n",
+        &secret,
+        None,
+    ));
+    // Unrelated benign text is allowed (generic PEM header alone is not added as a line secret).
+    assert!(!keeper_transports::ssh::contains_forbidden_bytes(
+        b"hello clean output\n",
+        &secret,
+        None,
+    ));
 }

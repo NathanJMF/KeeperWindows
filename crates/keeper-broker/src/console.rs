@@ -23,7 +23,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{protocol_error_to_json, BrokerResult};
-use crate::scoped::{resolve_target_vault, BrokerRequestContext, CallerIdentity, ScopedBroker};
+use crate::scoped::{
+    replace_origin_pin, resolve_target_vault, BrokerRequestContext, CallerIdentity,
+    PendingPinCommit, ScopedBroker,
+};
 use crate::util::{
     encode_base64, opt_bool_field, opt_explicit_bool_field, opt_u64_field, opt_uuid_field,
     proto_err, reject_unknown_keys, req_uuid_field, uuid_str,
@@ -58,7 +61,7 @@ struct ActiveConsole {
     id: Uuid,
     transport_id: String,
     token_id: Uuid,
-    generation: u64,
+    revocation_generation: u64,
     uid: i64,
     os_sid: Option<String>,
     vault_id: Uuid,
@@ -130,7 +133,7 @@ impl ConsoleAccess {
                     let locked = st.workspace.session(s.vault_id).is_none();
                     let grant_ok = st.grants.get(s.token_id).is_some_and(|g| {
                         GrantStore::is_active(Some(g), now_unix_secs())
-                            && g.generation == s.generation
+                            && g.revocation_generation == s.revocation_generation
                     });
                     (paused || locked || !grant_ok).then_some(cid)
                 })
@@ -390,14 +393,13 @@ impl ConsoleAccess {
 
         let (
             reg_name,
-            current_rev,
-            mut pinned_certs,
+            pinned_certs,
             prompt_cert,
-            expected_pins,
+            pending_pin,
             console_reuse_enabled,
             console_first_auto,
         ) = {
-            let mut st = self.scoped.lock_state();
+            let st = self.scoped.lock_state();
             if st.workspace.session(vault_id).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
             }
@@ -427,6 +429,7 @@ impl ConsoleAccess {
                         && s.entry == Some(entry_id)
                         && s.uses.contains(&CredentialUse::HttpsResults)
                         && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
+                        && s.origins.iter().any(|o| o == &origin_url)
                         && s.use_revision.as_deref() == Some(curr_rev.as_str())
                 });
                 if !rev_ok {
@@ -439,8 +442,8 @@ impl ConsoleAccess {
             }
 
             let mut pins_vec = Vec::new();
-            let mut need_cert_prompt = None;
-            let mut expected = Vec::new();
+            let mut need_cert_prompt: Option<(String, bool)> = None;
+            let mut pending: Option<PendingPinCommit> = None;
             if let Some(ref fp) = requested_pin {
                 let curr_rev_str = rev.as_deref().unwrap_or("");
                 let (pins, trusted, _first, changed) = GrantStore::result_certificate_status(
@@ -451,11 +454,6 @@ impl ConsoleAccess {
                     &origin_url,
                     fp,
                 );
-                if changed {
-                    return Err(
-                        proto_err(ErrorCode::Revoked, "Approved TLS certificate changed.").into(),
-                    );
-                }
                 pins_vec = pins
                     .iter()
                     .flatten()
@@ -471,25 +469,25 @@ impl ConsoleAccess {
                         &origin_url,
                         fp,
                     );
-                    expected = auto_pins;
-                    if auto_ok || approved_step {
-                        st.grants.trust_result_certificate(
-                            grant.id,
-                            grant.generation,
-                            vault_id,
-                            entry_id,
-                            curr_rev_str,
-                            &origin_url,
-                            fp,
-                            &expected,
-                            now_unix_secs(),
-                        )?;
-                        pins_vec.push((origin_url.clone(), fp.clone()));
+                    let expected = if auto_pins.is_empty() {
+                        pins
                     } else {
-                        need_cert_prompt = Some(fp.clone());
+                        auto_pins
+                    };
+                    replace_origin_pin(&mut pins_vec, &origin_url, fp);
+                    pending = Some(PendingPinCommit {
+                        grant_id: grant.id,
+                        generation: grant.generation,
+                        vault_id,
+                        entry_id,
+                        revision: curr_rev_str.to_owned(),
+                        origin: origin_url.clone(),
+                        fingerprint: fp.clone(),
+                        expected,
+                    });
+                    if !(auto_ok || approved_step) {
+                        need_cert_prompt = Some((fp.clone(), changed));
                     }
-                } else {
-                    expected = pins;
                 }
             }
 
@@ -506,41 +504,37 @@ impl ConsoleAccess {
 
             (
                 reg_name,
-                rev,
                 pins_vec,
                 need_cert_prompt,
-                expected,
+                pending,
                 reuse_enabled,
                 first_auto,
             )
         };
 
-        if let Some(fp) = prompt_cert {
+        if let Some((fp, is_repin)) = prompt_cert {
+            let (title, summary) = if is_repin {
+                (
+                    "Replace trusted certificate".to_owned(),
+                    format!("Replace trusted TLS certificate with {fp} for {origin_url}"),
+                )
+            } else {
+                (
+                    "Trust certificate".to_owned(),
+                    format!("Trust TLS certificate {fp} for {origin_url}"),
+                )
+            };
             self.scoped
                 .request_owner_approval(
                     ctx,
                     &grant,
                     attribution,
-                    "Trust certificate".to_owned(),
-                    vec![format!("Trust TLS certificate {fp} for {origin_url}")],
+                    title,
+                    vec![summary],
                     Some(origin_url.clone()),
                     |t| t.trusts_certificate = true,
                 )
                 .await?;
-            let now = now_unix_secs();
-            let mut st = self.scoped.lock_state();
-            st.grants.trust_result_certificate(
-                grant.id,
-                grant.generation,
-                vault_id,
-                entry_id,
-                current_rev.as_deref().unwrap_or(""),
-                &origin_url,
-                &fp,
-                &expected_pins,
-                now,
-            )?;
-            pinned_certs.push((origin_url.clone(), fp));
         }
 
         let vid_str = uuid_str(vault_id);
@@ -669,7 +663,12 @@ impl ConsoleAccess {
             .await;
 
         let resp = match resp {
-            Ok(r) => r,
+            Ok(r) => {
+                // Persist TLS pin ONLY AFTER the console transport connected and verified the peer.
+                self.scoped
+                    .commit_verified_tls_pin(pending_pin.as_ref(), None);
+                r
+            }
             Err(err) => {
                 let err_detail = err.to_string();
                 let st = self.scoped.lock_state();
@@ -699,7 +698,7 @@ impl ConsoleAccess {
                     id: console_uuid,
                     transport_id,
                     token_id: grant.id,
-                    generation: grant.generation,
+                    revocation_generation: grant.revocation_generation,
                     uid: ctx.caller.uid,
                     os_sid: ctx.caller.os_sid.clone(),
                     vault_id,
@@ -766,7 +765,7 @@ impl ConsoleAccess {
             .into());
         };
         if sess.token_id != grant.id
-            || sess.generation != grant.generation
+            || sess.revocation_generation != grant.revocation_generation
             || sess.uid != caller.uid
             || sess.os_sid != caller.os_sid
         {

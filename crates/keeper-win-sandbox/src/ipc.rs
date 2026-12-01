@@ -126,19 +126,40 @@ fn validate_decimal_u32(part: &str) -> Result<u32> {
         .map_err(|_| SandboxError::InvalidSid("SID sub-authority exceeds u32 range".into()))
 }
 
-/// Builds the protected broker Named Pipe SDDL DACL:
-/// `D:P(A;;GA;;;<OwnerSID>)(A;;GRGW;;;<RunnerSID>)`.
+/// Builds the protected broker Named Pipe SDDL descriptor with explicit owner SID:
+/// - Standard peer: `O:<OwnerSID>D:P(A;;GA;;;<OwnerSID>)(A;;GRGW;;;<RunnerSID>)`
+/// - AppContainer peer (`S-1-15-2-...`): appends the Low Mandatory Label SACL `S:(ML;;NW;;;LW)`
+///   so a Low-IL AppContainer child can open the pipe for `GENERIC_READ | GENERIC_WRITE`
+///   without Windows Mandatory Integrity Control (`NO_WRITE_UP`) blocking `CreateFileW`.
 pub fn build_pipe_sddl(owner_sid: &str, runner_sid: &str) -> Result<String> {
     let owner = validate_windows_sid(owner_sid)?;
     let runner = validate_windows_sid(runner_sid)?;
-    Ok(format!("D:P(A;;GA;;;{owner})(A;;GRGW;;;{runner})"))
+    if runner.starts_with("S-1-15-2-") {
+        Ok(format!(
+            "O:{owner}D:P(A;;GA;;;{owner})(A;;GRGW;;;{runner})S:(ML;;NW;;;LW)"
+        ))
+    } else {
+        Ok(format!("O:{owner}D:P(A;;GA;;;{owner})(A;;GRGW;;;{runner})"))
+    }
 }
 
-/// Builds the protected connect Named Pipe SDDL DACL granting full access to owner and `SYSTEM`:
-/// `D:P(A;;GA;;;<OwnerSID>)(A;;GA;;;SY)`.
+/// Builds an AppContainer-accessible protected Named Pipe SDDL descriptor with explicit owner SID
+/// and Low Mandatory Label SACL (`S:(ML;;NW;;;LW)`).
+pub fn build_appcontainer_pipe_sddl(owner_sid: &str, appcontainer_sid: &str) -> Result<String> {
+    let owner = validate_windows_sid(owner_sid)?;
+    let ac = crate::appcontainer::validate_app_container_sid(appcontainer_sid)?;
+    Ok(format!(
+        "O:{owner}D:P(A;;GA;;;{owner})(A;;GRGW;;;{ac})S:(ML;;NW;;;LW)"
+    ))
+}
+
+/// Builds the protected connect Named Pipe SDDL descriptor granting full access to owner and
+/// `SYSTEM` with explicit owner SID (`O:<OwnerSID>` so elevated split-token admins do not stamp
+/// `BUILTIN\Administrators` as the pipe owner):
+/// `O:<OwnerSID>D:P(A;;GA;;;<OwnerSID>)(A;;GA;;;SY)`.
 pub fn build_connect_pipe_sddl(owner_sid: &str) -> Result<String> {
     let owner = validate_windows_sid(owner_sid)?;
-    Ok(format!("D:P(A;;GA;;;{owner})(A;;GA;;;SY)"))
+    Ok(format!("O:{owner}D:P(A;;GA;;;{owner})(A;;GA;;;SY)"))
 }
 
 /// Builds `\\.\pipe\keeper-connect-<SID>` after strictly validating `owner_sid`.
@@ -204,6 +225,41 @@ pub fn is_sid_allowed(peer_sid: &str, allowed_sids: &[String]) -> Result<bool> {
     Ok(false)
 }
 
+/// Validates that a pipe SDDL contains a protected DACL (`D:P(`), optional canonical owner
+/// prefix (`O:<SID>`), and optional Low Mandatory Label SACL (`S:(ML;;NW;;;LW)`).
+fn validate_pipe_sddl(sddl: &str) -> Result<()> {
+    if sddl.contains('\0') || !sddl.is_ascii() {
+        return Err(SandboxError::InvalidSid(
+            "pipe SDDL contains invalid characters".into(),
+        ));
+    }
+    let rest = if let Some(after_o) = sddl.strip_prefix("O:") {
+        let Some(d_idx) = after_o.find("D:P(") else {
+            return Err(SandboxError::InvalidSid(
+                "pipe SDDL with owner prefix must include protected DACL D:P(".into(),
+            ));
+        };
+        validate_windows_sid(&after_o[..d_idx])?;
+        &after_o[d_idx..]
+    } else {
+        sddl
+    };
+    if !rest.starts_with("D:P(") {
+        return Err(SandboxError::InvalidSid(
+            "pipe SDDL must start with protected DACL prefix D:P(".into(),
+        ));
+    }
+    if let Some(s_idx) = rest.find("S:") {
+        let sacl = &rest[s_idx..];
+        if sacl != "S:(ML;;NW;;;LW)" {
+            return Err(SandboxError::InvalidSid(
+                "pipe SDDL SACL may only be Low Mandatory Label S:(ML;;NW;;;LW)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Configuration for a Named Pipe / local transport listener.
 #[derive(Debug, Clone)]
 pub struct PipeServerConfig {
@@ -227,11 +283,7 @@ impl PipeServerConfig {
     /// Creates and validates a pipe listener configuration.
     pub fn new(pipe_path: String, sddl: String, allowed_client_sids: Vec<String>) -> Result<Self> {
         validate_pipe_path(&pipe_path)?;
-        if !sddl.starts_with("D:P(") || sddl.contains('\0') {
-            return Err(SandboxError::InvalidSid(
-                "pipe SDDL must start with protected DACL prefix D:P(".into(),
-            ));
-        }
+        validate_pipe_sddl(&sddl)?;
         if allowed_client_sids.is_empty() {
             return Err(SandboxError::InvalidSid(
                 "at least one allowed client SID must be configured".into(),
@@ -937,7 +989,16 @@ pub mod windows_pipe {
         OwnedHandle::new(handle)
     }
 
-    fn connect_overlapped_blocking(pipe: &OwnedHandle) -> Result<()> {
+    fn connect_overlapped_blocking(
+        pipe: &OwnedHandle,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SandboxError::Ipc("Named Pipe accept cancelled".into()));
+        }
+
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map_err(|e| SandboxError::Ipc(format!("CreateEventW failed: {e}")))?;
         let event = OwnedHandle::new(ev_raw)?;
@@ -952,6 +1013,19 @@ pub mod windows_pipe {
             Err(err) => match WIN32_ERROR::from_error(&err) {
                 Some(ERROR_PIPE_CONNECTED) => Ok(()),
                 Some(ERROR_IO_PENDING) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        let mut transferred = 0u32;
+                        unsafe {
+                            let _ = CancelIoEx(pipe.raw(), Some(&overlapped));
+                            let _ = GetOverlappedResult(
+                                pipe.raw(),
+                                &overlapped,
+                                &mut transferred,
+                                true,
+                            );
+                        }
+                        return Err(SandboxError::Ipc("Named Pipe accept cancelled".into()));
+                    }
                     let _ = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
                     let mut transferred = 0u32;
                     unsafe {
@@ -962,6 +1036,30 @@ pub mod windows_pipe {
                 }
                 _ => Err(SandboxError::Ipc(format!("ConnectNamedPipe failed: {err}"))),
             },
+        }
+    }
+
+    struct CancelPipeIoOnDrop {
+        handle: Arc<OwnedHandle>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        armed: bool,
+    }
+
+    impl CancelPipeIoOnDrop {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for CancelPipeIoOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                unsafe {
+                    let _ = CancelIoEx(self.handle.raw(), None);
+                }
+            }
         }
     }
 
@@ -1073,7 +1171,7 @@ pub mod windows_pipe {
     pub struct WinNamedPipeStream {
         handle: Arc<OwnedHandle>,
         is_server_end: bool,
-        prefetched: Option<u8>,
+        pending_bytes: std::collections::VecDeque<u8>,
         pending_impersonation_check: Option<FirstReadImpersonationCheck>,
         read_fut: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
         write_fut: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
@@ -1084,7 +1182,7 @@ pub mod windows_pipe {
             Self {
                 handle: Arc::new(handle),
                 is_server_end: false,
-                prefetched: None,
+                pending_bytes: std::collections::VecDeque::new(),
                 pending_impersonation_check: None,
                 read_fut: None,
                 write_fut: None,
@@ -1092,16 +1190,20 @@ pub mod windows_pipe {
         }
 
         fn new_server(
-            handle: OwnedHandle,
+            handle: Arc<OwnedHandle>,
             prefetched: Option<u8>,
             strict_verified: bool,
             allowed_client_sids: Vec<String>,
             allowed_appcontainer_sids: Vec<String>,
         ) -> Self {
+            let mut pending_bytes = std::collections::VecDeque::new();
+            if let Some(b) = prefetched {
+                pending_bytes.push_back(b);
+            }
             Self {
-                handle: Arc::new(handle),
+                handle,
                 is_server_end: true,
-                prefetched,
+                pending_bytes,
                 pending_impersonation_check: if strict_verified {
                     None
                 } else {
@@ -1140,8 +1242,13 @@ pub mod windows_pipe {
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if let Some(byte) = self.prefetched.take() {
-                buf.put_slice(&[byte]);
+            if !self.pending_bytes.is_empty() {
+                let to_copy = self.pending_bytes.len().min(buf.remaining());
+                for _ in 0..to_copy {
+                    if let Some(b) = self.pending_bytes.pop_front() {
+                        buf.put_slice(&[b]);
+                    }
+                }
                 return Poll::Ready(Ok(()));
             }
             if self.read_fut.is_none() {
@@ -1180,7 +1287,11 @@ pub mod windows_pipe {
                     self.read_fut = None;
                     match res {
                         Ok(Ok(data)) => {
-                            buf.put_slice(&data);
+                            let take = data.len().min(buf.remaining());
+                            buf.put_slice(&data[..take]);
+                            if take < data.len() {
+                                self.pending_bytes.extend(&data[take..]);
+                            }
                             Poll::Ready(Ok(()))
                         }
                         Ok(Err(e)) => Poll::Ready(Err(e)),
@@ -1247,17 +1358,26 @@ pub mod windows_pipe {
     #[async_trait]
     impl LocalTransportServer for WindowsNamedPipeServer {
         async fn accept(&self) -> Result<LocalConnection> {
-            let pending = {
+            let pending = Arc::new({
                 let mut slot = self.next_instance.lock().await;
                 match slot.take() {
                     Some(handle) => handle,
                     None => create_pipe_instance(&self.config, false)?,
                 }
+            });
+
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut cancel_guard = CancelPipeIoOnDrop {
+                handle: Arc::clone(&pending),
+                cancelled: Arc::clone(&cancelled),
+                armed: true,
             };
 
+            let pending_for_connect = Arc::clone(&pending);
+            let cancelled_for_connect = Arc::clone(&cancelled);
             let connected = tokio::task::spawn_blocking(move || {
-                connect_overlapped_blocking(&pending)?;
-                Ok::<OwnedHandle, SandboxError>(pending)
+                connect_overlapped_blocking(&pending_for_connect, &cancelled_for_connect)?;
+                Ok::<(), SandboxError>(())
             })
             .await
             .map_err(|e| SandboxError::Ipc(format!("accept task join error: {e}")))?;
@@ -1271,17 +1391,19 @@ pub mod windows_pipe {
                 }
             }
 
-            let pending = connected?;
+            connected?;
             let allowed = self.config.allowed_client_sids.clone();
             let allowed_ac = self.config.allowed_appcontainer_sids.clone();
+            let pending_for_verify = Arc::clone(&pending);
             let outcome = tokio::task::spawn_blocking(move || {
-                match verify_pipe_client_on_accept(pending.raw(), &allowed, &allowed_ac) {
+                match verify_pipe_client_on_accept(pending_for_verify.raw(), &allowed, &allowed_ac)
+                {
                     Ok((peer, prefetched, strict_verified)) => {
-                        Ok((pending, peer, prefetched, strict_verified))
+                        Ok((peer, prefetched, strict_verified))
                     }
                     Err(err) => {
                         unsafe {
-                            let _ = DisconnectNamedPipe(pending.raw());
+                            let _ = DisconnectNamedPipe(pending_for_verify.raw());
                         }
                         Err(err)
                     }
@@ -1289,12 +1411,13 @@ pub mod windows_pipe {
             })
             .await
             .map_err(|e| SandboxError::Ipc(format!("verify task join error: {e}")))?;
+            cancel_guard.disarm();
 
             match outcome {
-                Ok((handle, peer, prefetched, strict_verified)) => Ok(LocalConnection {
+                Ok((peer, prefetched, strict_verified)) => Ok(LocalConnection {
                     peer,
                     stream: Box::new(WinNamedPipeStream::new_server(
-                        handle,
+                        pending,
                         prefetched,
                         strict_verified,
                         self.config.allowed_client_sids.clone(),
@@ -1726,13 +1849,22 @@ mod tests {
 
     #[test]
     fn builds_exact_sddl_and_pipe_paths() {
+        const AC_SID: &str = "S-1-15-2-10-20-30-40-50-60-70";
         assert_eq!(
             build_pipe_sddl(OWNER_SID, RUNNER_SID).unwrap(),
-            format!("D:P(A;;GA;;;{OWNER_SID})(A;;GRGW;;;{RUNNER_SID})")
+            format!("O:{OWNER_SID}D:P(A;;GA;;;{OWNER_SID})(A;;GRGW;;;{RUNNER_SID})")
+        );
+        assert_eq!(
+            build_pipe_sddl(OWNER_SID, AC_SID).unwrap(),
+            format!("O:{OWNER_SID}D:P(A;;GA;;;{OWNER_SID})(A;;GRGW;;;{AC_SID})S:(ML;;NW;;;LW)")
+        );
+        assert_eq!(
+            build_appcontainer_pipe_sddl(OWNER_SID, AC_SID).unwrap(),
+            format!("O:{OWNER_SID}D:P(A;;GA;;;{OWNER_SID})(A;;GRGW;;;{AC_SID})S:(ML;;NW;;;LW)")
         );
         assert_eq!(
             build_connect_pipe_sddl(OWNER_SID).unwrap(),
-            format!("D:P(A;;GA;;;{OWNER_SID})(A;;GA;;;SY)")
+            format!("O:{OWNER_SID}D:P(A;;GA;;;{OWNER_SID})(A;;GA;;;SY)")
         );
         assert_eq!(
             connect_pipe_path(OWNER_SID).unwrap(),
@@ -1957,6 +2089,28 @@ mod tests {
             t.await.unwrap();
         }
         accept_loop.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_accept_cancels_cleanly_on_abort() {
+        use super::windows_pipe::WindowsNamedPipeServer;
+
+        let owner_sid = crate::paths::current_user_sid().unwrap();
+        let unique = uuid::Uuid::new_v4();
+        let pipe = format!(r"\\.\pipe\keeper-test-cancel-{unique}");
+        let sddl = build_appcontainer_pipe_sddl(&owner_sid, "S-1-15-2-1-2-3-4-5-6-7").unwrap();
+        let cfg = PipeServerConfig::new(pipe, sddl, vec![owner_sid]).unwrap();
+        let server = WindowsNamedPipeServer::bind(cfg).unwrap();
+
+        let task = tokio::spawn(async move {
+            let _ = server.accept().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        // If `CancelIoEx` did not wake the blocking `ConnectNamedPipe`, the Tokio runtime drop
+        // at the end of this test would hang indefinitely.
     }
 
     #[cfg(unix)]

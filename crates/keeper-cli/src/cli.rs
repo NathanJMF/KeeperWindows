@@ -4673,10 +4673,16 @@ where
 /// Production entry point invoked by the `keepassxc-agent` binary.
 pub async fn run_keepassxc_agent_binary() -> u8 {
     let config = CliRuntimeConfig::from_env();
-    let transport = LocalPipeClient::platform_default();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
+    let transport = match LocalPipeClient::platform_default_authenticated() {
+        Ok(transport) => transport,
+        Err(err) => {
+            let _ = writeln!(stderr, "{err}");
+            return 1;
+        }
+    };
     run_keepassxc_agent_with(
         std::env::args_os(),
         &config,

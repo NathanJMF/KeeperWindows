@@ -1469,7 +1469,6 @@ fn build_invocation(
             }
 
             let mut parsed_usage: Option<UsageDescriptor> = None;
-            let mut has_command = false;
 
             if has_usage {
                 if args.contains_key("command") {
@@ -1478,17 +1477,6 @@ fn build_invocation(
                     );
                 }
                 let descriptor = validate_usage_descriptor(&args["usage"])?;
-                if args.contains_key("input_base64")
-                    && !matches!(descriptor, UsageDescriptor::NetworkedCommand { .. })
-                {
-                    return Err(
-                        "input_base64 is only valid with a networked_command usage.".to_owned()
-                    );
-                }
-                has_command = matches!(
-                    descriptor,
-                    UsageDescriptor::LocalCommand { .. } | UsageDescriptor::NetworkedCommand { .. }
-                );
                 let usage_val = serde_json::to_value(&descriptor)
                     .map_err(|_| "Invalid usage descriptor.".to_owned())?;
                 payload.insert("usage".to_owned(), usage_val);
@@ -1513,7 +1501,6 @@ fn build_invocation(
                         "command".to_owned(),
                         Value::Array(validated.into_iter().map(Value::String).collect()),
                     );
-                    has_command = true;
                 }
             }
 
@@ -1536,9 +1523,9 @@ fn build_invocation(
             }
 
             if let Some(b64_val) = args.get("input_base64") {
-                if !has_command {
+                if !matches!(parsed_usage, Some(UsageDescriptor::NetworkedCommand { .. })) {
                     return Err(
-                        "input_base64 must be a base64 string for a networked command.".to_owned(),
+                        "input_base64 is only valid with a networked_command usage.".to_owned()
                     );
                 }
                 let b64_str = b64_val.as_str().ok_or_else(|| {
@@ -1718,20 +1705,31 @@ fn build_invocation(
                 if args.contains_key("encoding") {
                     payload.insert("encoding".to_owned(), Value::String(encoding.to_owned()));
                 }
-                if let Some(mb_val) = args.get("max_bytes") {
-                    let limit = if encoding == "base64" {
-                        524_288
-                    } else {
-                        1_048_576
-                    };
-                    let mb = parse_strict_i64(
-                        mb_val,
-                        1,
-                        limit,
-                        &format!("max_bytes must be an integer between 1 and {limit}."),
-                    )?;
-                    payload.insert("max_bytes".to_owned(), Value::Number(mb.into()));
-                }
+                let max_bytes = match args.get("max_bytes") {
+                    Some(mb_val) => {
+                        let limit = if encoding == "base64" {
+                            524_288
+                        } else {
+                            1_048_576
+                        };
+                        parse_strict_i64(
+                            mb_val,
+                            1,
+                            limit,
+                            &format!("max_bytes must be an integer between 1 and {limit}."),
+                        )?
+                    }
+                    None => {
+                        // Clamp omitted max_bytes below RESPONSE_LIMIT so base64/JSON-escaped
+                        // responses cannot exceed the broker's 1 MiB NDJSON frame limit.
+                        if encoding == "base64" {
+                            524_288
+                        } else {
+                            262_144
+                        }
+                    }
+                };
+                payload.insert("max_bytes".to_owned(), Value::Number(max_bytes.into()));
             }
         }
         _ => return Err("Unknown Keeper tool.".to_owned()),

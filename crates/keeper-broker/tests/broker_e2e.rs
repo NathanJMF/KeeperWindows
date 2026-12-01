@@ -59,9 +59,11 @@ struct MockTransport {
 
     next_ssh_tofu_pin: Mutex<Option<String>>,
     expected_ssh_host_fp: Mutex<Option<String>>,
+    expected_tls_cert_fp: Mutex<Option<String>>,
     guest_acknowledged: Mutex<bool>,
     workflow_capture_id: Mutex<Option<u64>>,
     ssh_download_bytes: Mutex<Option<Vec<u8>>>,
+    ssh_exec_stdout_override: Mutex<Option<String>>,
     fail_https_timeout: Mutex<bool>,
 }
 
@@ -85,6 +87,26 @@ impl TransportBackend for MockTransport {
         &self,
         request: HttpsResultRequest,
     ) -> Result<HttpsResultResponse, TransportError> {
+        if let Some(expected_fp) = self.expected_tls_cert_fp.lock().clone() {
+            if let Some(req_pin) = request.certificate_sha256.as_deref() {
+                if !req_pin.eq_ignore_ascii_case(&expected_fp) {
+                    return Err(TransportError::CertificateMismatch {
+                        origin: request.origin,
+                    });
+                }
+            }
+            if !request.pinned_certificates.is_empty()
+                && !request
+                    .pinned_certificates
+                    .iter()
+                    .any(|(_, p)| p.eq_ignore_ascii_case(&expected_fp))
+            {
+                return Err(TransportError::CertificateMismatch {
+                    origin: request.origin,
+                });
+            }
+        }
+        let verified_fp = self.expected_tls_cert_fp.lock().clone();
         let req_path = request
             .descriptor
             .get("request")
@@ -104,7 +126,7 @@ impl TransportBackend for MockTransport {
             return Ok(HttpsResultResponse {
                 status: 200,
                 payload: json!({ "data": [{ "job_id": 4242 }] }),
-                certificate_fingerprint: None,
+                certificate_fingerprint: verified_fp,
             });
         }
         if req_path == "/guest/status" {
@@ -113,7 +135,7 @@ impl TransportBackend for MockTransport {
                 payload: json!({
                     "data": [{ "exited": 1, "pid": req_pid.unwrap_or_default(), "out": "Linux guest 6.8" }]
                 }),
-                certificate_fingerprint: None,
+                certificate_fingerprint: verified_fp,
             });
         }
         if let Some(cap) = *self.workflow_capture_id.lock() {
@@ -123,7 +145,7 @@ impl TransportBackend for MockTransport {
                     "captured_id": cap,
                     "data": [{ "id": cap, "ok": true }]
                 }),
-                certificate_fingerprint: None,
+                certificate_fingerprint: verified_fp,
             });
         }
         Ok(HttpsResultResponse {
@@ -132,7 +154,7 @@ impl TransportBackend for MockTransport {
                 "data": [{ "id": 1, "row": "ok" }],
                 "headers": { "x-req": "ok" }
             }),
-            certificate_fingerprint: None,
+            certificate_fingerprint: verified_fp,
         })
     }
 
@@ -168,15 +190,21 @@ impl TransportBackend for MockTransport {
                 });
             }
         }
-        let secret_echo = format!(
-            "ok:{}:sudo={}:secret={}",
-            request.command,
-            request.use_sudo,
-            request.secret.password.as_str()
-        );
+        let stdout = self
+            .ssh_exec_stdout_override
+            .lock()
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "ok:{}:sudo={}:secret={}",
+                    request.command,
+                    request.use_sudo,
+                    request.secret.password.as_str()
+                )
+            });
         Ok(SshResultResponse {
             exit_code: Some(0),
-            stdout: secret_echo,
+            stdout,
             stderr: String::new(),
             bytes: None,
             host_key_fingerprint: self.expected_ssh_host_fp.lock().clone(),
@@ -1288,8 +1316,10 @@ async fn ssh_sudo_invariant_tofu_pin_mismatch_upload_download_and_reuse() {
         .await;
     assert_eq!(res2["outcome"], "succeeded");
 
-    // Host key mismatch returns host_key_mismatch.
+    // Server presenting an unexpected host key (without repin) returns host_key_mismatch.
     let bad_fp = "b".repeat(64);
+    let prev_fp = h.transport.expected_ssh_host_fp.lock().clone();
+    *h.transport.expected_ssh_host_fp.lock() = Some(bad_fp.clone());
     let mismatch = h
         .service
         .dispatch(
@@ -1299,12 +1329,12 @@ async fn ssh_sudo_invariant_tofu_pin_mismatch_upload_download_and_reuse() {
                 "token": tok,
                 "entry": h.entry_id.to_string(),
                 "origin": "ssh://ssh.example.com:22",
-                "host_key_sha256": bad_fp,
                 "command": "date"
             }),
             h.ctx(),
         )
         .await;
+    *h.transport.expected_ssh_host_fp.lock() = prev_fp;
     assert_eq!(mismatch["error"], "host_key_mismatch");
 
     // ssh_download text + base64 + truncation.
@@ -2864,6 +2894,877 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
         "paused extend_access: {paused_ext}"
     );
     h.service.scoped().set_paused(false, false).unwrap();
+}
+
+#[derive(Debug)]
+struct FixedOutcomeCommandRunner {
+    outcome: String,
+}
+
+#[async_trait]
+impl CommandRunner for FixedOutcomeCommandRunner {
+    async fn run(&self, _request: CommandRequest) -> BrokerResult<CommandOutcome> {
+        Ok(CommandOutcome {
+            outcome: self.outcome.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn council_r2_hardening_regressions() {
+    // 1. Item 4: Opaque command timeout returns {"outcome":"dispatched"} to agent while recording
+    //    real observed outcome ("Timed out") in owner SQLite Activity.
+    let h_opaque = TestHarness::new(Arc::new(FixedOutcomeCommandRunner {
+        outcome: "timed_out".to_owned(),
+    }));
+    let tok_opaque = sha256_hex(b"tok-r2-opaque-timeout");
+    h_opaque
+        .enroll_and_approve(
+            &tok_opaque,
+            "r2-opaque",
+            json!([{
+                "vault": h_opaque.vault_id.to_string(),
+                "entry": h_opaque.entry_id.to_string(),
+                "uses": ["local_command"]
+            }]),
+        )
+        .await;
+    {
+        let mut st = h_opaque.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseLocalCommand, false)
+            .unwrap();
+    }
+    let opaque_res = h_opaque
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_opaque,
+                "entry": h_opaque.entry_id.to_string(),
+                "usage": {
+                    "type": "local_command",
+                    "command": ["C:\\Windows\\System32\\cmd.exe", "/c", "echo", "hi"]
+                }
+            }),
+            h_opaque.ctx(),
+        )
+        .await;
+    assert_eq!(
+        opaque_res["outcome"], "dispatched",
+        "opaque_res: {opaque_res}"
+    );
+    {
+        let st = h_opaque.service.scoped().lock_state();
+        let rows = st
+            .activity
+            .rows(&keeper_policy::ActivityQueryFilter {
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        let cmd_row = rows
+            .iter()
+            .find(|r| r.action == "Local command")
+            .expect("Local command activity row");
+        assert_eq!(cmd_row.outcome, "Timed out");
+        assert!(cmd_row
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"));
+    }
+
+    // Main harness for Items 2, 3, 5, 6, 7, 8, 9.
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    let tok_split = sha256_hex(b"tok-r2-split-rows");
+    h.enroll_and_approve(
+        &tok_split,
+        "r2-split",
+        json!([
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "uses": ["https_results", "https_body"],
+                "origins": ["https://origin-a.example.com"]
+            },
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "uses": ["https_results"],
+                "origins": ["https://origin-b.example.com"]
+            }
+        ]),
+    )
+    .await;
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseHttps, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::ReadResults, false)
+            .unwrap();
+    }
+
+    // 2. Item 2: Single-row grant predicate MUST reject combining https_body from row A with
+    //    origin-b from row B!
+    let cross_row = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_split,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://origin-b.example.com",
+                    "login": {
+                        "path": "/login",
+                        "method": "POST",
+                        "json": { "pw": "{{password}}" },
+                        "capture": { "tok": "/token" }
+                    },
+                    "request": {
+                        "path": "/items",
+                        "auth": "session",
+                        "method": "GET",
+                        "headers": { "Authorization": "Bearer {{session.tok}}" }
+                    },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(cross_row["error"], "ineligible", "cross_row: {cross_row}");
+
+    // 3. Item 3: Write https_results without standing `https` write and without
+    //    `approve_write_once: true` MUST fail with `write_approval_required` + Linux message.
+    let missing_write_once = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_split,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://origin-b.example.com",
+                    "request": { "path": "/mutate", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        missing_write_once["error"], "write_approval_required",
+        "missing_write_once: {missing_write_once}"
+    );
+    assert_eq!(
+        missing_write_once["detail"],
+        "This token allows reads here. Set approve_write_once to true on the protected HTTPS write to request approval for just that operation."
+    );
+
+    // Even with `https_write_once` enabled, a read-only token (no standing `https` write and no
+    // `auto_approve_expanded_scoped_actions`) MUST NOT auto-approve write-once (owner prompt runs).
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::HttpsWriteOnce, true)
+            .unwrap();
+    }
+    let decliner = h.spawn_auto_approver(false);
+    let declined_write_once = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_split,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://origin-b.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/mutate", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    decliner.await.unwrap();
+    assert_eq!(
+        declined_write_once["error"], "declined",
+        "declined_write_once: {declined_write_once}"
+    );
+
+    // Now grant a token WITH standing `https` + `https_results` on the same row: write-once
+    // auto-approves via `AutoApprovalTarget::HttpsResultsWriteOnce` without any owner prompt!
+    let tok_write = sha256_hex(b"tok-r2-standing-write");
+    let tok_write_id = h
+        .enroll_and_approve(
+            &tok_write,
+            "r2-write",
+            json!([{
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "uses": ["https", "https_results", "https_body", "ssh_exec", "ssh_sftp"],
+                "origins": ["https://api.example.com", "ssh://ssh.example.com:22"]
+            }]),
+        )
+        .await;
+    let auto_write_once = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/mutate", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        auto_write_once["outcome"], "succeeded",
+        "auto_write_once: {auto_write_once}"
+    );
+
+    // 4. Item 5: Binary upload on plain `type: "https"` is rejected with exact Linux message.
+    let raw_upload = b"raw-upload-bytes";
+    let mut upload_ctx = h.ctx();
+    upload_ctx.upload = Some(raw_upload.to_vec());
+    let https_upload_err = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "upload": { "size": raw_upload.len(), "sha256": sha256_hex(raw_upload) },
+                "usage": {
+                    "type": "https",
+                    "url": "https://api.example.com/upload",
+                    "auth": "bearer",
+                    "method": "POST"
+                }
+            }),
+            upload_ctx,
+        )
+        .await;
+    assert_eq!(
+        https_upload_err["error"], "invalid_request",
+        "https_upload_err: {https_upload_err}"
+    );
+    assert_eq!(
+        https_upload_err["detail"],
+        "input_base64 is only valid with a networked_command usage."
+    );
+
+    // 5. Item 6 (broker): Saved `ActionType::Results` runs `UsageDescriptor::validate()`.
+    let bad_saved_action_id = "bad-saved-results";
+    {
+        let mut st = h.service.scoped().lock_state();
+        let mut reg = st.workspace.registry.get(h.vault_id).unwrap().clone();
+        reg.bindings.push(keeper_policy::Binding {
+            action: keeper_policy::SavedAction {
+                id: bad_saved_action_id.to_owned(),
+                name: "Bad Saved Results".to_owned(),
+                entry: h.entry_id,
+                url: "https://api.example.com".to_owned(),
+                enabled: true,
+                kind: keeper_policy::ActionType::Results,
+                command: Vec::new(),
+                executable_sha256: String::new(),
+                prompt_variable: String::new(),
+                accepts_input: false,
+                method: "GET".to_owned(),
+                request_json: String::new(),
+                browser: None,
+                opaque: false,
+                headers: Vec::new(),
+                query: Vec::new(),
+                environment: Vec::new(),
+                prompt_contains: String::new(),
+                result_request: json!({
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["password"] }
+                })
+                .to_string(),
+                certificate_sha256: String::new(),
+            },
+            revision: Uuid::new_v4(),
+        });
+        st.workspace
+            .registry
+            .upsert(reg.validated().unwrap())
+            .unwrap();
+    }
+    let tok_bad_saved = sha256_hex(b"tok-r2-bad-saved");
+    h.enroll_and_approve(
+        &tok_bad_saved,
+        "r2-bad-saved",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "action": bad_saved_action_id
+        }]),
+    )
+    .await;
+    let bad_saved_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_bad_saved,
+                "entry": h.entry_id.to_string(),
+                "action": bad_saved_action_id
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        bad_saved_res["error"], "invalid_request",
+        "bad_saved_res: {bad_saved_res}"
+    );
+
+    // 6. Item 7 (broker): SFTP default mode 0o600, ssh_download default max_bytes (262144 / 524288),
+    //    and multiline PEM key line-split scrubbing.
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseSsh, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseSshSftp, false)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::SshFirstPin, true)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::SshKeyRepin, true)
+            .unwrap();
+    }
+    let up_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_upload",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "remote_path": "/tmp/r2.bin",
+                "content_base64": "aGVsbG8="
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(up_res["outcome"], "succeeded", "up_res: {up_res}");
+    assert_eq!(
+        h.transport.ssh_uploads.lock().last().unwrap().mode,
+        Some(0o600)
+    );
+
+    let dl_text = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_download",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "remote_path": "/tmp/r2.txt",
+                "encoding": "text"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(dl_text["outcome"], "succeeded");
+    assert_eq!(
+        h.transport.ssh_downloads.lock().last().unwrap().max_bytes,
+        262_144
+    );
+
+    let dl_b64 = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_download",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "remote_path": "/tmp/r2.bin",
+                "encoding": "base64"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(dl_b64["outcome"], "succeeded");
+    assert_eq!(
+        h.transport.ssh_downloads.lock().last().unwrap().max_bytes,
+        524_288
+    );
+
+    // 7. Item 8: TLS cert repin & post-connect persistence (unverified pin MUST NOT persist!).
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::TlsFirstPin, true)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::TlsCertRepin, true)
+            .unwrap();
+    }
+    let cert_a = "a".repeat(64);
+    let cert_b = "b".repeat(64);
+    let cert_bad = "c".repeat(64);
+    *h.transport.expected_tls_cert_fp.lock() = Some(cert_a.clone());
+
+    // Failed connect with unverified cert_bad MUST NOT persist cert_bad into GrantStore!
+    let bad_pin_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "certificate_sha256": cert_bad,
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        bad_pin_res["outcome"], "failed",
+        "bad_pin_res: {bad_pin_res}"
+    );
+    assert!(
+        bad_pin_res["error_detail"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("mismatch"),
+        "bad_pin_res: {bad_pin_res}"
+    );
+    {
+        let st = h.service.scoped().lock_state();
+        let g = st.grants.get(tok_write_id).unwrap();
+        let rev = st
+            .workspace
+            .credential_revision(h.vault_id, h.entry_id)
+            .unwrap();
+        let pins = keeper_policy::GrantStore::result_certificate_pins(
+            g,
+            h.vault_id,
+            h.entry_id,
+            &rev,
+            "https://api.example.com:443/",
+        );
+        assert!(
+            pins.iter().all(Option::is_none),
+            "unverified cert_bad was persisted! pins={pins:?}"
+        );
+    }
+
+    // Verified connect with cert_a persists cert_a.
+    let ok_pin_a = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "certificate_sha256": cert_a,
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(ok_pin_a["outcome"], "succeeded", "ok_pin_a: {ok_pin_a}");
+
+    // Repin to cert_b with TlsCertRepin auto-approval replaces cert_a ONLY AFTER verified connect!
+    *h.transport.expected_tls_cert_fp.lock() = Some(cert_b.clone());
+    let ok_repin_b = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "certificate_sha256": cert_b,
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        ok_repin_b["outcome"], "succeeded",
+        "ok_repin_b: {ok_repin_b}"
+    );
+    {
+        let st = h.service.scoped().lock_state();
+        let g = st.grants.get(tok_write_id).unwrap();
+        let rev = st
+            .workspace
+            .credential_revision(h.vault_id, h.entry_id)
+            .unwrap();
+        assert!(keeper_policy::GrantStore::result_certificate_trusted(
+            g,
+            h.vault_id,
+            h.entry_id,
+            &rev,
+            "https://api.example.com:443/",
+            &cert_b
+        ));
+    }
+
+    // 7b. Item 8 (SSH): ssh_key_repin replaces old pin ONLY AFTER verified SSH connect.
+    let ssh_fp_1 = "1".repeat(64);
+    let ssh_fp_2 = "2".repeat(64);
+    let ssh_fp_bad = "3".repeat(64);
+    *h.transport.expected_ssh_host_fp.lock() = Some(ssh_fp_1.clone());
+
+    let ssh_pin_1 = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_exec",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "host_key_sha256": ssh_fp_1,
+                "command": "id"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(ssh_pin_1["outcome"], "succeeded", "ssh_pin_1: {ssh_pin_1}");
+
+    // Attempt repin to ssh_fp_bad while server still presents ssh_fp_1 -> fails, ssh_fp_1 stays!
+    let ssh_repin_fail = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_exec",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "host_key_sha256": ssh_fp_bad,
+                "command": "id"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        ssh_repin_fail["error"], "host_key_mismatch",
+        "ssh_repin_fail: {ssh_repin_fail}"
+    );
+    {
+        let st = h.service.scoped().lock_state();
+        let g = st.grants.get(tok_write_id).unwrap();
+        let rev = st
+            .workspace
+            .credential_revision(h.vault_id, h.entry_id)
+            .unwrap();
+        assert!(keeper_policy::GrantStore::ssh_host_key_trusted(
+            g,
+            h.vault_id,
+            h.entry_id,
+            &rev,
+            "ssh://ssh.example.com:22",
+            &ssh_fp_1
+        ));
+    }
+
+    // Now server rotates to ssh_fp_2 -> auto-repin succeeds and persists ssh_fp_2!
+    *h.transport.expected_ssh_host_fp.lock() = Some(ssh_fp_2.clone());
+    let ssh_repin_ok = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "ssh_exec",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "origin": "ssh://ssh.example.com:22",
+                "host_key_sha256": ssh_fp_2,
+                "command": "id"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        ssh_repin_ok["outcome"], "succeeded",
+        "ssh_repin_ok: {ssh_repin_ok}"
+    );
+    {
+        let st = h.service.scoped().lock_state();
+        let g = st.grants.get(tok_write_id).unwrap();
+        let rev = st
+            .workspace
+            .credential_revision(h.vault_id, h.entry_id)
+            .unwrap();
+        assert!(keeper_policy::GrantStore::ssh_host_key_trusted(
+            g,
+            h.vault_id,
+            h.entry_id,
+            &rev,
+            "ssh://ssh.example.com:22",
+            &ssh_fp_2
+        ));
+    }
+    *h.transport.expected_tls_cert_fp.lock() = None;
+
+    // 8. Item 9: Additive `mode: "add"` permission change bumps `grant.generation` WITHOUT
+    //    bumping `grant.revocation_generation`, keeping ActiveConsole and TrackedGuestJob alive!
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_guest_auto_approval(keeper_policy::GuestAutoApprovalKey::ConsoleOpen, true)
+            .unwrap();
+        st.workspace
+            .set_guest_auto_approval(keeper_policy::GuestAutoApprovalKey::GuestRun, true)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::GuestFirstUse, true)
+            .unwrap();
+    }
+    let console_open = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_open",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "request": {
+                    "origin": "https://api.example.com",
+                    "login": {
+                        "path": "/login",
+                        "method": "POST",
+                        "json": { "username": "{{username}}", "password": "{{password}}" },
+                        "capture": { "sid": "/data/ticket" }
+                    },
+                    "connect": {
+                        "path": "/vncproxy",
+                        "method": "POST",
+                        "auth": "session",
+                        "headers": { "Authorization": "Bearer {{session.sid}}" },
+                        "capture": { "port": "/data/port", "ticket": "/data/ticket" }
+                    },
+                    "socket": {
+                        "path": "/vncws",
+                        "headers": { "Authorization": "Bearer {{session.sid}}" },
+                        "query": { "port": "{{session.port}}", "vncticket": "{{session.ticket}}" },
+                        "password": "{{session.ticket}}"
+                    }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    let console_id = console_open["console"]
+        .as_str()
+        .expect("console opened")
+        .to_owned();
+
+    let guest_receipt = Uuid::new_v4();
+    let guest_run = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "guest_run",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "receipt": guest_receipt.to_string(),
+                "command": "uname -a",
+                "workflow": {
+                    "origin": "https://api.example.com",
+                    "body_type": "json",
+                    "command_field": "command",
+                    "job_query": "pid",
+                    "submit": {
+                        "request": { "path": "/guest/exec", "auth": "bearer", "method": "POST" },
+                        "job_path": "/pid"
+                    },
+                    "poll": {
+                        "request": { "path": "/guest/status", "auth": "bearer", "method": "GET" },
+                        "result": { "path": "", "columns": ["exited", "pid", "out"] }
+                    }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(guest_run["outcome"], "succeeded", "guest_run: {guest_run}");
+
+    // Apply additive `mode: "add"` permission change (bumps generation, NOT revocation_generation).
+    let (before_gen, before_rev_gen) = {
+        let st = h.service.scoped().lock_state();
+        let g = st.grants.get(tok_write_id).unwrap();
+        (g.generation, g.revocation_generation)
+    };
+    let change_id = Uuid::new_v4();
+    let req_add = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": tok_write,
+                "request": {
+                    "mode": "add",
+                    "change_id": change_id.to_string(),
+                    "items": [{
+                        "vault": h.vault_id.to_string(),
+                        "entry": h.sudo_entry_id.to_string(),
+                        "metadata": true
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(req_add["status"], "pending", "req_add: {req_add}");
+    let updated = h
+        .service
+        .scoped()
+        .approve_grant(tok_write_id, None, Some(change_id))
+        .unwrap();
+    assert_eq!(updated.generation, before_gen + 1);
+    assert_eq!(updated.revocation_generation, before_rev_gen);
+
+    // Both active console and in-flight guest job MUST stay alive after additive change!
+    let view_after_add = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_view",
+                "token": tok_write,
+                "console": console_id,
+                "status_only": true
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        view_after_add["changed"], true,
+        "console should survive additive mode=add: {view_after_add}"
+    );
+    let status_after_add = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "guest_status",
+                "token": tok_write,
+                "receipt": guest_receipt.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        status_after_add["outcome"], "succeeded",
+        "guest job should survive additive mode=add: {status_after_add}"
+    );
+
+    // Now release the entry (bumps revocation_generation) -> BOTH console & guest job are revoked!
+    let release_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "release_entry",
+                "token": tok_write,
+                "vault": h.vault_id.to_string(),
+                "entry": h.sudo_entry_id.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        release_res["status"], "released",
+        "release_res: {release_res}"
+    );
+
+    let view_after_revoke = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "console_view",
+                "token": tok_write,
+                "console": console_id,
+                "status_only": true
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert!(
+        matches!(
+            view_after_revoke["error"].as_str(),
+            Some("revoked" | "console_closed")
+        ),
+        "console should be revoked after release_entries: {view_after_revoke}"
+    );
+    let status_after_revoke = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "guest_status",
+                "token": tok_write,
+                "receipt": guest_receipt.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        status_after_revoke["error"], "revoked",
+        "guest job should be revoked after release_entries: {status_after_revoke}"
+    );
 }
 
 fn base64_no_pad(bytes: &[u8]) -> String {

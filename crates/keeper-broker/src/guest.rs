@@ -8,7 +8,7 @@ use keeper_core::origin::Destination;
 use keeper_core::protocol::{ErrorCode, CONSOLE_SECONDS, MAX_GUEST_REUSE_MINUTES};
 use keeper_core::usage::{CaptureValue, CredentialUse};
 use keeper_policy::{
-    now_unix_secs, Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
+    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
     GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{HttpsResultRequest, SecretMaterial, TransportError};
@@ -22,8 +22,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{protocol_error_to_json, BrokerResult};
 use crate::scoped::{
-    resolve_target_vault, usage_requests_https_body, BrokerRequestContext, CallerIdentity,
-    ScopedBroker,
+    replace_origin_pin, resolve_target_vault, usage_requests_https_body, BrokerRequestContext,
+    CallerIdentity, PendingPinCommit, ScopedBroker,
 };
 use crate::util::{
     opt_u64_field, opt_uuid_field, proto_err, reject_unknown_keys, req_nonempty_str,
@@ -60,7 +60,7 @@ struct GuestPermit {
 struct TrackedGuestJob {
     receipt_id: Uuid,
     token_id: Uuid,
-    generation: u64,
+    revocation_generation: u64,
     uid: i64,
     os_sid: Option<String>,
     vault_id: Uuid,
@@ -320,13 +320,13 @@ impl GuestAccess {
         let (
             reg_name,
             current_rev,
-            mut pinned_certs,
+            pinned_certs,
             prompt_cert,
-            expected_pins,
+            pending_pin,
             guest_reuse_enabled,
             guest_first_auto,
         ) = {
-            let mut st = self.scoped.lock_state();
+            let st = self.scoped.lock_state();
             if st.workspace.session(vault_id).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
             }
@@ -355,6 +355,8 @@ impl GuestAccess {
                     s.vault == vault_id
                         && s.entry == Some(entry_id)
                         && s.uses.contains(&CredentialUse::HttpsResults)
+                        && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
+                        && s.origins.iter().any(|o| o == &origin_url)
                         && s.use_revision.as_deref() == Some(curr_rev.as_str())
                 });
                 if !rev_ok {
@@ -367,8 +369,8 @@ impl GuestAccess {
             }
 
             let mut pins_vec = Vec::new();
-            let mut need_cert_prompt = None;
-            let mut expected = Vec::new();
+            let mut need_cert_prompt: Option<(String, bool)> = None;
+            let mut pending: Option<PendingPinCommit> = None;
             if let Some(ref fp) = requested_pin {
                 let curr_rev_str = rev.as_deref().unwrap_or("");
                 let (pins, trusted, _first, changed) = GrantStore::result_certificate_status(
@@ -379,11 +381,6 @@ impl GuestAccess {
                     &origin_url,
                     fp,
                 );
-                if changed {
-                    return Err(
-                        proto_err(ErrorCode::Revoked, "Approved TLS certificate changed.").into(),
-                    );
-                }
                 pins_vec = pins
                     .iter()
                     .flatten()
@@ -399,25 +396,25 @@ impl GuestAccess {
                         &origin_url,
                         fp,
                     );
-                    expected = auto_pins;
-                    if auto_ok || approved_step {
-                        st.grants.trust_result_certificate(
-                            grant.id,
-                            grant.generation,
-                            vault_id,
-                            entry_id,
-                            curr_rev_str,
-                            &origin_url,
-                            fp,
-                            &expected,
-                            now_unix_secs(),
-                        )?;
-                        pins_vec.push((origin_url.clone(), fp.clone()));
+                    let expected = if auto_pins.is_empty() {
+                        pins
                     } else {
-                        need_cert_prompt = Some(fp.clone());
+                        auto_pins
+                    };
+                    replace_origin_pin(&mut pins_vec, &origin_url, fp);
+                    pending = Some(PendingPinCommit {
+                        grant_id: grant.id,
+                        generation: grant.generation,
+                        vault_id,
+                        entry_id,
+                        revision: curr_rev_str.to_owned(),
+                        origin: origin_url.clone(),
+                        fingerprint: fp.clone(),
+                        expected,
+                    });
+                    if !(auto_ok || approved_step) {
+                        need_cert_prompt = Some((fp.clone(), changed));
                     }
-                } else {
-                    expected = pins;
                 }
             }
 
@@ -436,38 +433,35 @@ impl GuestAccess {
                 rev,
                 pins_vec,
                 need_cert_prompt,
-                expected,
+                pending,
                 reuse_enabled,
                 first_auto,
             )
         };
 
-        if let Some(fp) = prompt_cert {
+        if let Some((fp, is_repin)) = prompt_cert {
+            let (title, summary) = if is_repin {
+                (
+                    "Replace trusted certificate".to_owned(),
+                    format!("Replace trusted TLS certificate with {fp} for {origin_url}"),
+                )
+            } else {
+                (
+                    "Trust certificate".to_owned(),
+                    format!("Trust TLS certificate {fp} for {origin_url}"),
+                )
+            };
             self.scoped
                 .request_owner_approval(
                     ctx,
                     &grant,
                     attribution,
-                    "Trust certificate".to_owned(),
-                    vec![format!("Trust TLS certificate {fp} for {origin_url}")],
+                    title,
+                    vec![summary],
                     Some(origin_url.clone()),
                     |t| t.trusts_certificate = true,
                 )
                 .await?;
-            let now = now_unix_secs();
-            let mut st = self.scoped.lock_state();
-            st.grants.trust_result_certificate(
-                grant.id,
-                grant.generation,
-                vault_id,
-                entry_id,
-                current_rev.as_deref().unwrap_or(""),
-                &origin_url,
-                &fp,
-                &expected_pins,
-                now,
-            )?;
-            pinned_certs.push((origin_url.clone(), fp));
         }
 
         // Claim write receipt in SQLite BEFORE dispatching.
@@ -632,6 +626,11 @@ impl GuestAccess {
         let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match resp {
             Ok(res) if (200..300).contains(&res.status) => {
+                // Persist TLS pin ONLY AFTER the remote peer connected and verified it.
+                self.scoped.commit_verified_tls_pin(
+                    pending_pin.as_ref(),
+                    res.certificate_fingerprint.as_deref(),
+                );
                 let remote_job_id = extract_guest_job_id(&res.payload)?;
                 GuestWorkflowDescriptor::validate_job_id(&remote_job_id)
                     .map_err(|e| proto_err(ErrorCode::InvalidResponse, e.to_string()))?;
@@ -666,7 +665,7 @@ impl GuestAccess {
                         TrackedGuestJob {
                             receipt_id,
                             token_id: grant.id,
-                            generation: grant.generation,
+                            revocation_generation: grant.revocation_generation,
                             uid: ctx.caller.uid,
                             os_sid: ctx.caller.os_sid.clone(),
                             vault_id,
@@ -813,7 +812,7 @@ impl GuestAccess {
             .into());
         };
         if job.token_id != grant.id
-            || job.generation != grant.generation
+            || job.revocation_generation != grant.revocation_generation
             || job.uid != caller.uid
             || job.os_sid != caller.os_sid
         {
@@ -904,7 +903,7 @@ impl GuestAccess {
             .into());
         };
         if job.token_id != grant.id
-            || job.generation != grant.generation
+            || job.revocation_generation != grant.revocation_generation
             || job.uid != caller.uid
             || job.os_sid != caller.os_sid
         {

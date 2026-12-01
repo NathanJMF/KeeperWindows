@@ -3,7 +3,10 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE as B64_URL_SAFE};
+use base64::engine::general_purpose::{
+    STANDARD as B64_STANDARD, STANDARD_NO_PAD as B64_STANDARD_NO_PAD, URL_SAFE as B64_URL_SAFE,
+    URL_SAFE_NO_PAD as B64_URL_SAFE_NO_PAD,
+};
 use base64::Engine;
 use regex::Regex;
 use zeroize::Zeroizing;
@@ -21,6 +24,33 @@ fn ansi_osc_regex() -> &'static Regex {
 fn ansi_csi_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap())
+}
+
+fn pem_private_key_block_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        )
+        .unwrap()
+    })
+}
+
+fn pem_private_key_truncated_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$").unwrap())
+}
+
+/// Redacts complete or truncated PEM private key blocks (matching Linux `ssh_transport.py`
+/// `_PEM_BLOCK_RE` and `_PEM_TRUNCATED_RE`).
+pub fn redact_pem_private_keys(text: &str) -> String {
+    if !text.contains("PRIVATE KEY-----") {
+        return text.to_owned();
+    }
+    let after_full = pem_private_key_block_regex().replace_all(text, "[REDACTED]");
+    pem_private_key_truncated_regex()
+        .replace_all(&after_full, "[REDACTED]")
+        .into_owned()
 }
 
 /// Percent-encodes UTF-8 bytes matching Python's `urllib.parse.quote(value, safe="")`
@@ -82,7 +112,9 @@ where
             percent_encode_utf8(value, false),
             percent_encode_utf8(value, true),
             B64_STANDARD.encode(raw),
+            B64_STANDARD_NO_PAD.encode(raw),
             B64_URL_SAFE.encode(raw),
+            B64_URL_SAFE_NO_PAD.encode(raw),
             hex::encode(raw),
             hex::encode_upper(raw),
         ];
@@ -153,7 +185,8 @@ where
     }
 
     let printable = strip_ansi_and_control(text);
-    let redacted = redact_variants(printable, forbidden);
+    let pem_redacted = redact_pem_private_keys(&printable);
+    let redacted = redact_variants(pem_redacted, forbidden);
 
     let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -185,7 +218,8 @@ pub fn scrub_multiline_output(raw: &str, secrets: &[&str], max_bytes: usize) -> 
     }
 
     let printable = strip_ansi_and_control(raw);
-    let redacted = redact_variants(printable, secrets.iter().copied());
+    let pem_redacted = redact_pem_private_keys(&printable);
+    let redacted = redact_variants(pem_redacted, secrets.iter().copied());
 
     if redacted.len() <= max_bytes {
         return (redacted, false);

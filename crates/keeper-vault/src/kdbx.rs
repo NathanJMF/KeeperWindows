@@ -658,7 +658,7 @@ pub struct KdbxVault {
     fingerprint: String,
     key: Option<VaultKeyMaterial>,
     attachments: HashMap<Uuid, Vec<EntryAttachment>>,
-    entry_binary_refs: HashMap<Uuid, Vec<(String, String)>>,
+    entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs,
 }
 
 impl fmt::Debug for KdbxVault {
@@ -744,7 +744,7 @@ impl KdbxVault {
             fingerprint: String::new(),
             key: Some(key_material),
             attachments: HashMap::new(),
-            entry_binary_refs: HashMap::new(),
+            entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs::default(),
         })
     }
 
@@ -833,13 +833,20 @@ impl KdbxVault {
             let xml_bytes =
                 Database::get_xml(&mut Cursor::new(raw_bytes), xml_key).map_err(map_open_error)?;
             let parsed_refs = std::str::from_utf8(&xml_bytes)
-                .map(parse_entry_binary_refs)
+                .map(parse_all_binary_refs)
                 .unwrap_or_default();
-            let resolved = resolve_entry_attachments(&database, &parsed_refs);
-            let ref_map: HashMap<Uuid, Vec<(String, String)>> = parsed_refs.into_iter().collect();
-            (resolved, ref_map)
+            let active_vec: Vec<(Uuid, Vec<(String, String)>)> = parsed_refs
+                .active
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            let resolved = resolve_entry_attachments(&database, &active_vec);
+            (resolved, parsed_refs)
         } else {
-            (HashMap::new(), HashMap::new())
+            (
+                HashMap::new(),
+                crate::kdbx_attachments::VaultBinaryRefs::default(),
+            )
         };
 
         let fingerprint = bytes_fingerprint(raw_bytes);
@@ -1397,7 +1404,7 @@ impl KdbxVault {
     fn clear_memory(&mut self) {
         self.key = None;
         self.attachments.clear();
-        self.entry_binary_refs.clear();
+        self.entry_binary_refs = crate::kdbx_attachments::VaultBinaryRefs::default();
         clear_group_secrets(&mut self.database.root);
         self.database.header_attachments.clear();
         self.database.meta.binaries.binaries.clear();
@@ -1861,12 +1868,13 @@ fn collect_all_entry_uuids(group: &Group, out: &mut HashSet<Uuid>) {
     }
 }
 
-/// Serializes `db` to KDBX4, re-injecting any `<Entry><Binary>` references that `keepass` 0.8.21
-/// drops, and runs a fail-closed round-trip verification guard whenever any attachment is present.
+/// Serializes `db` to KDBX4, re-injecting both active and `<History>` `<Entry><Binary>`
+/// references that `keepass` 0.8.21 drops, and runs a fail-closed round-trip verification guard
+/// whenever any attachment is present.
 fn serialize_kdbx4_with_attachments(
     db: &Database,
     key_material: &VaultKeyMaterial,
-    entry_binary_refs: &HashMap<Uuid, Vec<(String, String)>>,
+    entry_binary_refs: &crate::kdbx_attachments::VaultBinaryRefs,
     expected_attachments: &HashMap<Uuid, Vec<EntryAttachment>>,
 ) -> VaultResult<Zeroizing<Vec<u8>>> {
     let db_key = key_material.to_database_key()?;
@@ -1885,19 +1893,30 @@ fn serialize_kdbx4_with_attachments(
         raw_encrypted
     };
 
-    if !expected_attachments.is_empty() || !db.header_attachments.is_empty() {
-        verify_saved_attachments(&final_encrypted, db, key_material, expected_attachments)?;
+    if !expected_attachments.is_empty()
+        || !entry_binary_refs.is_empty()
+        || !db.header_attachments.is_empty()
+    {
+        verify_saved_attachments(
+            &final_encrypted,
+            db,
+            key_material,
+            entry_binary_refs,
+            expected_attachments,
+        )?;
     }
 
     Ok(final_encrypted)
 }
 
 /// Fail-closed safety guard: re-parses freshly-saved KDBX4 bytes and refuses to commit/save if
-/// any previously-present header attachment or entry `<Binary>` attachment would be lost or altered.
+/// any previously-present header attachment, active entry `<Binary>`, or `<History>` entry
+/// `<Binary>` reference would be lost or altered.
 fn verify_saved_attachments(
     saved_bytes: &[u8],
     expected_db: &Database,
     key_material: &VaultKeyMaterial,
+    expected_binary_refs: &crate::kdbx_attachments::VaultBinaryRefs,
     expected_attachments: &HashMap<Uuid, Vec<EntryAttachment>>,
 ) -> VaultResult<()> {
     let parse_key = key_material.to_database_key()?;
@@ -1925,7 +1944,7 @@ fn verify_saved_attachments(
         }
     }
 
-    if expected_attachments.is_empty() {
+    if expected_attachments.is_empty() && expected_binary_refs.history.is_empty() {
         return Ok(());
     }
 
@@ -1936,6 +1955,9 @@ fn verify_saved_attachments(
         ))
     })?;
     let reparsed_attachments = extract_entry_attachments(&reparsed_db, &xml_bytes);
+    let reparsed_all_refs = std::str::from_utf8(&xml_bytes)
+        .map(parse_all_binary_refs)
+        .unwrap_or_default();
 
     let mut present_entries = HashSet::new();
     collect_all_entry_uuids(&expected_db.root, &mut present_entries);
@@ -1967,19 +1989,41 @@ fn verify_saved_attachments(
         }
     }
 
+    for ((entry_id, mod_time), expected_hist_refs) in &expected_binary_refs.history {
+        if !present_entries.contains(entry_id) {
+            continue;
+        }
+        let actual_hist_refs = reparsed_all_refs
+            .history
+            .get(&(*entry_id, mod_time.clone()))
+            .ok_or_else(|| {
+                VaultError::SaveFailed(format!(
+                    "Refusing to commit save: historical entry {entry_id} ({mod_time}) would lose its binary attachments."
+                ))
+            })?;
+        for exp_pair in expected_hist_refs {
+            if !actual_hist_refs.contains(exp_pair) {
+                return Err(VaultError::SaveFailed(format!(
+                    "Refusing to commit save: historical attachment '{}' on entry {entry_id} would be lost.",
+                    exp_pair.0
+                )));
+            }
+        }
+    }
+
     Ok(())
 }
 
-/// Minimal XML tag scanner capturing active `<Entry>` `<UUID>` and `<Binary>` `(Key, Ref)` pairs
-/// while skipping `<History>` subtrees.
-pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, String)>)> {
-    let mut results = Vec::new();
+/// Minimal XML tag scanner capturing both active `<Entry>` and `<History><Entry>` `<Binary>`
+/// `(Key, Ref)` pairs.
+pub(crate) fn parse_all_binary_refs(xml: &str) -> crate::kdbx_attachments::VaultBinaryRefs {
+    let mut out = crate::kdbx_attachments::VaultBinaryRefs::default();
     let mut pos = 0usize;
     let bytes = xml.as_bytes();
 
     let mut stack: Vec<String> = Vec::new();
     let mut history_depth: usize = 0;
-    type EntryRefFrame = (Option<Uuid>, Vec<(String, String)>);
+    type EntryRefFrame = (Option<Uuid>, Option<String>, Vec<(String, String)>, bool);
     let mut entry_stack: Vec<EntryRefFrame> = Vec::new();
     let mut current_binary_key: Option<String> = None;
     let mut current_binary_ref: Option<String> = None;
@@ -1989,25 +2033,33 @@ pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, Stri
             break;
         };
         let text = &xml[pos..pos + lt_rel];
-        if history_depth == 0 {
-            if let Some(top_tag) = stack.last() {
-                if top_tag == "UUID" && stack.len() >= 2 && stack[stack.len() - 2] == "Entry" {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
-                            if let Ok(uuid) = Uuid::from_slice(&raw) {
-                                if let Some(current_entry) = entry_stack.last_mut() {
-                                    current_entry.0 = Some(uuid);
-                                }
+        if let Some(top_tag) = stack.last() {
+            if top_tag == "UUID" && stack.len() >= 2 && stack[stack.len() - 2] == "Entry" {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+                        if let Ok(uuid) = Uuid::from_slice(&raw) {
+                            if let Some(current_entry) = entry_stack.last_mut() {
+                                current_entry.0 = Some(uuid);
                             }
                         }
                     }
-                } else if top_tag == "Key" && stack.len() >= 2 && stack[stack.len() - 2] == "Binary"
-                {
-                    let decoded = unescape_xml_entities(text);
-                    if !decoded.is_empty() {
-                        current_binary_key = Some(decoded);
+                }
+            } else if top_tag == "LastModificationTime"
+                && stack.len() >= 3
+                && stack[stack.len() - 2] == "Times"
+                && stack[stack.len() - 3] == "Entry"
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Some(current_entry) = entry_stack.last_mut() {
+                        current_entry.1 = Some(trimmed.to_owned());
                     }
+                }
+            } else if top_tag == "Key" && stack.len() >= 2 && stack[stack.len() - 2] == "Binary" {
+                let decoded = unescape_xml_entities(text);
+                if !decoded.is_empty() {
+                    current_binary_key = Some(decoded);
                 }
             }
         }
@@ -2055,19 +2107,22 @@ pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, Stri
             }
             if name == "History" && history_depth > 0 {
                 history_depth -= 1;
-            } else if history_depth == 0 {
-                if name == "Binary" && stack.last().map(String::as_str) == Some("Entry") {
-                    if let (Some(key), Some(ref_id)) =
-                        (current_binary_key.take(), current_binary_ref.take())
-                    {
-                        if let Some(entry) = entry_stack.last_mut() {
-                            entry.1.push((key, ref_id));
-                        }
+            } else if name == "Binary" && stack.last().map(String::as_str) == Some("Entry") {
+                if let (Some(key), Some(ref_id)) =
+                    (current_binary_key.take(), current_binary_ref.take())
+                {
+                    if let Some(entry) = entry_stack.last_mut() {
+                        entry.2.push((key, ref_id));
                     }
-                } else if name == "Entry" {
-                    if let Some((Some(uuid), refs)) = entry_stack.pop() {
-                        if !refs.is_empty() {
-                            results.push((uuid, refs));
+                }
+            } else if name == "Entry" {
+                if let Some((Some(uuid), mod_time, refs, is_history)) = entry_stack.pop() {
+                    if !refs.is_empty() {
+                        if is_history {
+                            out.history
+                                .insert((uuid, mod_time.unwrap_or_default()), refs);
+                        } else {
+                            out.active.insert(uuid, refs);
                         }
                     }
                 }
@@ -2094,34 +2149,33 @@ pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, Stri
             continue;
         }
 
-        if history_depth == 0 {
-            if tag_name == "Entry" && !self_closing {
-                entry_stack.push((None, Vec::new()));
-            } else if tag_name == "Binary" && stack.last().map(String::as_str) == Some("Entry") {
-                current_binary_key = None;
-                current_binary_ref = None;
-            } else if tag_name == "Value"
-                && stack.last().map(String::as_str) == Some("Binary")
-                && stack.len() >= 2
-                && stack[stack.len() - 2] == "Entry"
-            {
-                if let Some(ref_val) = extract_xml_attr(attrs, "Ref") {
-                    current_binary_ref = Some(unescape_xml_entities(&ref_val));
-                }
+        if tag_name == "Entry" && !self_closing {
+            entry_stack.push((None, None, Vec::new(), history_depth > 0));
+        } else if tag_name == "Binary" && stack.last().map(String::as_str) == Some("Entry") {
+            current_binary_key = None;
+            current_binary_ref = None;
+        } else if tag_name == "Value"
+            && stack.last().map(String::as_str) == Some("Binary")
+            && stack.len() >= 2
+            && stack[stack.len() - 2] == "Entry"
+        {
+            if let Some(ref_val) = extract_xml_attr(attrs, "Ref") {
+                current_binary_ref = Some(unescape_xml_entities(&ref_val));
             }
         }
 
         if !self_closing {
             stack.push(tag_name.to_string());
-        } else if history_depth == 0
-            && tag_name == "Value"
-            && stack.last().map(String::as_str) == Some("Binary")
-        {
-            // Self-closing <Value Ref="0"/> handled above; nothing extra to pop.
         }
     }
 
-    results
+    out
+}
+
+/// Minimal XML tag scanner capturing active `<Entry>` `<UUID>` and `<Binary>` `(Key, Ref)` pairs
+/// while skipping `<History>` subtrees.
+pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, String)>)> {
+    parse_all_binary_refs(xml).active.into_iter().collect()
 }
 
 fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
@@ -3001,7 +3055,7 @@ mod internal_tests {
             fingerprint: String::new(),
             key: None,
             attachments: resolved,
-            entry_binary_refs: HashMap::new(),
+            entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs::default(),
         };
         let ssh = vault
             .ssh_credentials(entry_id, None, Some("id_ed25519"))
@@ -3104,14 +3158,16 @@ mod internal_tests {
             content: xml_special_bytes.clone(),
         });
 
-        let mut refs = HashMap::new();
-        refs.insert(
+        // Create a pre-existing <History> snapshot on `ssh_entry_id` that also holds an attachment.
+        update_entry_in_db(
+            &mut db,
             ssh_entry_id,
-            vec![
-                ("id_ed25519".to_string(), "0".to_string()),
-                ("ca & cert <1>.der".to_string(), "1".to_string()),
-            ],
-        );
+            UpdateEntryInput {
+                notes: Some("primary bastion v2".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let key_material = VaultKeyMaterial {
             password: Some(Zeroizing::new(password.to_string())),
@@ -3124,7 +3180,39 @@ mod internal_tests {
         )
         .unwrap();
 
-        // Inject initial <Binary> references to create a realistic KeePassXC-authored KDBX4 file.
+        // Discover the immutable <LastModificationTime> of the <History><Entry> snapshot.
+        let base_xml_bytes = Database::get_xml(
+            &mut Cursor::new(&raw_without_refs),
+            key_material.to_database_key().unwrap(),
+        )
+        .unwrap();
+        let base_xml = std::str::from_utf8(&base_xml_bytes).unwrap();
+        let hist_section = base_xml
+            .split("<History>")
+            .nth(1)
+            .expect("expected <History> section");
+        let hist_mod_time = hist_section
+            .split("<LastModificationTime>")
+            .nth(1)
+            .and_then(|s| s.split("</LastModificationTime>").next())
+            .expect("expected <LastModificationTime> in history entry")
+            .trim()
+            .to_string();
+
+        let mut refs = crate::kdbx_attachments::VaultBinaryRefs::default();
+        refs.active.insert(
+            ssh_entry_id,
+            vec![
+                ("id_ed25519".to_string(), "0".to_string()),
+                ("ca & cert <1>.der".to_string(), "1".to_string()),
+            ],
+        );
+        refs.history.insert(
+            (ssh_entry_id, hist_mod_time.clone()),
+            vec![("id_ed25519".to_string(), "0".to_string())],
+        );
+
+        // Inject initial active AND historical <Binary> references to create a realistic KDBX4 file.
         let initial_bytes = crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
             &raw_without_refs,
             Some(password),
@@ -3199,7 +3287,15 @@ mod internal_tests {
 
         let ssh_snap = snap.entries.iter().find(|e| e.id == ssh_entry_id).unwrap();
         assert_eq!(ssh_snap.notes, "updated bastion notes");
-        assert_eq!(reopened.entry_history_count(ssh_entry_id).unwrap(), 1);
+        assert_eq!(reopened.entry_history_count(ssh_entry_id).unwrap(), 2);
+        // Verify historical <History><Entry><Binary> reference ALSO survived unrelated + same-entry edits!
+        assert_eq!(
+            reopened
+                .entry_binary_refs
+                .history
+                .get(&(ssh_entry_id, hist_mod_time.clone())),
+            Some(&vec![("id_ed25519".to_string(), "0".to_string())])
+        );
         assert_eq!(
             ssh_snap.attachments,
             vec![
@@ -3241,6 +3337,7 @@ mod internal_tests {
             &raw_without_refs,
             &vault.database,
             &key_material,
+            &vault.entry_binary_refs,
             &vault.attachments,
         );
         assert!(

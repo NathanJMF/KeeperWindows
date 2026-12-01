@@ -74,12 +74,14 @@ pub enum EndpointKind {
 pub struct LocalPipeClient {
     inner: Arc<dyn LocalTransportClient>,
     endpoint_kind: EndpointKind,
+    expected_server_sids: Vec<String>,
 }
 
 impl fmt::Debug for LocalPipeClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalPipeClient")
             .field("endpoint_kind", &self.endpoint_kind)
+            .field("expected_server_sids", &self.expected_server_sids)
             .finish()
     }
 }
@@ -90,20 +92,43 @@ impl LocalPipeClient {
         Self {
             inner,
             endpoint_kind,
+            expected_server_sids: Vec::new(),
         }
     }
 
-    /// Creates the default production Windows Named Pipe client verifying server SIDs when non-empty.
+    /// Returns the expected Windows Named Pipe server SIDs configured on this client, if any.
+    pub fn expected_server_sids(&self) -> &[String] {
+        &self.expected_server_sids
+    }
+
+    /// Resolves the default trusted Windows Named Pipe server SIDs: the current user SID
+    /// and `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
+    #[cfg(windows)]
+    pub fn default_expected_server_sids() -> Result<Vec<String>, CliError> {
+        let owner_sid = keeper_win_sandbox::current_user_sid().map_err(|err| {
+            CliError::Usage(format!(
+                "Failed to resolve current Windows user SID for Named Pipe server authentication: {err}"
+            ))
+        })?;
+        Ok(vec![
+            owner_sid,
+            keeper_win_sandbox::paths::LOCAL_SYSTEM_SID.to_owned(),
+        ])
+    }
+
+    /// Creates a Windows Named Pipe client verifying that the broker server SID matches
+    /// one of `expected_server_sids` when non-empty.
     #[cfg(windows)]
     pub fn windows_pipe(expected_server_sids: Vec<String>) -> Self {
-        Self::new(
-            Arc::new(
+        Self {
+            inner: Arc::new(
                 keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeClient {
-                    expected_server_sids,
+                    expected_server_sids: expected_server_sids.clone(),
                 },
             ),
-            EndpointKind::NamedPipe,
-        )
+            endpoint_kind: EndpointKind::NamedPipe,
+            expected_server_sids,
+        }
     }
 
     /// Creates the default Unix-domain-socket client for non-Windows builds and local integration tests.
@@ -120,11 +145,29 @@ impl LocalPipeClient {
         Self::new(Arc::new(client), EndpointKind::NamedPipe)
     }
 
+    /// Creates the platform-appropriate default local client, failing closed on Windows if
+    /// the current user's SID cannot be resolved for Named Pipe server authentication.
+    pub fn platform_default_authenticated() -> Result<Self, CliError> {
+        #[cfg(windows)]
+        {
+            Ok(Self::windows_pipe(Self::default_expected_server_sids()?))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::unix_socket())
+        }
+    }
+
     /// Creates the platform-appropriate default local client.
+    ///
+    /// On Windows this authenticates the Named Pipe server against the current user SID and
+    /// `NT AUTHORITY\SYSTEM` (`S-1-5-18`) rather than skipping server SID verification.
     pub fn platform_default() -> Self {
         #[cfg(windows)]
         {
-            Self::windows_pipe(Vec::new())
+            let expected_server_sids = Self::default_expected_server_sids()
+                .unwrap_or_else(|_| vec![keeper_win_sandbox::paths::LOCAL_SYSTEM_SID.to_owned()]);
+            Self::windows_pipe(expected_server_sids)
         }
         #[cfg(not(windows))]
         {
@@ -493,5 +536,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(err2.error_code(), Some(ErrorCode::WaitElapsed));
         server_task2.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_pipe_client_authenticates_owner_and_system_sids() {
+        let owner_sid = keeper_win_sandbox::current_user_sid().unwrap();
+        let expected = vec![
+            owner_sid,
+            keeper_win_sandbox::paths::LOCAL_SYSTEM_SID.to_owned(),
+        ];
+
+        let auth_client = LocalPipeClient::platform_default_authenticated().unwrap();
+        assert_eq!(auth_client.expected_server_sids(), expected.as_slice());
+
+        let default_client = LocalPipeClient::platform_default();
+        assert_eq!(default_client.expected_server_sids(), expected.as_slice());
+
+        let custom_client = LocalPipeClient::windows_pipe(vec!["S-1-5-18".to_owned()]);
+        assert_eq!(custom_client.expected_server_sids(), &["S-1-5-18"]);
     }
 }

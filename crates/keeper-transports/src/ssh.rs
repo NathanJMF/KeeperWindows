@@ -425,14 +425,33 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
             request.remote_path.clone()
         };
 
+        let effective_mode = request.mode.unwrap_or(0o600) & 0o7777;
+        let open_flags = if request.use_sudo {
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE
+        } else {
+            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
+        };
+        let open_mode = if request.use_sudo {
+            0o600
+        } else {
+            effective_mode
+        };
+        let open_attrs = FileAttributes {
+            permissions: Some(open_mode),
+            ..Default::default()
+        };
+
         let write_res: Result<(), TransportError> = async {
             let mut file = sftp
-                .open_with_flags(
-                    &target_path,
-                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-                )
+                .open_with_flags_and_attributes(&target_path, open_flags, open_attrs.clone())
                 .await
                 .map_err(|e| TransportError::Unavailable(format!("SFTP open failed: {e}")))?;
+
+            // Enforce permissions on the open handle (FSETSTAT) BEFORE writing any payload bytes
+            // so server umask or pre-existing files never expose uploaded contents.
+            file.set_metadata(open_attrs)
+                .await
+                .map_err(|e| TransportError::Unavailable(format!("SFTP chmod failed: {e}")))?;
 
             file.write_all(&request.upload_bytes)
                 .await
@@ -443,18 +462,6 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
             file.shutdown()
                 .await
                 .map_err(|e| TransportError::Unavailable(format!("SFTP close failed: {e}")))?;
-
-            if !request.use_sudo {
-                if let Some(mode) = request.mode {
-                    let attrs = FileAttributes {
-                        permissions: Some(mode & 0o7777),
-                        ..Default::default()
-                    };
-                    sftp.set_metadata(&target_path, attrs).await.map_err(|e| {
-                        TransportError::Unavailable(format!("SFTP chmod failed: {e}"))
-                    })?;
-                }
-            }
             Ok(())
         }
         .await;
@@ -469,14 +476,11 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
 
         if request.use_sudo {
             let token = generate_sudo_prompt_token();
-            let mode_cmd = match request.mode {
-                Some(m) => format!(
-                    " && chmod {:04o} {}",
-                    m & 0o7777,
-                    shell_quote(&request.remote_path)
-                ),
-                None => String::new(),
-            };
+            let mode_cmd = format!(
+                " && chmod {:04o} {}",
+                effective_mode,
+                shell_quote(&request.remote_path)
+            );
             let move_cmd = format!(
                 "sudo -S -p {} -- /bin/sh -lc {}",
                 shell_quote(&format!("{token}:")),
@@ -852,43 +856,47 @@ fn shell_quote(arg: &str) -> String {
     out
 }
 
+fn push_secret_with_lines(out: &mut Vec<String>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    out.push(value.to_owned());
+    if value.contains('\n') || value.contains('\r') {
+        for line in value.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 4
+                && !trimmed.starts_with("-----BEGIN ")
+                && !trimmed.starts_with("-----END ")
+            {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+}
+
 fn ssh_raw_secrets(
     secret: &SecretMaterial,
     sudo_password: Option<&Zeroizing<String>>,
 ) -> Vec<String> {
     let mut raw: Vec<String> = Vec::new();
-    if !secret.password.is_empty() {
-        raw.push(secret.password.to_string());
-    }
+    push_secret_with_lines(&mut raw, secret.password.as_str());
     if let Some(totp) = &secret.totp_code {
-        if !totp.is_empty() {
-            raw.push(totp.to_string());
-        }
+        push_secret_with_lines(&mut raw, totp.as_str());
     }
     for v in secret.custom_attributes.values() {
-        if !v.is_empty() {
-            raw.push(v.to_string());
-        }
+        push_secret_with_lines(&mut raw, v.as_str());
     }
     if let Some(pk) = &secret.ssh_private_key {
-        if !pk.is_empty() {
-            raw.push(pk.to_string());
-        }
+        push_secret_with_lines(&mut raw, pk.as_str());
     }
     if let Some(pp) = &secret.ssh_passphrase {
-        if !pp.is_empty() {
-            raw.push(pp.to_string());
-        }
+        push_secret_with_lines(&mut raw, pp.as_str());
     }
     for v in &secret.forbidden_variants {
-        if !v.is_empty() {
-            raw.push(v.clone());
-        }
+        push_secret_with_lines(&mut raw, v.as_str());
     }
     if let Some(sp) = sudo_password {
-        if !sp.is_empty() {
-            raw.push(sp.to_string());
-        }
+        push_secret_with_lines(&mut raw, sp.as_str());
     }
     raw
 }

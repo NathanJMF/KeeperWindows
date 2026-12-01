@@ -33,7 +33,7 @@ function buildInitialCandidates(item: PendingReviewItem): Record<string, string>
  * - `tabIndex={-1}` on container and decision buttons prevents keyboard focus activation.
  * - `Enter` and `Space` keydown events are intercepted and suppressed (Ctrl+C copy & Escape dismiss permitted;
  *   typing spaces inside password inputs is permitted, while Enter remains blocked everywhere).
- * - Decision buttons strictly require `event.isTrusted && pointerType !== ""` before calling Rust `submit_review_decision`.
+ * - Decision buttons strictly require `event.isTrusted && pointerType === "mouse"` before calling Rust `submit_review_decision`.
  */
 export const ReviewModal: React.FC<ReviewModalProps> = ({
   item,
@@ -111,10 +111,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
         ? recentProof.pointerType
         : "");
 
-    if (!(event.isTrusted && pointerType !== "")) {
-      return null;
-    }
-    if (pointerType === "keyboard") {
+    if (!(event.isTrusted && pointerType === "mouse")) {
       return null;
     }
     return { pointerType, button: typeof event.button === "number" ? event.button : 0 };

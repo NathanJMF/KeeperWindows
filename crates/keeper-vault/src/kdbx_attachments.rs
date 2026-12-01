@@ -101,15 +101,33 @@ struct ParsedOuterHeader {
     kdf: KdfParams,
 }
 
-/// Post-processes freshly-dumped KDBX4 bytes to inject `<Entry><Binary>` references into
-/// the XML payload and re-encrypts the outer payload with a fresh random IV.
+/// All `<Binary><Key>...</Key><Value Ref="..."/></Binary>` references across a KDBX4 vault,
+/// covering both active entries and `<History>` snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VaultBinaryRefs {
+    /// Active `<Entry><Binary>` references keyed by entry UUID.
+    pub active: HashMap<Uuid, Vec<(String, String)>>,
+    /// Historical `<History><Entry><Binary>` references keyed by `(entry_uuid, last_modification_time)`.
+    /// KeePass historical snapshots preserve their `<LastModificationTime>` immutably across saves.
+    pub history: HashMap<(Uuid, String), Vec<(String, String)>>,
+}
+
+impl VaultBinaryRefs {
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.history.is_empty()
+    }
+}
+
+/// Post-processes freshly-dumped KDBX4 bytes to inject both active and historical
+/// `<Entry><Binary>` references into the XML payload and re-encrypts the outer payload
+/// with a fresh random IV.
 pub(crate) fn inject_binary_refs_into_kdbx4(
     kdbx4_bytes: &[u8],
     password: Option<&str>,
     keyfile_bytes: Option<&[u8]>,
-    entry_binary_refs: &HashMap<Uuid, Vec<(String, String)>>,
+    binary_refs: &VaultBinaryRefs,
 ) -> VaultResult<Zeroizing<Vec<u8>>> {
-    if entry_binary_refs.is_empty() {
+    if binary_refs.is_empty() {
         return Ok(Zeroizing::new(kdbx4_bytes.to_vec()));
     }
 
@@ -167,7 +185,7 @@ pub(crate) fn inject_binary_refs_into_kdbx4(
     let xml_str = std::str::from_utf8(xml_bytes)
         .map_err(|e| VaultError::SaveFailed(format!("Invalid UTF-8 in KDBX4 XML: {e}")))?;
 
-    let patched_xml = Zeroizing::new(inject_entry_binary_refs_xml(xml_str, entry_binary_refs));
+    let patched_xml = Zeroizing::new(inject_entry_binary_refs_xml(xml_str, binary_refs));
 
     let mut new_payload =
         Zeroizing::new(Vec::with_capacity(inner_header.len() + patched_xml.len()));
@@ -205,24 +223,23 @@ pub(crate) fn inject_binary_refs_into_kdbx4(
     Ok(out)
 }
 
-/// Injects `<Binary><Key>...</Key><Value Ref="..."/></Binary>` children into every active
-/// (non-`<History>`) `<Entry>` whose `<UUID>` matches `refs_by_entry`.
-pub(crate) fn inject_entry_binary_refs_xml(
-    xml: &str,
-    refs_by_entry: &HashMap<Uuid, Vec<(String, String)>>,
-) -> String {
-    if refs_by_entry.is_empty() {
+/// Injects `<Binary><Key>...</Key><Value Ref="..."/></Binary>` children into both active
+/// `<Entry>` elements (keyed by `<UUID>`) and `<History><Entry>` elements (keyed by
+/// `(UUID, LastModificationTime)`).
+pub(crate) fn inject_entry_binary_refs_xml(xml: &str, refs: &VaultBinaryRefs) -> String {
+    if refs.is_empty() {
         return xml.to_owned();
     }
 
-    let mut out = String::with_capacity(xml.len() + refs_by_entry.len() * 96);
+    let extra_cap = (refs.active.len() + refs.history.len()) * 96;
+    let mut out = String::with_capacity(xml.len() + extra_cap);
     let mut pos = 0usize;
     let bytes = xml.as_bytes();
 
     let mut stack: Vec<String> = Vec::new();
     let mut history_depth: usize = 0;
-    // (entry_uuid, already_injected)
-    let mut entry_stack: Vec<(Option<Uuid>, bool)> = Vec::new();
+    // (entry_uuid, last_modification_time, already_injected, is_history)
+    let mut entry_stack: Vec<(Option<Uuid>, Option<String>, bool, bool)> = Vec::new();
 
     while pos < bytes.len() {
         let Some(lt_rel) = xml[pos..].find('<') else {
@@ -230,18 +247,27 @@ pub(crate) fn inject_entry_binary_refs_xml(
             break;
         };
         let text = &xml[pos..pos + lt_rel];
-        if history_depth == 0 {
-            if let Some(top_tag) = stack.last() {
-                if top_tag == "UUID" && stack.len() >= 2 && stack[stack.len() - 2] == "Entry" {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
-                            if let Ok(uuid) = Uuid::from_slice(&raw) {
-                                if let Some(current) = entry_stack.last_mut() {
-                                    current.0 = Some(uuid);
-                                }
+        if let Some(top_tag) = stack.last() {
+            if top_tag == "UUID" && stack.len() >= 2 && stack[stack.len() - 2] == "Entry" {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+                        if let Ok(uuid) = Uuid::from_slice(&raw) {
+                            if let Some(current) = entry_stack.last_mut() {
+                                current.0 = Some(uuid);
                             }
                         }
+                    }
+                }
+            } else if top_tag == "LastModificationTime"
+                && stack.len() >= 3
+                && stack[stack.len() - 2] == "Times"
+                && stack[stack.len() - 3] == "Entry"
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if let Some(current) = entry_stack.last_mut() {
+                        current.1 = Some(trimmed.to_owned());
                     }
                 }
             }
@@ -299,11 +325,19 @@ pub(crate) fn inject_entry_binary_refs_xml(
 
         if let Some(end_name) = raw_tag.strip_prefix('/') {
             let name = end_name.trim();
-            if history_depth == 0 && name == "Entry" {
-                if let Some((maybe_uuid, injected)) = entry_stack.pop() {
+            if name == "Entry" {
+                if let Some((maybe_uuid, maybe_mod_time, injected, is_history)) = entry_stack.pop()
+                {
                     if !injected {
                         if let Some(uuid) = maybe_uuid {
-                            append_binary_elements(&mut out, uuid, refs_by_entry);
+                            if is_history {
+                                let key = (uuid, maybe_mod_time.unwrap_or_default());
+                                if let Some(list) = refs.history.get(&key) {
+                                    append_binary_list(&mut out, list);
+                                }
+                            } else if let Some(list) = refs.active.get(&uuid) {
+                                append_binary_list(&mut out, list);
+                            }
                         }
                     }
                 }
@@ -332,10 +366,12 @@ pub(crate) fn inject_entry_binary_refs_xml(
         if tag_name == "History" {
             // Inject active entry's <Binary> elements right before its <History> block.
             if history_depth == 0 && stack.last().map(String::as_str) == Some("Entry") {
-                if let Some((maybe_uuid, injected)) = entry_stack.last_mut() {
-                    if !*injected {
+                if let Some((maybe_uuid, _, injected, is_history)) = entry_stack.last_mut() {
+                    if !*injected && !*is_history {
                         if let Some(uuid) = *maybe_uuid {
-                            append_binary_elements(&mut out, uuid, refs_by_entry);
+                            if let Some(list) = refs.active.get(&uuid) {
+                                append_binary_list(&mut out, list);
+                            }
                         }
                         *injected = true;
                     }
@@ -349,8 +385,8 @@ pub(crate) fn inject_entry_binary_refs_xml(
             continue;
         }
 
-        if history_depth == 0 && tag_name == "Entry" && !self_closing {
-            entry_stack.push((None, false));
+        if tag_name == "Entry" && !self_closing {
+            entry_stack.push((None, None, false, history_depth > 0));
         }
         if !self_closing {
             stack.push(tag_name.to_string());
@@ -361,14 +397,7 @@ pub(crate) fn inject_entry_binary_refs_xml(
     out
 }
 
-fn append_binary_elements(
-    out: &mut String,
-    uuid: Uuid,
-    refs_by_entry: &HashMap<Uuid, Vec<(String, String)>>,
-) {
-    let Some(refs) = refs_by_entry.get(&uuid) else {
-        return;
-    };
+fn append_binary_list(out: &mut String, refs: &[(String, String)]) {
     for (key, ref_id) in refs {
         out.push_str("<Binary><Key>");
         push_xml_escaped(out, key);
@@ -661,6 +690,12 @@ fn parse_keyfile_element(buffer: &[u8]) -> Vec<u8> {
         v
     } else if buffer.len() == 32 {
         buffer.to_vec()
+    } else if buffer.len() == 64 {
+        if let Ok(decoded) = hex::decode(buffer) {
+            decoded
+        } else {
+            Sha256::digest(buffer).to_vec()
+        }
     } else {
         Sha256::digest(buffer).to_vec()
     }
@@ -682,7 +717,8 @@ fn parse_xml_keyfile(xml: &[u8]) -> Option<Vec<u8>> {
         }
         return Some(data.as_bytes().to_vec());
     }
-    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+    let b64_clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64_clean.as_bytes()) {
         Some(decoded)
     } else {
         Some(data.as_bytes().to_vec())

@@ -719,6 +719,7 @@ pub mod windows_wfp {
     struct ActiveWinLease {
         filter_ids: Vec<u64>,
         expires_at: Instant,
+        _loopback_exemption: crate::appcontainer::AppContainerLoopbackExemption,
     }
 
     /// Real Windows WFP engine session opened with `FWPM_SESSION_FLAG_DYNAMIC`.
@@ -986,12 +987,26 @@ pub mod windows_wfp {
                 return Err(err);
             }
 
+            // Grant the AppContainer loopback exemption under the privileged WFP session
+            // (LocalSystem in KeeperWfpHelper or elevated direct fallback) AFTER ALE filters
+            // are in place, so unprivileged Medium-IL brokers do not fail with ERROR_ACCESS_DENIED.
+            let loopback_exemption = match crate::appcontainer::AppContainerLoopbackExemption::grant(
+                &plan.app_container_sid,
+            ) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    self.delete_filters(&installed);
+                    return Err(err);
+                }
+            };
+
             let lease_id = Uuid::new_v4().to_string();
             self.leases.lock().insert(
                 lease_id.clone(),
                 ActiveWinLease {
                     filter_ids: installed.clone(),
                     expires_at: Instant::now() + plan.lifetime,
+                    _loopback_exemption: loopback_exemption,
                 },
             );
 
@@ -1005,26 +1020,26 @@ pub mod windows_wfp {
         fn revoke_lease(&self, lease_id: &str) -> Result<()> {
             if let Some(entry) = self.leases.lock().remove(lease_id) {
                 self.delete_filters(&entry.filter_ids);
+                drop(entry);
             }
             Ok(())
         }
 
         fn reap_expired(&self) -> usize {
             let now = Instant::now();
-            let expired: Vec<Vec<u64>> = {
+            let expired: Vec<ActiveWinLease> = {
                 let mut guard = self.leases.lock();
                 let keys: Vec<String> = guard
                     .iter()
                     .filter(|(_, lease)| lease.expires_at <= now)
                     .map(|(k, _)| k.clone())
                     .collect();
-                keys.into_iter()
-                    .filter_map(|k| guard.remove(&k).map(|l| l.filter_ids))
-                    .collect()
+                keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
             };
             let count = expired.len();
-            for ids in expired {
-                self.delete_filters(&ids);
+            for lease in expired {
+                self.delete_filters(&lease.filter_ids);
+                drop(lease);
             }
             count
         }

@@ -17,10 +17,10 @@ use keeper_core::usage::{
 };
 use keeper_policy::{
     now_unix_secs, ActionType, ActivityStore, Approval, ApprovalOutcome, ApprovalQueue,
-    Attribution, BeginActivity, ChangeMode, Choice, ClaimOutcome, EditPolicy, EditPreview,
-    EnrollRequest, ExtensionStatus, FinishActivity, Grant, GrantStatus, GrantStore, Item,
-    ReviewActionKey, Scope, ScopedAutoApprovalKey, UnlockedEntrySnapshot, UnlockedVaultSnapshot,
-    Workspace,
+    Attribution, AutoApprovalTarget, BeginActivity, ChangeMode, Choice, ClaimOutcome, EditPolicy,
+    EditPreview, EnrollRequest, ExtensionStatus, FinishActivity, Grant, GrantStatus, GrantStore,
+    Item, ReviewActionKey, Scope, ScopedAutoApprovalKey, UnlockedEntrySnapshot,
+    UnlockedVaultSnapshot, Workspace,
 };
 use keeper_transports::contract::{
     AccountProvisionRequest, BrowserSignInSpec, HttpsActionRequest, HttpsResultRequest,
@@ -234,6 +234,30 @@ impl RateLimiter {
         global.push_back(now);
         Ok(())
     }
+}
+
+/// Pending TLS certificate or SSH host-key pin approved for persistence strictly AFTER
+/// the transport call connects and verifies the remote peer presented the exact fingerprint.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingPinCommit {
+    pub(crate) grant_id: Uuid,
+    pub(crate) generation: u64,
+    pub(crate) vault_id: Uuid,
+    pub(crate) entry_id: Uuid,
+    pub(crate) revision: String,
+    pub(crate) origin: String,
+    pub(crate) fingerprint: String,
+    pub(crate) expected: Vec<Option<String>>,
+}
+
+/// Replaces any existing pin for `origin` in `pins` with `(origin, fingerprint)`.
+pub(crate) fn replace_origin_pin(
+    pins: &mut Vec<(String, String)>,
+    origin: &str,
+    fingerprint: &str,
+) {
+    pins.retain(|(o, _)| o != origin);
+    pins.push((origin.to_owned(), fingerprint.to_owned()));
 }
 
 /// Synchronized persistent/in-memory policy state guarded by [`ScopedBroker`].
@@ -2022,7 +2046,7 @@ impl ScopedBroker {
                 } else {
                     binding_action.request_json.as_str()
                 };
-                let desc = if raw_result.trim().is_empty() {
+                let mut desc: Value = if raw_result.trim().is_empty() {
                     json!({})
                 } else {
                     serde_json::from_str(raw_result).map_err(|_| {
@@ -2032,14 +2056,35 @@ impl ScopedBroker {
                         )
                     })?
                 };
+                let origin = origin_from_https_url(&binding_action.url)
+                    .unwrap_or_else(|_| binding_action.url.clone());
+                if let Some(obj) = desc.as_object_mut() {
+                    obj.entry("type".to_owned())
+                        .or_insert_with(|| Value::String("https_results".to_owned()));
+                    obj.entry("origin".to_owned())
+                        .or_insert_with(|| Value::String(origin.clone()));
+                }
+                let parsed_usage: UsageDescriptor =
+                    serde_json::from_value(desc.clone()).map_err(|e| {
+                        proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!("Invalid saved https_results descriptor: {e}"),
+                        )
+                    })?;
+                if !matches!(parsed_usage, UsageDescriptor::HttpsResults { .. }) {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "Saved results action must be an https_results descriptor.",
+                    )
+                    .into());
+                }
+                parsed_usage.validate()?;
                 let cert_pin = cert_pin.or_else(|| {
                     desc.get("certificate_sha256")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 });
-                let origin = origin_from_https_url(&binding_action.url)
-                    .unwrap_or_else(|_| binding_action.url.clone());
                 let pinned_certs = cert_pin
                     .as_ref()
                     .map(|p| vec![(origin.clone(), p.clone())])
@@ -2069,7 +2114,7 @@ impl ScopedBroker {
     #[allow(clippy::too_many_arguments)]
     async fn execute_usage_descriptor(
         &self,
-        grant: Grant,
+        mut grant: Grant,
         vault_id: Uuid,
         entry_id: Uuid,
         usage: UsageDescriptor,
@@ -2082,25 +2127,37 @@ impl ScopedBroker {
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        if upload_bytes.is_some()
-            && !matches!(
+        if upload_bytes.is_some() {
+            if matches!(usage, UsageDescriptor::Https { .. }) {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "input_base64 is only valid with a networked_command usage.",
+                )
+                .into());
+            }
+            if !matches!(
                 usage,
-                UsageDescriptor::NetworkedCommand { .. }
-                    | UsageDescriptor::Https { .. }
-                    | UsageDescriptor::HttpsResults { .. }
-            )
-        {
-            return Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "Binary upload is not supported for this usage type.",
-            )
-            .into());
+                UsageDescriptor::NetworkedCommand { .. } | UsageDescriptor::HttpsResults { .. }
+            ) {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "Binary upload is not supported for this usage type.",
+                )
+                .into());
+            }
         }
         let req_use = usage.credential_use();
         let needs_https_body = usage_requests_https_body(&usage, upload_bytes.is_some());
         let usage_origin = usage_target_origin(&usage)?;
         let requested_cert_pin = usage_cert_pin(&usage).map(str::to_owned);
         let is_write_results = is_write_results_usage(&usage);
+        let approve_write_once = matches!(
+            usage,
+            UsageDescriptor::HttpsResults {
+                approve_write_once: Some(true),
+                ..
+            }
+        );
 
         let parsed_provision: Option<ProvisionAccountPayload> = if let Some(pv) = provision_val {
             let rec_uuid = receipt_id.ok_or_else(|| {
@@ -2128,7 +2185,7 @@ impl ScopedBroker {
             current_revision,
             pinned_certs,
             unpinned_cert_to_prompt,
-            expected_cert_pins,
+            pending_pin_commit,
             needs_owner_approval,
         ) = {
             let mut state = self.inner.state.lock();
@@ -2141,13 +2198,15 @@ impl ScopedBroker {
             let reg_name = reg.name.clone();
             let current_rev = state.workspace.credential_revision(vault_id, entry_id);
 
-            let has_any_use_scope = grant.scope.iter().any(|s| {
+            // Evaluate (vault, entry, use, https_body?, origin?, revision?) on the SAME scope row
+            // so a caller cannot combine https_body from row A with origin from row B.
+            let has_use_row = grant.scope.iter().any(|s| {
                 s.vault == vault_id
                     && s.entry == Some(entry_id)
                     && s.uses.contains(&req_use)
                     && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
             });
-            if !has_any_use_scope {
+            if !has_use_row {
                 return Err(proto_err(
                     ErrorCode::Ineligible,
                     "Token does not approve this credential usage.",
@@ -2155,30 +2214,31 @@ impl ScopedBroker {
                 .into());
             }
 
-            if let Some(ref origin) = usage_origin {
-                let origin_allowed = grant.scope.iter().any(|s| {
-                    s.vault == vault_id
-                        && s.entry == Some(entry_id)
-                        && s.uses.contains(&req_use)
-                        && s.origins.iter().any(|o| o == origin)
-                });
-                if !origin_allowed {
-                    return Err(proto_err(
-                        ErrorCode::Ineligible,
-                        "Destination origin is outside approved token scope.",
-                    )
-                    .into());
-                }
+            let row_matches_use_and_origin = |s: &Scope| -> bool {
+                s.vault == vault_id
+                    && s.entry == Some(entry_id)
+                    && s.uses.contains(&req_use)
+                    && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
+                    && usage_origin
+                        .as_deref()
+                        .is_none_or(|o| s.origins.iter().any(|so| so == o))
+            };
+            if !grant.scope.iter().any(row_matches_use_and_origin) {
+                return Err(proto_err(
+                    ErrorCode::Ineligible,
+                    "Destination origin is outside approved token scope.",
+                )
+                .into());
             }
 
             if let Some(ref rev) = current_rev {
-                let rev_matches = grant.scope.iter().any(|s| {
-                    s.vault == vault_id
-                        && s.entry == Some(entry_id)
-                        && s.uses.contains(&req_use)
-                        && s.use_revision.as_deref() == Some(rev.as_str())
-                });
-                if !rev_matches {
+                let row_matches_full = |g: &Grant| -> bool {
+                    g.scope.iter().any(|s| {
+                        row_matches_use_and_origin(s)
+                            && s.use_revision.as_deref() == Some(rev.as_str())
+                    })
+                };
+                if !row_matches_full(&grant) {
                     let BrokerState {
                         workspace,
                         grants,
@@ -2193,18 +2253,23 @@ impl ScopedBroker {
                         rev,
                         now_unix_secs(),
                     )?;
-                    if refreshed.is_none() {
-                        return Err(proto_err(
-                            ErrorCode::CredentialChanged,
-                            "Entry credentials changed since approval.",
-                        )
-                        .into());
+                    match refreshed {
+                        Some(updated) if row_matches_full(&updated) => {
+                            grant = updated;
+                        }
+                        _ => {
+                            return Err(proto_err(
+                                ErrorCode::CredentialChanged,
+                                "Entry credentials changed since approval.",
+                            )
+                            .into());
+                        }
                     }
                 }
             }
 
             // Verify account entry scope, origin, released_entries, https_body permission, and
-            // credential_revision for account provisioning (Linux scoped_broker.py:390-407).
+            // credential_revision on the SAME scope row for account provisioning.
             if let Some(ref prov) = parsed_provision {
                 let acct_id = prov.account;
                 let origin = usage_origin.as_deref().unwrap_or("");
@@ -2215,13 +2280,13 @@ impl ScopedBroker {
                     )
                     .into());
                 }
-                let acct_in_scope = grant.scope.iter().any(|s| {
+                let acct_row_matches = |s: &Scope| -> bool {
                     s.vault == vault_id
                         && s.entry == Some(acct_id)
                         && s.uses.contains(&CredentialUse::HttpsBody)
                         && s.origins.iter().any(|o| o == origin)
-                });
-                if !acct_in_scope {
+                };
+                if !grant.scope.iter().any(acct_row_matches) {
                     return Err(proto_err(
                         ErrorCode::Ineligible,
                         "Grant does not permit https_body for the target account entry at this origin.",
@@ -2230,14 +2295,12 @@ impl ScopedBroker {
                 }
                 let acct_rev = state.workspace.credential_revision(vault_id, acct_id);
                 if let Some(ref rev) = acct_rev {
-                    let acct_rev_matches = grant.scope.iter().any(|s| {
-                        s.vault == vault_id
-                            && s.entry == Some(acct_id)
-                            && s.uses.contains(&CredentialUse::HttpsBody)
-                            && s.origins.iter().any(|o| o == origin)
-                            && s.use_revision.as_deref() == Some(rev.as_str())
-                    });
-                    if !acct_rev_matches {
+                    let acct_rev_matches = |g: &Grant| -> bool {
+                        g.scope.iter().any(|s| {
+                            acct_row_matches(s) && s.use_revision.as_deref() == Some(rev.as_str())
+                        })
+                    };
+                    if !acct_rev_matches(&grant) {
                         let BrokerState {
                             workspace,
                             grants,
@@ -2252,20 +2315,51 @@ impl ScopedBroker {
                             rev,
                             now_unix_secs(),
                         )?;
-                        if refreshed.is_none() {
-                            return Err(proto_err(
-                                ErrorCode::CredentialChanged,
-                                "Account entry credentials changed since approval.",
-                            )
-                            .into());
+                        match refreshed {
+                            Some(updated) if acct_rev_matches(&updated) => {
+                                grant = updated;
+                            }
+                            _ => {
+                                return Err(proto_err(
+                                    ErrorCode::CredentialChanged,
+                                    "Account entry credentials changed since approval.",
+                                )
+                                .into());
+                            }
                         }
                     }
                 }
             }
 
+            // For non-provision https_results writes without standing `https` write permission on
+            // the same matching scope row (or expanded scoped auto-approval), require
+            // `approve_write_once: true` so read-only result tokens cannot write silently.
+            let has_standing_https_write = grant.scope.iter().any(|s| {
+                row_matches_use_and_origin(s)
+                    && s.uses.contains(&CredentialUse::Https)
+                    && current_rev
+                        .as_deref()
+                        .is_none_or(|rev| s.use_revision.as_deref() == Some(rev))
+            });
+            let expanded_scoped = state
+                .workspace
+                .token_auto_approval_enabled("auto_approve_expanded_scoped_actions");
+            if is_write_results
+                && parsed_provision.is_none()
+                && !has_standing_https_write
+                && !expanded_scoped
+                && !approve_write_once
+            {
+                return Err(proto_err(
+                    ErrorCode::WriteApprovalRequired,
+                    "This token allows reads here. Set approve_write_once to true on the protected HTTPS write to request approval for just that operation.",
+                )
+                .into());
+            }
+
             let mut cert_pins = Vec::new();
-            let mut prompt_cert: Option<(String, String)> = None;
-            let mut expected_pins: Vec<Option<String>> = Vec::new();
+            let mut prompt_cert: Option<(String, String, bool)> = None;
+            let mut pending_pin: Option<PendingPinCommit> = None;
             if let (Some(origin), Some(cert_fp)) =
                 (usage_origin.as_deref(), requested_cert_pin.as_deref())
             {
@@ -2278,13 +2372,6 @@ impl ScopedBroker {
                     origin,
                     cert_fp,
                 );
-                if changed {
-                    return Err(proto_err(
-                        ErrorCode::Revoked,
-                        "TLS certificate pin mismatches the previously approved pin.",
-                    )
-                    .into());
-                }
                 cert_pins = pins
                     .iter()
                     .flatten()
@@ -2301,25 +2388,27 @@ impl ScopedBroker {
                             origin,
                             cert_fp,
                         );
-                    expected_pins = auto_pins;
-                    if auto_pin {
-                        state.grants.trust_result_certificate(
-                            grant.id,
-                            grant.generation,
-                            vault_id,
-                            entry_id,
-                            curr_rev_str,
-                            origin,
-                            cert_fp,
-                            &expected_pins,
-                            now_unix_secs(),
-                        )?;
-                        cert_pins.push((origin.to_owned(), cert_fp.to_owned()));
+                    let expected = if auto_pins.is_empty() {
+                        pins
                     } else {
-                        prompt_cert = Some((origin.to_owned(), cert_fp.to_owned()));
+                        auto_pins
+                    };
+                    // Replace (do not keep stale pin alongside candidate) and defer GrantStore
+                    // persistence strictly until AFTER the remote TLS peer verifies this pin.
+                    replace_origin_pin(&mut cert_pins, origin, cert_fp);
+                    pending_pin = Some(PendingPinCommit {
+                        grant_id: grant.id,
+                        generation: grant.generation,
+                        vault_id,
+                        entry_id,
+                        revision: curr_rev_str.to_owned(),
+                        origin: origin.to_owned(),
+                        fingerprint: cert_fp.to_owned(),
+                        expected,
+                    });
+                    if !auto_pin {
+                        prompt_cert = Some((origin.to_owned(), cert_fp.to_owned(), changed));
                     }
-                } else {
-                    expected_pins = pins;
                 }
             }
 
@@ -2351,11 +2440,24 @@ impl ScopedBroker {
                         .workspace
                         .scoped_auto_approval_enabled(ScopedAutoApprovalKey::ProvisionAccount)
             } else if is_write_results {
-                cert_auto_ok
-                    && !base_review
-                    && state
-                        .workspace
-                        .scoped_auto_approval_enabled(ScopedAutoApprovalKey::HttpsWriteOnce)
+                if !approve_write_once && has_standing_https_write {
+                    !base_review
+                } else {
+                    cert_auto_ok
+                        && !base_review
+                        && state.grants.is_auto_approvable(
+                            &state.workspace,
+                            &AutoApprovalTarget::HttpsResultsWriteOnce {
+                                token: &grant,
+                                vault: vault_id,
+                                entry: entry_id,
+                                use_revision: current_rev.as_deref().unwrap_or(""),
+                                origin: usage_origin.as_deref().unwrap_or(""),
+                                certificate_sha256: requested_cert_pin.as_deref(),
+                            },
+                            now_unix_secs(),
+                        )
+                }
             } else {
                 false
             };
@@ -2365,37 +2467,34 @@ impl ScopedBroker {
                 current_rev,
                 cert_pins,
                 prompt_cert,
-                expected_pins,
+                pending_pin,
                 needs_approval,
             )
         };
 
-        let mut active_pins = pinned_certs;
-        if let Some((origin, cert_fp)) = unpinned_cert_to_prompt {
+        let active_pins = pinned_certs;
+        if let Some((origin, cert_fp, is_repin)) = unpinned_cert_to_prompt {
+            let (title, summary) = if is_repin {
+                (
+                    "Replace trusted certificate".to_owned(),
+                    format!("Replace trusted TLS certificate with {cert_fp} for {origin}"),
+                )
+            } else {
+                (
+                    "Trust certificate".to_owned(),
+                    format!("Trust TLS certificate {cert_fp} for {origin}"),
+                )
+            };
             self.request_owner_approval(
                 ctx,
                 &grant,
                 attribution,
-                "Trust certificate".to_owned(),
-                vec![format!("Trust TLS certificate {cert_fp} for {origin}")],
+                title,
+                vec![summary],
                 Some(origin.clone()),
                 |t| t.trusts_certificate = true,
             )
             .await?;
-            let now = now_unix_secs();
-            let mut state = self.inner.state.lock();
-            state.grants.trust_result_certificate(
-                grant.id,
-                grant.generation,
-                vault_id,
-                entry_id,
-                current_revision.as_deref().unwrap_or(""),
-                &origin,
-                &cert_fp,
-                &expected_cert_pins,
-                now,
-            )?;
-            active_pins.push((origin, cert_fp));
         }
 
         let tok_str = uuid_str(grant.id);
@@ -2541,6 +2640,7 @@ impl ScopedBroker {
                     usage_origin.unwrap_or_default(),
                     requested_cert_pin,
                     active_pins,
+                    pending_pin_commit,
                     raw_usage,
                     raw_req,
                     provision_val.expect("checked above"),
@@ -2651,6 +2751,12 @@ impl ScopedBroker {
                         secret,
                     })
                     .await;
+                if let Ok(ref ok_resp) = resp {
+                    self.commit_verified_tls_pin(
+                        pending_pin_commit.as_ref(),
+                        ok_resp.certificate_fingerprint.as_deref(),
+                    );
+                }
                 self.finish_https_action_audit(event_id, resp, secrets_out)
             }
             UsageDescriptor::Browser {
@@ -2726,6 +2832,12 @@ impl ScopedBroker {
                         secret,
                     })
                     .await;
+                if let Ok(ref ok_resp) = resp {
+                    self.commit_verified_tls_pin(
+                        pending_pin_commit.as_ref(),
+                        ok_resp.certificate_fingerprint.as_deref(),
+                    );
+                }
                 if let Some(ref rec_str) = claimed_receipt {
                     let state = self.inner.state.lock();
                     match &resp {
@@ -2789,6 +2901,7 @@ impl ScopedBroker {
         origin: String,
         certificate_sha256: Option<String>,
         pinned_certificates: Vec<(String, String)>,
+        pending_pin_commit: Option<PendingPinCommit>,
         raw_usage: &Value,
         raw_req: &Value,
         provision_val: &Value,
@@ -2832,6 +2945,7 @@ impl ScopedBroker {
         let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match resp {
             Ok(outcome) => {
+                self.commit_verified_tls_pin(pending_pin_commit.as_ref(), None);
                 if !outcome.generated_password.is_empty() {
                     secrets_out.push(outcome.generated_password.clone());
                 }
@@ -3110,6 +3224,36 @@ impl ScopedBroker {
         }
     }
 
+    /// Persists an approved/auto-pinned TLS certificate fingerprint to [`GrantStore`] strictly
+    /// AFTER the transport has connected and verified that the remote peer presented that exact
+    /// certificate.
+    pub(crate) fn commit_verified_tls_pin(
+        &self,
+        pending: Option<&PendingPinCommit>,
+        presented_fingerprint: Option<&str>,
+    ) {
+        let Some(pin) = pending else {
+            return;
+        };
+        if let Some(presented) = presented_fingerprint {
+            if !presented.eq_ignore_ascii_case(&pin.fingerprint) {
+                return;
+            }
+        }
+        let mut state = self.inner.state.lock();
+        let _ = state.grants.trust_result_certificate(
+            pin.grant_id,
+            pin.generation,
+            pin.vault_id,
+            pin.entry_id,
+            &pin.revision,
+            &pin.origin,
+            &pin.fingerprint,
+            &pin.expected,
+            now_unix_secs(),
+        );
+    }
+
     fn finish_command_audit(
         &self,
         event_id: i64,
@@ -3124,10 +3268,20 @@ impl ScopedBroker {
                 } else {
                     outcome.outcome.clone()
                 };
+                let (activity_outcome, activity_detail) = match outcome.outcome.as_str() {
+                    "succeeded" | "Succeeded" => ("Succeeded", None),
+                    "failed" | "Failed" => ("Failed", None),
+                    "timed_out" | "Timed out" => {
+                        ("Timed out", Some("Sandboxed command execution timed out."))
+                    }
+                    "dispatched" | "Dispatched" => ("Dispatched", None),
+                    other => (other, None),
+                };
                 state.activity.finish(
                     event_id,
                     FinishActivity {
-                        outcome: &wire_outcome,
+                        outcome: activity_outcome,
+                        detail: activity_detail,
                         ..Default::default()
                     },
                 )?;

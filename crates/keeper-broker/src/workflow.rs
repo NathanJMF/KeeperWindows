@@ -26,7 +26,8 @@ use crate::console::ConsoleAccess;
 use crate::error::{protocol_error_to_json, BrokerResult};
 use crate::guest::GuestAccess;
 use crate::scoped::{
-    value_uses_secret_template, BrokerRequestContext, CallerIdentity, ScopedBroker,
+    value_uses_secret_template, BrokerRequestContext, CallerIdentity, PendingPinCommit,
+    ScopedBroker,
 };
 use crate::util::{
     opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field,
@@ -47,6 +48,7 @@ struct WorkflowRecord {
     uid: i64,
     os_sid: Option<String>,
     origin: String,
+    pending_cert_pin: Option<PendingPinCommit>,
     receipts: BTreeMap<String, Uuid>,
     completed: HashSet<String>,
     captures: HashMap<String, CaptureValue>,
@@ -362,16 +364,16 @@ impl WorkflowAccess {
 
         let is_enrollment = pending_workflow_draft.is_some();
         let has_cert = manifest.certificate_sha256.is_some();
-        let (workflow_auto_approved, cert_pin_to_trust) = {
+        let (workflow_auto_approved, pending_cert_pin) = {
             let st = self.scoped.lock_state();
             let curr_rev = st
                 .workspace
                 .credential_revision(manifest.vault, manifest.entry)
                 .unwrap_or_default();
             let mut cert_ok = true;
-            let mut cert_trust: Option<(String, String, Vec<Option<String>>)> = None;
+            let mut pending_pin: Option<PendingPinCommit> = None;
             if let Some(ref cert_fp) = manifest.certificate_sha256 {
-                let (pins, trusted, _first, changed) = GrantStore::result_certificate_status(
+                let (pins, trusted, _first, _changed) = GrantStore::result_certificate_status(
                     &grant,
                     manifest.vault,
                     manifest.entry,
@@ -379,13 +381,6 @@ impl WorkflowAccess {
                     &origin_url,
                     cert_fp,
                 );
-                if changed {
-                    return Err(proto_err(
-                        ErrorCode::Revoked,
-                        "Workflow TLS certificate pin mismatches previously approved pin.",
-                    )
-                    .into());
-                }
                 if !trusted {
                     let (auto_pins, _t2, auto_pin) = st.grants.result_certificate_auto_pin(
                         &st.workspace,
@@ -397,15 +392,23 @@ impl WorkflowAccess {
                         cert_fp,
                     );
                     cert_ok = auto_pin;
-                    cert_trust = Some((
-                        curr_rev,
-                        cert_fp.clone(),
-                        if auto_pins.is_empty() {
-                            pins
-                        } else {
-                            auto_pins
-                        },
-                    ));
+                    let expected = if auto_pins.is_empty() {
+                        pins
+                    } else {
+                        auto_pins
+                    };
+                    // Defer GrantStore persistence strictly until a workflow step connects to the
+                    // remote TLS peer and verifies that it presents this exact certificate.
+                    pending_pin = Some(PendingPinCommit {
+                        grant_id: grant.id,
+                        generation: grant.generation,
+                        vault_id: manifest.vault,
+                        entry_id: manifest.entry,
+                        revision: curr_rev,
+                        origin: origin_url.clone(),
+                        fingerprint: cert_fp.clone(),
+                        expected,
+                    });
                 }
             }
             let auto_ok = !is_enrollment
@@ -415,7 +418,7 @@ impl WorkflowAccess {
                 && st
                     .workspace
                     .scoped_auto_approval_enabled(ScopedAutoApprovalKey::Workflow);
-            (auto_ok, cert_trust)
+            (auto_ok, pending_pin)
         };
 
         if !workflow_auto_approved {
@@ -446,19 +449,6 @@ impl WorkflowAccess {
             let mut st = self.scoped.lock_state();
             if let Some(draft) = pending_workflow_draft {
                 st.grants.issue_workflow(draft)?;
-            }
-            if let Some((curr_rev, cert_fp, expected_pins)) = cert_pin_to_trust {
-                let _ = st.grants.trust_result_certificate(
-                    grant.id,
-                    grant.generation,
-                    manifest.vault,
-                    manifest.entry,
-                    &curr_rev,
-                    &origin_url,
-                    &cert_fp,
-                    &expected_pins,
-                    now_unix_secs(),
-                );
             }
             match st.activity.claim_workflow(&tok_str, &wf_id_str, &digest)? {
                 ClaimOutcome::Claimed => {}
@@ -521,6 +511,7 @@ impl WorkflowAccess {
                     uid: ctx.caller.uid,
                     os_sid: ctx.caller.os_sid.clone(),
                     origin: origin_url,
+                    pending_cert_pin,
                     receipts: receipts.clone(),
                     completed: HashSet::new(),
                     captures: HashMap::new(),
@@ -846,6 +837,16 @@ impl WorkflowAccess {
         let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match resp {
             Ok(res) if (200..300).contains(&res.status) => {
+                // Persist workflow TLS certificate pin ONLY AFTER a step connects and verifies it.
+                if rec.pending_cert_pin.is_some() {
+                    self.scoped.commit_verified_tls_pin(
+                        rec.pending_cert_pin.as_ref(),
+                        res.certificate_fingerprint.as_deref(),
+                    );
+                    if let Some(stored) = self.state.lock().workflows.get_mut(&rec.manifest.id) {
+                        stored.pending_cert_pin = None;
+                    }
+                }
                 let mut captured_for_step: Option<CaptureValue> = None;
                 if step.capture_id {
                     let cap = extract_capture_value(&res.payload)?;

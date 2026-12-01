@@ -565,7 +565,13 @@ pub async fn run_keeper_agent_binary() -> u8 {
         );
         return 1;
     };
-    let transport = LocalPipeClient::platform_default();
+    let Ok(transport) = LocalPipeClient::platform_default_authenticated() else {
+        let _ = writeln!(
+            stderr,
+            "Keeper could not authenticate the local broker pipe for this user."
+        );
+        return 1;
+    };
     run_keeper_agent_with(
         std::env::args_os(),
         &base_dir,

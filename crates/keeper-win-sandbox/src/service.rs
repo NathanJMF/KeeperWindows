@@ -191,7 +191,10 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
                         Err(SandboxError::UnauthorizedClient { pid, sid }) => {
                             tracing::warn!(pid, %sid, "rejected unauthorized WFP pipe client");
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "transient WFP pipe accept failure");
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
                     }
                 }
             }

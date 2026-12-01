@@ -35,7 +35,7 @@ function makeBaseReview(overrides: Partial<PendingReviewItem> = {}): PendingRevi
   };
 }
 
-function dispatchTrustedPointerClick(button: HTMLElement) {
+function dispatchTrustedPointerClick(button: HTMLElement, pointerType: string = "mouse") {
   // jsdom marks MouseEvent.isTrusted non-configurable, so invoke React's button handler
   // with a trusted pointer event payload while keeping ReviewModal's production check strict.
   const reactPropsKey = Object.keys(button).find((k) => k.startsWith("__reactProps$"));
@@ -48,14 +48,14 @@ function dispatchTrustedPointerClick(button: HTMLElement) {
   act(() => {
     props.onPointerUp?.({
       isTrusted: true,
-      pointerType: "mouse",
+      pointerType,
       button: 0,
     });
     props.onClick?.({
       preventDefault: () => {},
       nativeEvent: {
         isTrusted: true,
-        pointerType: "mouse",
+        pointerType,
         button: 0,
       },
     });
@@ -97,8 +97,13 @@ describe("ReviewModal", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByText(/Mouse or pointer click required/i)).toBeTruthy();
 
-    // Trusted pointer click succeeds
-    dispatchTrustedPointerClick(approveBtn);
+    // Pen and touch pointer clicks must also be blocked (mouse-only policy)
+    dispatchTrustedPointerClick(approveBtn, "pen");
+    dispatchTrustedPointerClick(approveBtn, "touch");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Trusted mouse pointer click succeeds
+    dispatchTrustedPointerClick(approveBtn, "mouse");
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({

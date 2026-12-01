@@ -628,3 +628,237 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
         );
     }
 }
+
+#[tokio::test]
+async fn use_password_rejects_input_base64_unless_networked_command() {
+    let dir = private_tempdir_with_token();
+    let broker = Arc::new(MockBrokerTransport::with_handler(
+        |payload, upload, _timeout| {
+            assert_eq!(payload["operation"], "use_password");
+            assert_eq!(upload, Some(b"hello".as_slice()));
+            Ok(json!({"outcome": "succeeded", "exit_code": 0}))
+        },
+    ));
+    let runner = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+
+    let b64 = "aGVsbG8="; // "hello"
+    let rejected_cases = [
+        (
+            "local_command",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "local_command",
+                    "command": ["C:\\Windows\\System32\\whoami.exe"]
+                },
+                "input_base64": b64
+            }),
+        ),
+        (
+            "https",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "https",
+                    "url": "https://api.example.com/v1/me",
+                    "auth": "bearer",
+                    "method": "GET"
+                },
+                "input_base64": b64
+            }),
+        ),
+        (
+            "https_results",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com/",
+                    "request": {"method": "GET", "path": "/v1/me", "auth": "bearer"},
+                    "result": {"path": "/data", "columns": ["id"]}
+                },
+                "input_base64": b64
+            }),
+        ),
+        (
+            "browser",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "browser",
+                    "url": "https://portal.example.com/login",
+                    "submit_url": "https://portal.example.com/session",
+                    "form_id": "login",
+                    "username_field": "username",
+                    "password_field": "password",
+                    "success_id": "signed-in"
+                },
+                "input_base64": b64
+            }),
+        ),
+        (
+            "legacy_action_only",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "action": "Run legacy command",
+                "input_base64": b64
+            }),
+        ),
+        (
+            "legacy_action_with_command",
+            json!({
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "action": "Run legacy command",
+                "command": ["C:\\Windows\\System32\\curl.exe", "https://api.example.com"],
+                "input_base64": b64
+            }),
+        ),
+    ];
+
+    for (label, arguments) in rejected_cases {
+        let res = runner
+            .call_tool(&json!({
+                "name": "use_password",
+                "arguments": arguments
+            }))
+            .await;
+        assert_eq!(
+            res["isError"],
+            Value::Bool(true),
+            "case {label} should have been rejected: {res:?}"
+        );
+        assert_eq!(
+            res["content"][0]["text"].as_str(),
+            Some("Invalid Keeper tool or arguments. input_base64 is only valid with a networked_command usage."),
+            "unexpected error for case {label}"
+        );
+    }
+    assert!(
+        broker.calls().is_empty(),
+        "rejected input_base64 calls must not reach the broker"
+    );
+
+    // networked_command + input_base64 must succeed and forward the upload bytes.
+    let ok = runner
+        .call_tool(&json!({
+            "name": "use_password",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "networked_command",
+                    "command": ["C:\\Windows\\System32\\curl.exe", "https://api.example.com"],
+                    "origin": "https://api.example.com/",
+                    "prompt_variable": "GIT_ASKPASS"
+                },
+                "input_base64": b64
+            }
+        }))
+        .await;
+    assert_eq!(ok["isError"], Value::Bool(false), "got: {ok:?}");
+    assert_eq!(broker.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn ssh_download_clamps_omitted_max_bytes_below_response_limit() {
+    let dir = private_tempdir_with_token();
+    let broker = Arc::new(MockBrokerTransport::with_handler(
+        |payload, _upload, _timeout| {
+            Ok(json!({
+                "outcome": "succeeded",
+                "remote_path": payload["remote_path"],
+                "encoding": payload.get("encoding").and_then(Value::as_str).unwrap_or("text"),
+                "size": 2,
+                "content": "ok"
+            }))
+        },
+    ));
+    let runner = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+
+    // 1. Omitted encoding & omitted max_bytes -> defaults to text (262_144)
+    let r1 = runner
+        .call_tool(&json!({
+            "name": "ssh_download",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "origin": "ssh://host.internal:22",
+                "remote_path": "/etc/hosts"
+            }
+        }))
+        .await;
+    assert_eq!(r1["isError"], Value::Bool(false), "got: {r1:?}");
+
+    // 2. Explicit encoding="text" & omitted max_bytes -> 262_144
+    let r2 = runner
+        .call_tool(&json!({
+            "name": "ssh_download",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "origin": "ssh://host.internal:22",
+                "remote_path": "/etc/hosts",
+                "encoding": "text"
+            }
+        }))
+        .await;
+    assert_eq!(r2["isError"], Value::Bool(false), "got: {r2:?}");
+
+    // 3. Explicit encoding="base64" & omitted max_bytes -> 524_288
+    let r3 = runner
+        .call_tool(&json!({
+            "name": "ssh_download",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "origin": "ssh://host.internal:22",
+                "remote_path": "/var/data.bin",
+                "encoding": "base64"
+            }
+        }))
+        .await;
+    assert_eq!(r3["isError"], Value::Bool(false), "got: {r3:?}");
+
+    // 4. Explicit max_bytes is preserved verbatim
+    let r4 = runner
+        .call_tool(&json!({
+            "name": "ssh_download",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "origin": "ssh://host.internal:22",
+                "remote_path": "/var/data.bin",
+                "encoding": "base64",
+                "max_bytes": 4096
+            }
+        }))
+        .await;
+    assert_eq!(r4["isError"], Value::Bool(false), "got: {r4:?}");
+
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].payload["max_bytes"], json!(262_144));
+    assert_eq!(calls[1].payload["max_bytes"], json!(262_144));
+    assert_eq!(calls[2].payload["max_bytes"], json!(524_288));
+    assert_eq!(calls[3].payload["max_bytes"], json!(4096));
+}

@@ -25,7 +25,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{protocol_error_to_json, BrokerResult};
-use crate::scoped::{resolve_target_vault, BrokerRequestContext, BrokerState, ScopedBroker};
+use crate::scoped::{
+    replace_origin_pin, resolve_target_vault, BrokerRequestContext, BrokerState, PendingPinCommit,
+    ScopedBroker,
+};
 use crate::util::{
     decode_base64, encode_base64, opt_bool_field, opt_string_field, opt_u64_field, opt_uuid_field,
     proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field, scrub_detail, uuid_str,
@@ -35,6 +38,10 @@ use crate::util::{
 pub const MAX_SSH_PERMITS: usize = 64;
 /// Maximum SSH download byte limit (`1 MiB`, staying inside protocol `RESPONSE_LIMIT`).
 pub const MAX_SSH_DOWNLOAD_BYTES: usize = 1_048_576;
+/// Default `ssh_download` byte cap for `encoding: "text"` matching Linux (`256 KiB`).
+pub const DEFAULT_SSH_DOWNLOAD_TEXT_BYTES: usize = 262_144;
+/// Default `ssh_download` byte cap for `encoding: "base64"` matching Linux (`512 KiB`).
+pub const DEFAULT_SSH_DOWNLOAD_BASE64_BYTES: usize = 524_288;
 /// Maximum text output characters returned from `ssh_exec` stdout/stderr.
 const MAX_SSH_TEXT_OUTPUT: usize = 65_536;
 
@@ -120,7 +127,7 @@ impl SshAccess {
             false,
         )?;
 
-        let grant =
+        let mut grant =
             self.scoped
                 .require_active_grant(&ctx.caller, env.token.as_deref(), false, true)?;
         let explicit_vault = opt_uuid_field(env.obj, "vault")?;
@@ -236,7 +243,8 @@ impl SshAccess {
                     ],
                 )?;
                 let remote_path = req_nonempty_str(env.obj, "remote_path")?.to_owned();
-                let mode = parse_octal_mode(opt_string_field(env.obj, "mode")?)?;
+                let mode =
+                    Some(parse_octal_mode(opt_string_field(env.obj, "mode")?)?.unwrap_or(0o600));
                 let content_b64 = opt_string_field(env.obj, "content_base64")?;
                 if content_b64.is_some() && env.upload_bytes.is_some() {
                     return Err(proto_err(
@@ -316,7 +324,10 @@ impl SshAccess {
                         )
                         .into())
                     }
-                    None => MAX_SSH_DOWNLOAD_BYTES,
+                    None => match encoding {
+                        SshDownloadEncoding::Text => DEFAULT_SSH_DOWNLOAD_TEXT_BYTES,
+                        SshDownloadEncoding::Base64 => DEFAULT_SSH_DOWNLOAD_BASE64_BYTES,
+                    },
                 };
                 (
                     SshOpKind::Download {
@@ -348,7 +359,7 @@ impl SshAccess {
             current_rev,
             mut pinned_keys,
             prompt_host_key,
-            expected_pins,
+            pending_host_pin,
             auto_approved,
             reuse_enabled,
         ) = {
@@ -362,17 +373,13 @@ impl SshAccess {
             let reg_name = reg.name.clone();
             let rev = st.workspace.credential_revision(vault_id, entry_id);
 
-            let matching_scopes: Vec<_> = grant
-                .scope
-                .iter()
-                .filter(|s| {
-                    s.vault == vault_id
-                        && s.entry == Some(entry_id)
-                        && s.uses.contains(&required_use)
-                        && s.origins.iter().any(|o| o == &origin_url)
-                })
-                .collect();
-            if matching_scopes.is_empty() {
+            let has_matching_scopes = grant.scope.iter().any(|s| {
+                s.vault == vault_id
+                    && s.entry == Some(entry_id)
+                    && s.uses.contains(&required_use)
+                    && s.origins.iter().any(|o| o == &origin_url)
+            });
+            if !has_matching_scopes {
                 return Err(proto_err(
                     ErrorCode::Ineligible,
                     "Token does not approve this SSH operation or origin.",
@@ -392,17 +399,13 @@ impl SshAccess {
                         )
                         .into());
                     }
-                    let sudo_scopes: Vec<_> = grant
-                        .scope
-                        .iter()
-                        .filter(|s| {
-                            s.vault == vault_id
-                                && s.entry == Some(sid)
-                                && s.uses.contains(&CredentialUse::SshSudo)
-                                && s.origins.iter().any(|o| o == &origin_url)
-                        })
-                        .collect();
-                    if sudo_scopes.is_empty() {
+                    let has_sudo_scopes = grant.scope.iter().any(|s| {
+                        s.vault == vault_id
+                            && s.entry == Some(sid)
+                            && s.uses.contains(&CredentialUse::SshSudo)
+                            && s.origins.iter().any(|o| o == &origin_url)
+                    });
+                    if !has_sudo_scopes {
                         return Err(proto_err(
                             ErrorCode::Ineligible,
                             "Token does not authorize ssh_sudo for sudo_entry at this origin.",
@@ -411,9 +414,13 @@ impl SshAccess {
                     }
                     let sudo_rev = st.workspace.credential_revision(vault_id, sid);
                     if let Some(ref srev) = sudo_rev {
-                        let srev_ok = sudo_scopes
-                            .iter()
-                            .any(|s| s.use_revision.as_deref() == Some(srev.as_str()));
+                        let srev_ok = grant.scope.iter().any(|s| {
+                            s.vault == vault_id
+                                && s.entry == Some(sid)
+                                && s.uses.contains(&CredentialUse::SshSudo)
+                                && s.origins.iter().any(|o| o == &origin_url)
+                                && s.use_revision.as_deref() == Some(srev.as_str())
+                        });
                         if !srev_ok {
                             let BrokerState {
                                 workspace,
@@ -429,19 +436,25 @@ impl SshAccess {
                                 srev,
                                 now_unix_secs(),
                             )?;
-                            if refreshed.is_none() {
-                                return Err(proto_err(
-                                    ErrorCode::CredentialChanged,
-                                    "sudo_entry credentials changed since approval.",
-                                )
-                                .into());
+                            match refreshed {
+                                Some(updated) => grant = updated,
+                                None => {
+                                    return Err(proto_err(
+                                        ErrorCode::CredentialChanged,
+                                        "sudo_entry credentials changed since approval.",
+                                    )
+                                    .into());
+                                }
                             }
                         }
                     }
                 } else {
-                    let has_sudo_with_exec = matching_scopes.iter().any(|s| {
-                        s.uses.contains(&CredentialUse::SshExec)
+                    let has_sudo_with_exec = grant.scope.iter().any(|s| {
+                        s.vault == vault_id
+                            && s.entry == Some(entry_id)
+                            && s.uses.contains(&CredentialUse::SshExec)
                             && s.uses.contains(&CredentialUse::SshSudo)
+                            && s.origins.iter().any(|o| o == &origin_url)
                     });
                     if !has_sudo_with_exec {
                         return Err(proto_err(
@@ -454,9 +467,16 @@ impl SshAccess {
             }
 
             if let Some(ref curr_rev) = rev {
-                let rev_ok = matching_scopes
-                    .iter()
-                    .any(|s| s.use_revision.as_deref() == Some(curr_rev.as_str()));
+                let rev_ok = grant.scope.iter().any(|s| {
+                    s.vault == vault_id
+                        && s.entry == Some(entry_id)
+                        && s.uses.contains(&required_use)
+                        && s.origins.iter().any(|o| o == &origin_url)
+                        && (!sudo_requested
+                            || sudo_entry_id.is_some()
+                            || s.uses.contains(&CredentialUse::SshSudo))
+                        && s.use_revision.as_deref() == Some(curr_rev.as_str())
+                });
                 if !rev_ok {
                     let BrokerState {
                         workspace,
@@ -472,12 +492,15 @@ impl SshAccess {
                         curr_rev,
                         now_unix_secs(),
                     )?;
-                    if refreshed.is_none() {
-                        return Err(proto_err(
-                            ErrorCode::CredentialChanged,
-                            "SSH entry credentials changed since approval.",
-                        )
-                        .into());
+                    match refreshed {
+                        Some(updated) => grant = updated,
+                        None => {
+                            return Err(proto_err(
+                                ErrorCode::CredentialChanged,
+                                "SSH entry credentials changed since approval.",
+                            )
+                            .into());
+                        }
                     }
                 }
             }
@@ -495,8 +518,8 @@ impl SshAccess {
                 .flatten()
                 .map(|p| (origin_url.clone(), p.clone()))
                 .collect();
-            let mut need_pin_prompt = None;
-            let mut expected = Vec::new();
+            let mut need_pin_prompt: Option<(String, bool)> = None;
+            let mut pending_pin: Option<PendingPinCommit> = None;
 
             if let Some(ref fp) = requested_host_key {
                 let (pins, trusted, _first, changed) = GrantStore::ssh_host_key_status(
@@ -507,13 +530,6 @@ impl SshAccess {
                     &origin_url,
                     fp,
                 );
-                if changed {
-                    return Err(proto_err(
-                        ErrorCode::HostKeyMismatch,
-                        "SSH host key fingerprint mismatches previously approved key.",
-                    )
-                    .into());
-                }
                 if !trusted {
                     let (auto_pins, _trusted2, auto_ok) = st.grants.ssh_host_key_auto_pin(
                         &st.workspace,
@@ -524,25 +540,27 @@ impl SshAccess {
                         &origin_url,
                         fp,
                     );
-                    if auto_ok {
-                        st.grants.trust_ssh_host_key(
-                            grant.id,
-                            grant.generation,
-                            vault_id,
-                            entry_id,
-                            curr_rev_str,
-                            &origin_url,
-                            fp,
-                            &auto_pins,
-                            now_unix_secs(),
-                        )?;
-                        pins_vec.push((origin_url.clone(), fp.clone()));
+                    let expected = if auto_pins.is_empty() {
+                        pins
                     } else {
-                        expected = auto_pins;
-                        need_pin_prompt = Some(fp.clone());
+                        auto_pins
+                    };
+                    // Replace stale pin for this origin and defer GrantStore persistence strictly
+                    // until AFTER the SSH transport connects and verifies this exact host key.
+                    replace_origin_pin(&mut pins_vec, &origin_url, fp);
+                    pending_pin = Some(PendingPinCommit {
+                        grant_id: grant.id,
+                        generation: grant.generation,
+                        vault_id,
+                        entry_id,
+                        revision: curr_rev_str.to_owned(),
+                        origin: origin_url.clone(),
+                        fingerprint: fp.clone(),
+                        expected,
+                    });
+                    if !auto_ok {
+                        need_pin_prompt = Some((fp.clone(), changed));
                     }
-                } else {
-                    expected = pins;
                 }
             }
 
@@ -561,37 +579,35 @@ impl SshAccess {
                 rev,
                 pins_vec,
                 need_pin_prompt,
-                expected,
+                pending_pin,
                 auto_ok,
                 reuse_ok,
             )
         };
 
-        if let Some(fp) = prompt_host_key {
+        if let Some((fp, is_repin)) = prompt_host_key {
+            let (title, summary) = if is_repin {
+                (
+                    "Replace SSH host key".to_owned(),
+                    format!("Replace trusted SSH host key with {fp} for {origin_url}"),
+                )
+            } else {
+                (
+                    "Trust SSH host key".to_owned(),
+                    format!("Trust SSH host key {fp} for {origin_url}"),
+                )
+            };
             self.scoped
                 .request_owner_approval(
                     ctx,
                     &grant,
                     &env.attribution,
-                    "Trust SSH host key".to_owned(),
-                    vec![format!("Trust SSH host key {fp} for {origin_url}")],
+                    title,
+                    vec![summary],
                     Some(origin_url.clone()),
                     |t| t.ssh_operation = true,
                 )
                 .await?;
-            let mut st = self.scoped.lock_state();
-            st.grants.trust_ssh_host_key(
-                grant.id,
-                grant.generation,
-                vault_id,
-                entry_id,
-                current_rev.as_deref().unwrap_or(""),
-                &origin_url,
-                &fp,
-                &expected_pins,
-                now_unix_secs(),
-            )?;
-            pinned_keys.push((origin_url.clone(), fp));
         }
 
         // Reuse permit / owner approval gate for SSH action (bound to revocation_generation).
@@ -726,9 +742,42 @@ impl SshAccess {
 
         let borrowed: Vec<&str> = secrets_out.iter().map(|s| s.as_str()).collect();
         match result {
-            Ok(resp) => {
-                // Verify presented host key fingerprint does not contradict existing pins; TOFU-pin if unset.
-                if let Some(ref presented_fp) = resp.host_key_fingerprint {
+            Ok((resp, tofu_pending)) => {
+                // Persist approved/auto-pinned host key ONLY AFTER the SSH transport connected
+                // and verified the remote server actually presented that exact host key.
+                let active_pending = tofu_pending.or(pending_host_pin);
+                if let Some(pin) = active_pending {
+                    if let Some(ref presented_fp) = resp.host_key_fingerprint {
+                        if !presented_fp.eq_ignore_ascii_case(&pin.fingerprint) {
+                            let st = self.scoped.lock_state();
+                            let _ = st.activity.finish(
+                                event_id,
+                                FinishActivity {
+                                    outcome: "Blocked",
+                                    detail: Some("SSH host key mismatch."),
+                                    ..Default::default()
+                                },
+                            );
+                            return Err(proto_err(
+                                ErrorCode::HostKeyMismatch,
+                                "SSH host key fingerprint did not match approved pin.",
+                            )
+                            .into());
+                        }
+                    }
+                    let mut st = self.scoped.lock_state();
+                    let _ = st.grants.trust_ssh_host_key(
+                        pin.grant_id,
+                        pin.generation,
+                        pin.vault_id,
+                        pin.entry_id,
+                        &pin.revision,
+                        &pin.origin,
+                        &pin.fingerprint,
+                        &pin.expected,
+                        now_unix_secs(),
+                    );
+                } else if let Some(ref presented_fp) = resp.host_key_fingerprint {
                     let mut st = self.scoped.lock_state();
                     let curr_rev_str = current_rev.as_deref().unwrap_or("");
                     let (pins, trusted, _first, changed) = GrantStore::ssh_host_key_status(
@@ -823,7 +872,7 @@ impl SshAccess {
         pinned_keys: &mut Vec<(String, String)>,
         op_kind: &SshOpKind,
         secret: SecretMaterial,
-    ) -> BrokerResult<SshResultResponse> {
+    ) -> BrokerResult<(SshResultResponse, Option<PendingPinCommit>)> {
         let first = self
             .call_ssh_transport(
                 origin_url,
@@ -842,7 +891,7 @@ impl SshAccess {
                 origin,
                 fingerprint,
             }) => {
-                let (pins, auto_pin) = {
+                let (pins, auto_pin, changed) = {
                     let st = self.scoped.lock_state();
                     let (pins, _trusted, _first, changed) = GrantStore::ssh_host_key_status(
                         grant,
@@ -852,13 +901,6 @@ impl SshAccess {
                         &origin,
                         &fingerprint,
                     );
-                    if changed {
-                        return Err(proto_err(
-                            ErrorCode::HostKeyMismatch,
-                            "SSH host key fingerprint mismatches previously approved key.",
-                        )
-                        .into());
-                    }
                     let (auto_pins, _t2, auto_ok) = st.grants.ssh_host_key_auto_pin(
                         &st.workspace,
                         grant,
@@ -875,37 +917,45 @@ impl SshAccess {
                             auto_pins
                         },
                         auto_ok,
+                        changed,
                     )
                 };
                 if !auto_pin {
+                    let (title, summary) = if changed {
+                        (
+                            "Replace SSH host key".to_owned(),
+                            format!("Replace trusted SSH host key with {fingerprint} for {origin}"),
+                        )
+                    } else {
+                        (
+                            "Trust SSH host key".to_owned(),
+                            format!("Trust SSH host key {fingerprint} for {origin}"),
+                        )
+                    };
                     self.scoped
                         .request_owner_approval(
                             ctx,
                             grant,
                             attribution,
-                            "Trust SSH host key".to_owned(),
-                            vec![format!("Trust SSH host key {fingerprint} for {origin}")],
+                            title,
+                            vec![summary],
                             Some(origin.clone()),
                             |t| t.ssh_operation = true,
                         )
                         .await?;
                 }
-                {
-                    let mut st = self.scoped.lock_state();
-                    st.grants.trust_ssh_host_key(
-                        grant.id,
-                        grant.generation,
-                        vault_id,
-                        entry_id,
-                        curr_rev,
-                        &origin,
-                        &fingerprint,
-                        &pins,
-                        now_unix_secs(),
-                    )?;
-                }
-                pinned_keys.push((origin, fingerprint));
-                Ok(self
+                replace_origin_pin(pinned_keys, &origin, &fingerprint);
+                let pending = PendingPinCommit {
+                    grant_id: grant.id,
+                    generation: grant.generation,
+                    vault_id,
+                    entry_id,
+                    revision: curr_rev.to_owned(),
+                    origin,
+                    fingerprint,
+                    expected: pins,
+                };
+                let retry_resp = self
                     .call_ssh_transport(
                         origin_url,
                         host,
@@ -916,9 +966,10 @@ impl SshAccess {
                         op_kind,
                         secret,
                     )
-                    .await?)
+                    .await?;
+                Ok((retry_resp, Some(pending)))
             }
-            other => Ok(other?),
+            other => Ok((other?, None)),
         }
     }
 
@@ -1022,21 +1073,15 @@ impl SshAccess {
         };
 
         let pw = Zeroizing::new(creds.password.as_str().to_owned());
-        if !pw.is_empty() {
-            secrets_out.push(pw.clone());
-        }
+        push_secret_and_lines(secrets_out, pw.as_str());
         let priv_key = creds.private_key.map(|k| {
             let z = Zeroizing::new(k.as_str().to_owned());
-            if !z.is_empty() {
-                secrets_out.push(z.clone());
-            }
+            push_secret_and_lines(secrets_out, z.as_str());
             z
         });
         let sudo_pw = creds.sudo_password.map(|sp| {
             let z = Zeroizing::new(sp.as_str().to_owned());
-            if !z.is_empty() {
-                secrets_out.push(z.clone());
-            }
+            push_secret_and_lines(secrets_out, z.as_str());
             z
         });
 
@@ -1054,7 +1099,7 @@ impl SshAccess {
             {
                 let z = Zeroizing::new(value.as_str().to_owned());
                 if !z.is_empty() {
-                    secrets_out.push(z.clone());
+                    push_secret_and_lines(secrets_out, z.as_str());
                     custom_attributes.insert(name, z);
                 }
             }
@@ -1215,6 +1260,24 @@ fn format_ssh_response(
         map.insert("reuse_expires_in".to_owned(), Value::Number(ttl.into()));
     }
     Ok(Value::Object(map))
+}
+
+fn push_secret_and_lines(secrets_out: &mut Vec<Zeroizing<String>>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    secrets_out.push(Zeroizing::new(value.to_owned()));
+    if value.contains('\n') || value.contains('\r') {
+        for line in value.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() >= 4
+                && !trimmed.starts_with("-----BEGIN ")
+                && !trimmed.starts_with("-----END ")
+            {
+                secrets_out.push(Zeroizing::new(trimmed.to_owned()));
+            }
+        }
+    }
 }
 
 fn parse_octal_mode(mode: Option<&str>) -> BrokerResult<Option<u32>> {

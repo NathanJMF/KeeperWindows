@@ -232,8 +232,9 @@ impl ReviewModalGuard {
 /// 1. Desktop is unlocked and an active modal is open.
 /// 2. `request_id` is non-empty, not previously decided (duplicate), matches the active modal (not stale),
 ///    and has not expired.
-/// 3. `input.is_trusted` and `input.pointer_origin` are both true, `pointer_type` is a valid non-keyboard
-///    pointer (`"mouse"`, `"pen"`, or `"touch"`), and any supplied pointer `button` is primary (`0`).
+/// 3. `input.is_trusted` and `input.pointer_origin` are both true, `pointer_type` is strictly
+///    `"mouse"` (rejecting `"keyboard"`, `"pen"`, and `"touch"`), and any supplied pointer `button`
+///    is primary (`0`).
 /// 4. `input.decision` is non-empty and parses as a valid decision variant.
 pub fn require_mouse_decisions(
     guard: &mut ReviewModalGuard,
@@ -279,7 +280,7 @@ pub fn require_mouse_decisions(
     }
 
     let pointer_type = input.pointer_type.trim().to_ascii_lowercase();
-    if !input.pointer_origin || !matches!(pointer_type.as_str(), "mouse" | "pen" | "touch") {
+    if !input.pointer_origin || pointer_type != "mouse" {
         let reported = if pointer_type.is_empty() {
             "empty".to_string()
         } else {
@@ -434,6 +435,20 @@ mod tests {
             Err(ReviewSecurityError::NonPointerOrigin(
                 "keyboard".to_string()
             ))
+        );
+
+        let mut pen_type = valid_mouse_input("req-3", "approve");
+        pen_type.pointer_type = "pen".to_string();
+        assert_eq!(
+            require_mouse_decisions(&mut guard, &pen_type, 1_100),
+            Err(ReviewSecurityError::NonPointerOrigin("pen".to_string()))
+        );
+
+        let mut touch_type = valid_mouse_input("req-3", "approve");
+        touch_type.pointer_type = "touch".to_string();
+        assert_eq!(
+            require_mouse_decisions(&mut guard, &touch_type, 1_100),
+            Err(ReviewSecurityError::NonPointerOrigin("touch".to_string()))
         );
 
         let mut right_click = valid_mouse_input("req-3", "approve");
