@@ -38,11 +38,20 @@ fn default_endpoint_and_client() -> anyhow::Result<(String, Box<dyn LocalTranspo
     {
         let sid = keeper_mcp::current_windows_user_sid()?;
         let endpoint = connect_pipe_path(&sid)?;
-        let client = WindowsNamedPipeClient {
-            expected_server_sids: vec![
+        let expected_server_sids = if keeper_win_sandbox::service::is_windows_service_installed(
+            keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_NAME,
+        )? {
+            // When the OS-isolated KeeperRunner service is installed, pin strictly to its
+            // Virtual Service Account SID so a same-user process cannot squat the connect pipe.
+            vec![keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_SID.to_owned()]
+        } else {
+            vec![
                 sid,
                 keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_SID.to_owned(),
-            ],
+            ]
+        };
+        let client = WindowsNamedPipeClient {
+            expected_server_sids,
         };
         Ok((endpoint, Box::new(client)))
     }

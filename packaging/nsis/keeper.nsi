@@ -137,12 +137,10 @@ Section "Keeper Core Binaries" SecCore
   SetOutPath "$COMMONAPPDATA\Keeper\bin"
   File "${BIN_DIR}\keeper-prompt.exe"
   CreateDirectory "$COMMONAPPDATA\Keeper\runner-profiles"
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /reset /Q'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($$p, $$isRoot) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction Stop; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /reset /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$isRoot) { & \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" \"*S-1-15-2-1:(OI)(CI)RX\" | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE } }; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction Stop | ForEach-Object { if ($$isRoot -and ($$_.Name -ieq \"runner-profiles\")) { if (($$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 } } else { Harden-Tree $$_.FullName $$false } } } }; $$root = \"$COMMONAPPDATA\Keeper\"; if ((Split-Path -Leaf $$root) -ine \"Keeper\") { exit 1 }; Harden-Tree $$root $$true; exit 0"'
   Pop $0
   ${If} $0 != "0"
-    Abort "Failed to harden $COMMONAPPDATA\Keeper ACLs (icacls exit code $0)."
+    Abort "Failed to harden $COMMONAPPDATA\Keeper ownership and ACLs (exit code $0)."
   ${EndIf}
   SetOutPath "$INSTDIR"
 
@@ -197,12 +195,10 @@ Section "Keeper Core Binaries" SecCore
 
   nsExec::ExecToLog '"$SYSDIR\sc.exe" sidtype ${RUNNER_SERVICE_NAME} unrestricted'
   Pop $0
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper\runner-profiles" /reset /Q'
-  Pop $0
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper\runner-profiles" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${RUNNER_SERVICE_SID}:(OI)(CI)F"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($$p, $$isRoot) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction Stop; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /reset /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$isRoot) { & \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*${RUNNER_SERVICE_SID}:(OI)(CI)F\" | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE } }; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction Stop | ForEach-Object { Harden-Tree $$_.FullName $$false } } }; $$root = \"$COMMONAPPDATA\Keeper\runner-profiles\"; if ((Split-Path -Leaf $$root) -ine \"runner-profiles\") { exit 1 }; Harden-Tree $$root $$true; exit 0"'
   Pop $0
   ${If} $0 != "0"
-    Abort "Failed to harden $COMMONAPPDATA\Keeper\runner-profiles ACLs (icacls exit code $0)."
+    Abort "Failed to harden $COMMONAPPDATA\Keeper\runner-profiles ownership and ACLs (exit code $0)."
   ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\sc.exe" description ${RUNNER_SERVICE_NAME} "OS-isolated MCP runner service storing per-profile Keeper bearer tokens under NT SERVICE\KeeperRunner."'
   Pop $0
@@ -294,8 +290,9 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files (reparse-safe admin unlock)
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($$p) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction SilentlyContinue; if (-not $$it -or (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Unlock-Tree $$_.FullName } } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if (Test-Path -LiteralPath $$pd) { Unlock-Tree $$pd; Remove-Item -LiteralPath $$pd -Recurse -Force -ErrorAction SilentlyContinue }"'
+  ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files
+  ; using reparse-safe direct .NET deletion (never Remove-Item -Recurse)
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Remove-TreeSafe($$p) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction SilentlyContinue; if (-not $$it) { return }; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { try { if ($$it.PSIsContainer) { [IO.Directory]::Delete($$p, $$false) } else { [IO.File]::Delete($$p) } } catch {}; return }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-TreeSafe $$_.FullName }; try { [IO.Directory]::Delete($$p, $$false) } catch {} } else { try { [IO.File]::SetAttributes($$p, [IO.FileAttributes]::Normal) } catch {}; try { [IO.File]::Delete($$p) } catch {} } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if ($$pd -and ((Split-Path -Leaf $$pd) -ieq \"Keeper\") -and (Test-Path -LiteralPath $$pd)) { Remove-TreeSafe $$pd }"'
   Pop $0
 
   ; Remove registry keys

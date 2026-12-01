@@ -1850,6 +1850,28 @@ impl WorkspaceService for LiveWorkspaceService {
             .as_deref()
             .is_some_and(|u| u != existing.username);
 
+        // Invalidate saved bindings and `credential_revision` BEFORE publishing the KDBX edit
+        // (matching Linux `workspace.py:344-411`) so a concurrent workflow/broker dispatch can
+        // never read newly written credentials under a previously approved revision.
+        if password_changed || username_changed {
+            let new_username = input.username.as_deref().unwrap_or(&existing.username);
+            let mut state = self.broker.scoped().lock_state();
+            state
+                .workspace
+                .registry
+                .invalidate_entry_credentials(
+                    vault_uuid,
+                    entry_uuid,
+                    &existing.username,
+                    new_username,
+                    password_changed,
+                    input.generate_password,
+                )
+                .map_err(|e| {
+                    ServiceError::Conflict(format!("Failed to invalidate entry credentials: {e}"))
+                })?;
+        }
+
         let update_spec = VaultEditSpec::UpdateEntry {
             entry_id: entry_uuid,
             title: input.title.map(|t| t.trim().to_owned()),
@@ -1879,19 +1901,6 @@ impl WorkspaceService for LiveWorkspaceService {
                     .await
                     .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
             }
-        }
-
-        if password_changed || username_changed {
-            let new_username = input.username.as_deref().unwrap_or(&existing.username);
-            let mut state = self.broker.scoped().lock_state();
-            let _ = state.workspace.registry.invalidate_entry_credentials(
-                vault_uuid,
-                entry_uuid,
-                &existing.username,
-                new_username,
-                password_changed,
-                input.generate_password,
-            );
         }
 
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
@@ -2780,48 +2789,35 @@ pub fn start_mcp_connect_bridge(
     // hijack the pipe name.
     #[cfg(windows)]
     {
-        let service_pipe_active =
-            keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint);
-        let service_installed = if service_pipe_active {
-            true
-        } else {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let system_root =
-                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-            let sc_exe = Path::new(&system_root).join("System32").join("sc.exe");
-            Command::new(sc_exe)
-                .args([
-                    "query",
-                    keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_NAME,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map(|st| st.success())
-                .unwrap_or(false)
-        };
+        let service_installed = keeper_win_sandbox::service::is_windows_service_installed(
+            keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_NAME,
+        )
+        .map_err(|e| {
+            ServiceError::Conflict(format!(
+                "Failed to verify KeeperRunner Windows service state; refusing to downgrade to user-session runner: {e}"
+            ))
+        })?;
         if service_installed {
-            if !service_pipe_active {
+            let mut pipe_ready =
+                keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint);
+            if !pipe_ready {
                 for _ in 0..50 {
                     std::thread::sleep(Duration::from_millis(100));
                     if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
+                        pipe_ready = true;
                         break;
                     }
                 }
             }
-            if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
-                tracing::info!(
-                    endpoint = %connect_endpoint,
-                    "Using OS-isolated KeeperRunner Windows service for MCP connect pipe"
-                );
-            } else {
-                tracing::warn!(
-                    endpoint = %connect_endpoint,
-                    "KeeperRunner Windows service is installed but pipe is not yet ready; refusing to downgrade to user-session runner"
-                );
+            if !pipe_ready {
+                return Err(ServiceError::Conflict(format!(
+                    "KeeperRunner Windows service is installed but connect pipe '{connect_endpoint}' did not become ready within 5s; refusing to downgrade to user-session runner."
+                )));
             }
+            tracing::info!(
+                endpoint = %connect_endpoint,
+                "Using OS-isolated KeeperRunner Windows service for MCP connect pipe"
+            );
             return Ok(RunningMcpRunner {
                 connect_endpoint,
                 shutdown_signal: Arc::new((StdMutex::new(false), Condvar::new())),

@@ -106,20 +106,25 @@
       Impersonate="no"
       Return="ignore" />
 
+    <!-- Harden C:\ProgramData\Keeper recursively (skipping runner-profiles which SetRunnerProfilesAcl locks down):
+         reject reparse points, take ownership via SYSTEM, purge all stale/attacker ACEs with /reset,
+         apply explicit root ACLs, reset children to inherit, and hand final ownership to Administrators. -->
     <CustomAction
       Id="SetProgramDataAcl"
-      Directory="KeeperProgramDataDir"
-      ExeCommand='[System64Folder]cmd.exe /d /c "[System64Folder]icacls.exe . /reset /Q &amp;&amp; [System64Folder]icacls.exe . /inheritance:r /grant:r &quot;*S-1-5-18:(OI)(CI)F&quot; &quot;*S-1-5-32-544:(OI)(CI)F&quot; &quot;*S-1-5-32-545:(OI)(CI)RX&quot; &quot;*S-1-15-2-1:(OI)(CI)RX&quot;"'
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($p, $isRoot) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /reset /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($isRoot) [\{] &amp; &apos;[System64Folder]icacls.exe&apos; $p /inheritance:r /grant:r &apos;*S-1-5-18:(OI)(CI)F&apos; &apos;*S-1-5-32-544:(OI)(CI)F&apos; &apos;*S-1-5-32-545:(OI)(CI)RX&apos; &apos;*S-1-15-2-1:(OI)(CI)RX&apos; | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}] ; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-32-544&apos; /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | ForEach-Object [\{] if ($isRoot -and ($_.Name -ieq &apos;runner-profiles&apos;)) [\{] if (($_.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] [\}] else [\{] Harden-Tree $_.FullName $false [\}] [\}] [\}] [\}] ; $root = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if (-not $root -or ((Split-Path -Leaf $root) -ine &apos;Keeper&apos;)) [\{] exit 1 [\}] ; Harden-Tree $root $true; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="check" />
 
     <!-- Lock C:\ProgramData\Keeper\runner-profiles exclusively to NT SERVICE\KeeperRunner + SYSTEM + Administrators
-         so non-elevated user-session agents cannot read other tasks' bearer tokens off disk. -->
+         (rejecting reparse points, unlocking any protected subdirs via SYSTEM takeown, purging stale ACEs with /reset,
+         applying strict root ACLs, and handing final ownership to Administrators) so non-elevated user-session
+         agents cannot read other tasks' bearer tokens off disk. -->
     <CustomAction
       Id="SetRunnerProfilesAcl"
-      Directory="KeeperRunnerProfilesDir"
-      ExeCommand='[System64Folder]cmd.exe /d /c "[System64Folder]icacls.exe . /reset /Q &amp;&amp; [System64Folder]icacls.exe . /inheritance:r /grant:r &quot;*S-1-5-18:(OI)(CI)F&quot; &quot;*S-1-5-32-544:(OI)(CI)F&quot; &quot;*S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897:(OI)(CI)F&quot;"'
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($p, $isRoot) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /reset /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($isRoot) [\{] &amp; &apos;[System64Folder]icacls.exe&apos; $p /inheritance:r /grant:r &apos;*S-1-5-18:(OI)(CI)F&apos; &apos;*S-1-5-32-544:(OI)(CI)F&apos; &apos;*S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897:(OI)(CI)F&apos; | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}] ; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-32-544&apos; /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | ForEach-Object [\{] Harden-Tree $_.FullName $false [\}] [\}] [\}] ; $root = &apos;[KeeperRunnerProfilesDir]&apos;.TrimEnd(&apos;\&apos;); if (-not $root -or ((Split-Path -Leaf $root) -ine &apos;runner-profiles&apos;)) [\{] exit 1 [\}] ; Harden-Tree $root $true; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="check" />
@@ -147,11 +152,12 @@
 
     <!-- On full uninstall (not upgrade), completely remove C:\ProgramData\Keeper (including any
          NT SERVICE\KeeperRunner-owned token subdirectories with protected DACLs) and C:\Program Files\Keeper
-         using reparse-point-safe top-down ownership takeover so uninstall leaves zero remnants behind. -->
+         using reparse-point-safe top-down ownership takeover and direct .NET deletion (never Remove-Item -Recurse)
+         so junctions are unlinked without traversal and uninstall leaves zero remnants behind. -->
     <CustomAction
       Id="CleanupProgramDataOnUninstall"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($p) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if (-not $it -or (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0)) [\{] return [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-18&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] Unlock-Tree $_.FullName [\}] [\}] [\}] ; $pd = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if ($pd -and ((Split-Path -Leaf $pd) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $pd)) [\{] Unlock-Tree $pd; Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue [\}] ; $inst = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($inst -and ((Split-Path -Leaf $inst) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $inst)) [\{] Remove-Item -LiteralPath $inst -Recurse -Force -ErrorAction SilentlyContinue [\}] ; exit 0"'
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Remove-TreeSafe($p) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if (-not $it) [\{] return [\}] ; if (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] try [\{] if ($it.PSIsContainer) [\{] [\[]IO.Directory[\]]::Delete($p, $false) [\}] else [\{] [\[]IO.File[\]]::Delete($p) [\}] [\}] catch [\{][\}] ; return [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-18&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] Remove-TreeSafe $_.FullName [\}] ; try [\{] [\[]IO.Directory[\]]::Delete($p, $false) [\}] catch [\{][\}] [\}] else [\{] try [\{] [\[]IO.File[\]]::SetAttributes($p, [\[]IO.FileAttributes[\]]::Normal) [\}] catch [\{][\}] ; try [\{] [\[]IO.File[\]]::Delete($p) [\}] catch [\{][\}] [\}] [\}] ; $pd = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if ($pd -and ((Split-Path -Leaf $pd) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $pd)) [\{] Remove-TreeSafe $pd [\}] ; $inst = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($inst -and ((Split-Path -Leaf $inst) -ieq &apos;Keeper&apos;) -and (Test-Path -LiteralPath $inst)) [\{] Remove-TreeSafe $inst [\}] ; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />

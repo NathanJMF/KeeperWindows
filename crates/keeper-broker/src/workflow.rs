@@ -1049,9 +1049,6 @@ impl WorkflowAccess {
                 ..Default::default()
             })?;
             st.activity.authorize(id, "Approved")?;
-            st.activity
-                .advance_write(&tok_str, &rec_str, "pending", "dispatching", None, None)?;
-            st.activity.dispatched(id)?;
             id
         };
 
@@ -1078,9 +1075,14 @@ impl WorkflowAccess {
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
             .await?;
-        // Re-verify live vault session and credential revision right after secret load and
-        // immediately before dispatching so a concurrent rotation cannot inject a new secret
-        // into a previously approved workflow write.
+        self.scoped
+            .check_params_against_secrets(raw_req, secrets_out)?;
+        if !allow_username && !secret.username.is_empty() {
+            secrets_out.push(Zeroizing::new(secret.username.clone()));
+        }
+        // Atomically re-verify live vault session + credential revision AND transition the
+        // one-time write receipt from `pending` -> `dispatching` right before the HTTPS call.
+        // A rejected check leaves the receipt untouched instead of stranded in `dispatching`.
         {
             let st = self.scoped.lock_state();
             if st.workspace.session(rec.manifest.vault).is_none()
@@ -1096,11 +1098,9 @@ impl WorkflowAccess {
                 )
                 .into());
             }
-        }
-        self.scoped
-            .check_params_against_secrets(raw_req, secrets_out)?;
-        if !allow_username && !secret.username.is_empty() {
-            secrets_out.push(Zeroizing::new(secret.username.clone()));
+            st.activity
+                .advance_write(&tok_str, &rec_str, "pending", "dispatching", None, None)?;
+            st.activity.dispatched(event_id)?;
         }
         let resp = self
             .scoped

@@ -1034,16 +1034,26 @@ fn main() {
                             tracing::error!("Failed to bind Keeper broker IPC server: {err}");
                         }
                     }
-                    match start_mcp_connect_bridge(&live) {
-                        Ok(runner) => {
+                    let live_for_mcp = Arc::clone(&live);
+                    let mcp_result = tauri::async_runtime::spawn_blocking(move || {
+                        start_mcp_connect_bridge(&live_for_mcp)
+                    })
+                    .await;
+                    match mcp_result {
+                        Ok(Ok(runner)) => {
                             tracing::info!(
                                 endpoint = runner.connect_endpoint(),
                                 "Keeper MCP connect bridge started."
                             );
                             *state.mcp_runner.lock() = Some(runner);
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             tracing::warn!("Keeper MCP connect bridge not started: {err}");
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Keeper MCP connect bridge startup task panicked: {err}"
+                            );
                         }
                     }
                     let watcher = spawn_session_lock_watcher(live.clone());

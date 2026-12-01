@@ -172,8 +172,14 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
     }
 
     /// Runs the WFP pipe server accept loop until `shutdown_rx` becomes `true`.
+    ///
+    /// Joins all active keepalive connection handlers before returning so controlled SCM shutdown
+    /// closes every keepalive pipe and gives the broker's watcher time to terminate sandboxed
+    /// AppContainer jobs before the dynamic WFP session is torn down.
     pub async fn run(&self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
+        let mut handlers = tokio::task::JoinSet::new();
         loop {
+            while handlers.try_join_next().is_some() {}
             self.backend.reap_expired();
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -187,7 +193,7 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
                             let owner_sid = self.owner_sid.clone();
                             let backend = Arc::clone(&self.backend);
                             let conn_shutdown = shutdown_rx.clone();
-                            tokio::spawn(async move {
+                            handlers.spawn(async move {
                                 if let Err(err) =
                                     handle_wfp_connection(&owner_sid, &backend, conn, Some(conn_shutdown)).await
                                 {
@@ -206,6 +212,12 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
                 }
             }
         }
+        // Drain active keepalive handlers before dropping the dynamic WFP session so each
+        // handler closes its keepalive pipe and waits its grace window prior to filter teardown.
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while handlers.join_next().await.is_some() {}
+        })
+        .await;
         Ok(())
     }
 
@@ -281,25 +293,31 @@ async fn handle_wfp_connection<B: WfpBackend + 'static>(
                         }
                     }
                 };
+                let keepalive_ttl = ttl.saturating_sub(Duration::from_millis(250));
                 let broker_closed = if let Some(ref mut rx) = shutdown_rx {
-                    tokio::select! {
-                        _ = wait_eof => true,
-                        _ = tokio::time::sleep(ttl) => false,
-                        _ = rx.changed() => false,
+                    if *rx.borrow() {
+                        false
+                    } else {
+                        tokio::select! {
+                            _ = wait_eof => true,
+                            _ = tokio::time::sleep(keepalive_ttl) => false,
+                            _ = rx.changed() => false,
+                        }
                     }
                 } else {
                     tokio::select! {
                         _ = wait_eof => true,
-                        _ = tokio::time::sleep(ttl) => false,
+                        _ = tokio::time::sleep(keepalive_ttl) => false,
                     }
                 };
                 // Close/drop the keepalive pipe BEFORE revoking WFP filters on TTL expiry or
                 // service shutdown so the broker's watcher detects EOF and terminates the
-                // AppContainer Job Object before any filter is lifted.
+                // AppContainer Job Object before any filter is lifted (and strictly before
+                // `reap_expired()` can delete the lease at `ttl`).
                 let _ = conn.shutdown().await;
                 drop(conn);
                 if !broker_closed {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 let _ = backend.revoke_lease(&lease_id);
                 Ok(())
@@ -630,6 +648,44 @@ pub mod windows_scm {
     }
 }
 
+/// Queries Windows Service Control Manager (`sc.exe query <service_name>`) to distinguish
+/// unambiguously between an installed service (`Ok(true)`), a non-existent service
+/// (`ERROR_SERVICE_DOES_NOT_EXIST` / exit code `1060` -> `Ok(false)`), and an unexpected SCM
+/// query error (`Err(...)`), so callers never silently downgrade on SCM failures.
+#[cfg(windows)]
+pub fn is_windows_service_installed(service_name: &str) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+    if service_name.trim().is_empty() || service_name.contains('\0') {
+        return Err(SandboxError::Service("invalid Windows service name".into()));
+    }
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let sc_exe = Path::new(&system_root).join("System32").join("sc.exe");
+    let status = Command::new(&sc_exe)
+        .args(["query", service_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| {
+            SandboxError::Service(format!(
+                "failed to query SCM for service '{service_name}': {e}"
+            ))
+        })?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(false),
+        other => Err(SandboxError::Service(format!(
+            "sc.exe query '{service_name}' returned unexpected exit code {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -721,6 +777,41 @@ mod tests {
 
         // 4. Auto-expiration revokes the 1s lease cleanly.
         tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert_eq!(backend.active_lease_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wfp_pipe_server_shutdown_closes_keepalive_pipe_and_joins_handler() {
+        let pipe_cfg = wfp_pipe_server_config(OWNER_SID).unwrap();
+        let transport = Arc::new(MockPipeServer::bind(pipe_cfg));
+        let backend = Arc::new(MockWfpBackend::new());
+        let server = Arc::new(
+            WfpPipeServer::new(OWNER_SID, Arc::clone(&transport), Arc::clone(&backend)).unwrap(),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_task = {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move { server.run(shutdown_rx).await })
+        };
+
+        let owner_client = transport.client_for_peer(889, OWNER_SID);
+        let helper = WfpHelperClient::new(owner_client, server.endpoint());
+        let req = WfpHelperRequest::new_install(APP_SID, 49334, 15, 889, OWNER_SID);
+        let (resp, mut monitor) = helper.install_lease_monitored(&req).await.unwrap();
+        assert!(resp.ok);
+        assert_eq!(backend.active_lease_count(), 1);
+
+        // Trigger controlled service shutdown: handler must close the keepalive pipe FIRST,
+        // wait its grace pause, revoke the lease, and be joined before `server.run()` returns.
+        shutdown_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), monitor.wait_for_helper_exit())
+            .await
+            .expect("broker watcher must observe keepalive EOF immediately on service shutdown");
+        srv_task
+            .await
+            .expect("server task should not panic")
+            .expect("server shutdown should succeed");
         assert_eq!(backend.active_lease_count(), 0);
     }
 }
