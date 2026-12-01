@@ -12,7 +12,6 @@ keeper-transports.workspace = true
 keeper-vault.workspace = true
 keeper-win-sandbox.workspace = true
 
-anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true

@@ -2683,7 +2683,6 @@ dependencies = [
 name = "keeper-ui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "keeper-broker",
