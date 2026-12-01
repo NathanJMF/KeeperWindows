@@ -353,7 +353,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     <td className="keeper-muted">{formatTableTime(row.created_at)}</td>
                     <td className="keeper-muted">{formatTableTime(row.modified_at)}</td>
                     {!selectedGroup && (
-                      <td className="keeper-muted">{row.group_path.join(" / ") || "Root"}</td>
+                      <td className="keeper-muted">{row.group_path.join(" / ") || "Top Level"}</td>
                     )}
                     <td style={{ fontWeight: 600 }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -386,7 +386,8 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
               <div>
                 <div className="keeper-muted" style={{ fontSize: 12 }}>
-                  {vault?.name} · {drawerDetail.group_path.join(" / ") || "Root"}
+                  {vault?.name}
+                  {drawerDetail.group_path.length > 0 ? ` · ${drawerDetail.group_path.join(" / ")}` : ""}
                 </div>
                 <h2 style={{ margin: "4px 0 0", fontSize: 20, fontWeight: 800 }}>
                   {drawerDetail.title || "(Untitled entry)"}
@@ -685,7 +686,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             </div>
             <div className="keeper-modal-body">
               <div>
-                This moves the entry to the vault&apos;s Recycle Bin (or deletes it if Recycle Bin is disabled) and saves the database.
+                This permanently deletes the entry from the vault and saves the database. This action cannot be undone.
               </div>
             </div>
             <div className="keeper-modal-footer">

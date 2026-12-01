@@ -74,7 +74,8 @@ use crate::setup::{build_windows_client_setup, install_client_integration};
 use crate::updates::{
     download_and_launch_msi_update, evaluate_update_non_destructive, fetch_latest_release_advisory,
     load_or_init_installation, save_installation, InstallationMetadata, ReleaseAdvisory,
-    UpdateApplyOutcome, UpdateCheckOutcome, DEFAULT_RELEASES_API_URL,
+    UpdateApplyOutcome, UpdateCheckOutcome, UpdateError, UpdateStatus, DEFAULT_RELEASES_API_URL,
+    DEFAULT_RELEASE_FEED_URL, DEFAULT_UPSTREAM_REPO,
 };
 
 /// Default Windows Named Pipe IPC endpoint for the Keeper broker.
@@ -1205,8 +1206,16 @@ impl WorkspaceService for LiveWorkspaceService {
         let Some(root) = snap.group_tree() else {
             return Ok(Vec::new());
         };
-        let mut path = Vec::new();
-        Ok(vec![convert_group_tree_node(vault_id, &root, &mut path)])
+        // Expose top-level folders directly beneath the vault instead of wrapping them inside
+        // a redundant "Root" folder node.
+        let mut top_level = Vec::with_capacity(root.groups.len());
+        for child in &root.groups {
+            let mut path = Vec::new();
+            let mut node = convert_group_tree_node(vault_id, child, &mut path);
+            node.parent_id = None;
+            top_level.push(node);
+        }
+        Ok(top_level)
     }
 
     async fn list_entries(
@@ -1761,8 +1770,12 @@ impl WorkspaceService for LiveWorkspaceService {
         if title.is_empty() {
             return Err(ServiceError::Validation("Entry title is required.".into()));
         }
-        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
-        let group_uuid = parse_uuid(&input.group_id, "Group")?;
+        let (vault_uuid, snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
+        let group_uuid = if input.group_id.trim().is_empty() {
+            snap.root_group_id
+        } else {
+            parse_uuid(&input.group_id, "Group")?
+        };
 
         let password = input
             .password
@@ -1792,7 +1805,7 @@ impl WorkspaceService for LiveWorkspaceService {
         let outcome = self
             .vault_driver
             .as_provider()
-            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .apply_owner_edit(vault_uuid, &spec)
             .await
             .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
 
@@ -1884,7 +1897,7 @@ impl WorkspaceService for LiveWorkspaceService {
         let mut outcome = self
             .vault_driver
             .as_provider()
-            .apply_edit(vault_uuid, Uuid::new_v4(), &update_spec)
+            .apply_owner_edit(vault_uuid, &update_spec)
             .await
             .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
 
@@ -1897,7 +1910,7 @@ impl WorkspaceService for LiveWorkspaceService {
                 outcome = self
                     .vault_driver
                     .as_provider()
-                    .apply_edit(vault_uuid, Uuid::new_v4(), &move_spec)
+                    .apply_owner_edit(vault_uuid, &move_spec)
                     .await
                     .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
             }
@@ -1912,15 +1925,26 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
-        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(vault_id).await?;
+        let (vault_uuid, snap) = self.ensure_unlocked_snapshot(vault_id).await?;
         let entry_uuid = parse_uuid(entry_id, "Entry")?;
-        let spec = VaultEditSpec::RecycleEntry {
+        if let Some(existing) = snap.entries.iter().find(|e| e.id == entry_uuid) {
+            let mut state = self.broker.scoped().lock_state();
+            let _ = state.workspace.registry.invalidate_entry_credentials(
+                vault_uuid,
+                entry_uuid,
+                &existing.username,
+                "",
+                true,
+                false,
+            );
+        }
+        let spec = VaultEditSpec::DeleteEntry {
             entry_id: entry_uuid,
         };
         let outcome = self
             .vault_driver
             .as_provider()
-            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .apply_owner_edit(vault_uuid, &spec)
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
@@ -1947,7 +1971,7 @@ impl WorkspaceService for LiveWorkspaceService {
         let outcome = self
             .vault_driver
             .as_provider()
-            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .apply_owner_edit(vault_uuid, &spec)
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
         let created_id = outcome.id.to_string();
@@ -1964,13 +1988,13 @@ impl WorkspaceService for LiveWorkspaceService {
         }
         let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(vault_id).await?;
         let group_uuid = parse_uuid(group_id, "Group")?;
-        let spec = VaultEditSpec::RecycleGroup {
+        let spec = VaultEditSpec::DeleteGroup {
             group_id: group_uuid,
         };
         let outcome = self
             .vault_driver
             .as_provider()
-            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .apply_owner_edit(vault_uuid, &spec)
             .await
             .map_err(|e| map_vault_err(&e, &[]))?;
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
@@ -1978,12 +2002,32 @@ impl WorkspaceService for LiveWorkspaceService {
     }
 
     async fn check_for_updates(&self) -> Result<UpdateCheckOutcome, ServiceError> {
-        let advisory = fetch_latest_release_advisory(DEFAULT_RELEASES_API_URL)
-            .await
-            .map_err(|e| ServiceError::Conflict(e.to_string()))?;
-        let outcome = self.check_updates_non_destructive(Some(&advisory))?;
-        *self.last_update_advisory.write() = Some(advisory);
-        Ok(outcome)
+        match fetch_latest_release_advisory(DEFAULT_RELEASES_API_URL).await {
+            Ok(advisory) => {
+                let outcome = self.check_updates_non_destructive(Some(&advisory))?;
+                *self.last_update_advisory.write() = Some(advisory);
+                Ok(outcome)
+            }
+            Err(UpdateError::NoReleasesYet) => {
+                *self.last_update_advisory.write() = None;
+                let current_version = env!("CARGO_PKG_VERSION").to_owned();
+                Ok(UpdateCheckOutcome {
+                    current_version: current_version.clone(),
+                    latest_version: None,
+                    status: UpdateStatus::UpToDate,
+                    repository_url: DEFAULT_UPSTREAM_REPO.to_owned(),
+                    release_url: DEFAULT_RELEASE_FEED_URL.to_owned(),
+                    checked_at: current_epoch_secs(),
+                    non_destructive: true,
+                    notes: format!(
+                        "No published GitHub release exists yet for KeeperWindows. You are running v{current_version}."
+                    ),
+                    msi_download_url: None,
+                    msi_sha256: None,
+                })
+            }
+            Err(e) => Err(ServiceError::Conflict(e.to_string())),
+        }
     }
 
     async fn apply_update(

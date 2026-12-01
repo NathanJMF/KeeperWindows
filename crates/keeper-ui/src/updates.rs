@@ -155,6 +155,8 @@ impl InstallationMetadata {
 /// Errors produced while reading, validating, checking, or applying updates.
 #[derive(Debug, Error)]
 pub enum UpdateError {
+    #[error("No published GitHub release was found yet for KeeperWindows.")]
+    NoReleasesYet,
     #[error("Update validation failed: {0}")]
     Validation(String),
     #[error("Update network error: {0}")]
@@ -528,9 +530,7 @@ async fn https_get_trusted(
         }
 
         if status == StatusCode::NOT_FOUND {
-            return Err(UpdateError::Network(
-                "No published GitHub release was found yet for KeeperWindows.".to_owned(),
-            ));
+            return Err(UpdateError::NoReleasesYet);
         }
         if !status.is_success() {
             return Err(UpdateError::Network(format!(

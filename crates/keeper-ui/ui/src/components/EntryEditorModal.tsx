@@ -47,7 +47,12 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
 }) => {
   const flatGroups = useMemo(() => flattenGroups(groups), [groups]);
   const initialGroupId =
-    editingEntry?.group_id ?? defaultGroupId ?? flatGroups[0]?.id ?? "";
+    (editingEntry && flatGroups.some((g) => g.id === editingEntry.group_id)
+      ? editingEntry.group_id
+      : null) ??
+    defaultGroupId ??
+    flatGroups[0]?.id ??
+    "";
 
   const [title, setTitle] = useState(editingEntry?.title ?? "");
   const [groupId, setGroupId] = useState(initialGroupId);
@@ -68,10 +73,6 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
       setErrorMsg("Entry title is required.");
       return;
     }
-    if (!groupId) {
-      setErrorMsg("Select a destination folder for this entry.");
-      return;
-    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -79,7 +80,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
         await onUpdate({
           vault_id: vaultId,
           entry_id: editingEntry.id,
-          group_id: groupId,
+          group_id: groupId || null,
           title: trimmedTitle,
           username,
           url,
@@ -152,6 +153,9 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
               onChange={(e) => setGroupId(e.target.value)}
               aria-label="Folder"
             >
+              {(flatGroups.length === 0 || !groupId) && (
+                <option value="">{vaultName} (Top Level)</option>
+              )}
               {flatGroups.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.label}

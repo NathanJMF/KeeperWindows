@@ -320,6 +320,8 @@ body,
   background: var(--keeper-warning-bg);
   color: var(--keeper-fg);
   font-size: 13px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .keeper-section-header {

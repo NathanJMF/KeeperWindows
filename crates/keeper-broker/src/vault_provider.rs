@@ -75,6 +75,16 @@ pub trait VaultSecretProvider: Send + Sync {
         spec: &VaultEditSpec,
     ) -> VaultResult<EditCommitOutcome>;
 
+    /// Applies a direct owner edit (`is_agent = false`) and commits durably when supported.
+    /// Permits owner-only operations such as root-level entry creation and permanent deletion.
+    async fn apply_owner_edit(
+        &self,
+        vault_id: Uuid,
+        spec: &VaultEditSpec,
+    ) -> VaultResult<EditCommitOutcome> {
+        self.apply_edit(vault_id, Uuid::new_v4(), spec).await
+    }
+
     /// Two-phase staged edit: stages KDBX temp file first, invokes `gate()` after staging
     /// succeeds (to rotate credential revisions and mark `edit_requests.status = 'dispatched'`),
     /// and commits atomically only if `gate()` returns `true`.
@@ -215,6 +225,16 @@ impl VaultSecretProvider for VaultWorkerProvider {
         let worker = self.worker(vault_id)?;
         let guard = worker.lock().await;
         guard.agent_edit(request_id, spec.clone()).await
+    }
+
+    async fn apply_owner_edit(
+        &self,
+        vault_id: Uuid,
+        spec: &VaultEditSpec,
+    ) -> VaultResult<EditCommitOutcome> {
+        let worker = self.worker(vault_id)?;
+        let guard = worker.lock().await;
+        guard.owner_edit(spec.clone()).await
     }
 
     async fn apply_edit_staged(
@@ -430,6 +450,28 @@ impl VaultSecretProvider for InProcessKdbxProvider {
                 staged.commit(vault)
             } else {
                 let (id, rotated) = vault.apply_edit_in_memory(spec, true)?;
+                Ok(EditCommitOutcome {
+                    id,
+                    fingerprint: vault.fingerprint().to_owned(),
+                    snapshot: vault.owner_snapshot(),
+                    durable: false,
+                    credential_rotated: rotated,
+                })
+            }
+        })
+    }
+
+    async fn apply_owner_edit(
+        &self,
+        vault_id: Uuid,
+        spec: &VaultEditSpec,
+    ) -> VaultResult<EditCommitOutcome> {
+        self.with_vault_mut(vault_id, |vault| {
+            if vault.path().is_some() {
+                let staged = vault.stage_edit(spec, false)?;
+                staged.commit(vault)
+            } else {
+                let (id, rotated) = vault.apply_edit_in_memory(spec, false)?;
                 Ok(EditCommitOutcome {
                     id,
                     fingerprint: vault.fingerprint().to_owned(),

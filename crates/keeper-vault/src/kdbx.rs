@@ -437,6 +437,9 @@ pub enum VaultEditSpec {
     RecycleGroup {
         group_id: Uuid,
     },
+    DeleteGroup {
+        group_id: Uuid,
+    },
     CreateEntry {
         parent_id: Uuid,
         title: String,
@@ -473,6 +476,9 @@ pub enum VaultEditSpec {
     RecycleEntry {
         entry_id: Uuid,
     },
+    DeleteEntry {
+        entry_id: Uuid,
+    },
     ReplacePassword {
         entry_id: Uuid,
         #[serde(default)]
@@ -505,6 +511,10 @@ impl fmt::Debug for VaultEditSpec {
                 .finish(),
             Self::RecycleGroup { group_id } => f
                 .debug_struct("RecycleGroup")
+                .field("group_id", group_id)
+                .finish(),
+            Self::DeleteGroup { group_id } => f
+                .debug_struct("DeleteGroup")
                 .field("group_id", group_id)
                 .finish(),
             Self::CreateEntry {
@@ -553,6 +563,10 @@ impl fmt::Debug for VaultEditSpec {
                 .finish(),
             Self::RecycleEntry { entry_id } => f
                 .debug_struct("RecycleEntry")
+                .field("entry_id", entry_id)
+                .finish(),
+            Self::DeleteEntry { entry_id } => f
+                .debug_struct("DeleteEntry")
                 .field("entry_id", entry_id)
                 .finish(),
             Self::ReplacePassword {
@@ -2890,6 +2904,25 @@ fn recycle_entry_in_db(db: &mut Database, entry_id: Uuid) -> VaultResult<()> {
     Ok(())
 }
 
+fn delete_group_permanently_in_db(db: &mut Database, group_id: Uuid) -> VaultResult<()> {
+    if group_id == db.root.uuid {
+        return Err(VaultError::InvalidInput(
+            "Cannot delete the vault root group.".to_string(),
+        ));
+    }
+    let recycle_id = recycle_bin_uuid(db);
+    let _removed = take_active_group(&mut db.root, recycle_id, group_id)
+        .ok_or_else(|| VaultError::InvalidInput("Group is unavailable.".to_string()))?;
+    Ok(())
+}
+
+fn delete_entry_permanently_in_db(db: &mut Database, entry_id: Uuid) -> VaultResult<()> {
+    let recycle_id = recycle_bin_uuid(db);
+    let _removed = take_active_entry(&mut db.root, recycle_id, entry_id)
+        .ok_or_else(|| VaultError::InvalidInput("Entry is unavailable.".to_string()))?;
+    Ok(())
+}
+
 fn apply_edit_to_db(
     db: &mut Database,
     spec: &VaultEditSpec,
@@ -2914,6 +2947,15 @@ fn apply_edit_to_db(
         }
         VaultEditSpec::RecycleGroup { group_id } => {
             recycle_group_in_db(db, *group_id)?;
+            Ok((*group_id, false))
+        }
+        VaultEditSpec::DeleteGroup { group_id } => {
+            if is_agent {
+                return Err(VaultError::InvalidInput(
+                    "Agents cannot permanently delete groups.".to_string(),
+                ));
+            }
+            delete_group_permanently_in_db(db, *group_id)?;
             Ok((*group_id, false))
         }
         VaultEditSpec::CreateEntry {
@@ -2977,6 +3019,15 @@ fn apply_edit_to_db(
         }
         VaultEditSpec::RecycleEntry { entry_id } => {
             recycle_entry_in_db(db, *entry_id)?;
+            Ok((*entry_id, false))
+        }
+        VaultEditSpec::DeleteEntry { entry_id } => {
+            if is_agent {
+                return Err(VaultError::InvalidInput(
+                    "Agents cannot permanently delete entries.".to_string(),
+                ));
+            }
+            delete_entry_permanently_in_db(db, *entry_id)?;
             Ok((*entry_id, false))
         }
         VaultEditSpec::ReplacePassword {

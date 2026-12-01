@@ -559,7 +559,7 @@ export const App: React.FC = () => {
               }}
               onDeleteEntry={async (vaultId, entryId) => {
                 await workspaceApi.deleteEntry(vaultId, entryId);
-                setBannerMsg("Entry moved to Recycle Bin.");
+                setBannerMsg("Entry permanently deleted.");
                 await refreshAll();
               }}
               onCreateGroup={async (input) => {

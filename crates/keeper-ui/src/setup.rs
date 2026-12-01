@@ -386,8 +386,38 @@ fn build_client_targets(user_profile: Option<&Path>, appdata: Option<&Path>) -> 
             ag_mcp_paths.push(gemini_cfg_mcp);
         }
         for cfg_dir in &t3_ag_dirs {
-            ag_skill_paths.push(join_segments(cfg_dir, &["skills", "keeper", "SKILL.md"]));
-            ag_mcp_paths.push(cfg_dir.join("mcp_config.json"));
+            let t3_skills_dir = cfg_dir.join("skills");
+            // T3 Code often links `<provider>\config\skills` as a Windows directory junction to
+            // `%USERPROFILE%\.gemini\config\skills`. When the junction already resolves to a
+            // managed non-symlink skill directory in `ag_skill_paths`, avoid writing twice or
+            // tripping the symlink guard on T3's own junction.
+            let aliases_existing_skill_dir =
+                fs::canonicalize(&t3_skills_dir)
+                    .ok()
+                    .is_some_and(|canon_t3| {
+                        ag_skill_paths.iter().any(|existing| {
+                            existing
+                                .parent()
+                                .and_then(Path::parent)
+                                .and_then(|base| fs::canonicalize(base).ok())
+                                .is_some_and(|canon_existing| canon_existing == canon_t3)
+                        })
+                    });
+            if !aliases_existing_skill_dir {
+                ag_skill_paths.push(join_segments(cfg_dir, &["skills", "keeper", "SKILL.md"]));
+            }
+            let t3_mcp_path = cfg_dir.join("mcp_config.json");
+            let aliases_existing_mcp =
+                fs::canonicalize(&t3_mcp_path).ok().is_some_and(|canon_t3| {
+                    ag_mcp_paths.iter().any(|existing| {
+                        fs::canonicalize(existing)
+                            .ok()
+                            .is_some_and(|c| c == canon_t3)
+                    })
+                });
+            if !aliases_existing_mcp {
+                ag_mcp_paths.push(t3_mcp_path);
+            }
         }
     }
     let ag_installed = !t3_ag_dirs.is_empty()
