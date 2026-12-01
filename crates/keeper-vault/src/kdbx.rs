@@ -141,7 +141,10 @@ impl fmt::Debug for VaultKeyMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultKeyMaterial")
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
-            .field("keyfile", &self.keyfile_bytes.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "keyfile",
+                &self.keyfile_bytes.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -492,7 +495,10 @@ impl fmt::Debug for VaultEditSpec {
                 .field("group_id", group_id)
                 .field("name", name)
                 .finish(),
-            Self::MoveGroup { group_id, parent_id } => f
+            Self::MoveGroup {
+                group_id,
+                parent_id,
+            } => f
                 .debug_struct("MoveGroup")
                 .field("group_id", group_id)
                 .field("parent_id", parent_id)
@@ -537,7 +543,10 @@ impl fmt::Debug for VaultEditSpec {
                 .field("has_password", &password.is_some())
                 .field("generate_password", generate_password)
                 .finish(),
-            Self::MoveEntry { entry_id, parent_id } => f
+            Self::MoveEntry {
+                entry_id,
+                parent_id,
+            } => f
                 .debug_struct("MoveEntry")
                 .field("entry_id", entry_id)
                 .field("parent_id", parent_id)
@@ -805,10 +814,7 @@ impl KdbxVault {
             Ok(db) => db,
             Err(keepass::error::DatabaseOpenError::Key(
                 keepass::error::DatabaseKeyError::IncorrectKey,
-            )) if key_material
-                .password
-                .as_ref()
-                .is_some_and(|p| p.is_empty())
+            )) if key_material.password.as_ref().is_some_and(|p| p.is_empty())
                 && key_material.keyfile_bytes.is_some() =>
             {
                 // Support callers that pass "" with a keyfile for keyfile-only vaults.
@@ -943,7 +949,9 @@ impl KdbxVault {
     /// Rejects missing or recycled entries.
     pub fn entry_password(&self, entry_id: Uuid) -> VaultResult<Zeroizing<String>> {
         let (entry, _) = self.active_entry(entry_id)?;
-        Ok(Zeroizing::new(entry.get_password().unwrap_or("").to_owned()))
+        Ok(Zeroizing::new(
+            entry.get_password().unwrap_or("").to_owned(),
+        ))
     }
 
     /// Retrieve an active entry's notes.
@@ -1004,7 +1012,9 @@ impl KdbxVault {
             let settings = parse_totp_settings_from_uri_or_default(seed, raw_settings.as_deref());
             return Ok((Zeroizing::new(seed.to_owned()), Some(settings)));
         }
-        Err(VaultError::NotFound("Entry has no TOTP secret.".to_string()))
+        Err(VaultError::NotFound(
+            "Entry has no TOTP secret.".to_string(),
+        ))
     }
 
     /// Explicit secret-scoped custom string attribute retrieval (forbids reserved TOTP keys).
@@ -1073,9 +1083,7 @@ impl KdbxVault {
 
         if let Some(att_name) = attachment_name {
             if att_name.is_empty() {
-                return Err(VaultError::NotFound(
-                    "Invalid attachment name.".to_string(),
-                ));
+                return Err(VaultError::NotFound("Invalid attachment name.".to_string()));
             }
             for att in entry_atts {
                 if att.name == att_name {
@@ -1219,11 +1227,7 @@ impl KdbxVault {
     pub fn stage_edit(&self, spec: &VaultEditSpec, is_agent: bool) -> VaultResult<StagedEdit> {
         self.ensure_writable()?;
         let target_path = self.path.as_ref().ok_or(VaultError::ReadOnly)?.clone();
-        let expected_stamp = self
-            .stamp
-            .as_ref()
-            .ok_or(VaultError::ReadOnly)?
-            .clone();
+        let expected_stamp = self.stamp.as_ref().ok_or(VaultError::ReadOnly)?.clone();
 
         let disk_meta = fs::symlink_metadata(&target_path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -1304,11 +1308,7 @@ impl KdbxVault {
     pub fn save(&mut self) -> VaultResult<String> {
         self.ensure_writable()?;
         let target_path = self.path.as_ref().ok_or(VaultError::ReadOnly)?.clone();
-        let expected_stamp = self
-            .stamp
-            .as_ref()
-            .ok_or(VaultError::ReadOnly)?
-            .clone();
+        let expected_stamp = self.stamp.as_ref().ok_or(VaultError::ReadOnly)?.clone();
 
         let disk_meta = fs::symlink_metadata(&target_path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -1675,7 +1675,10 @@ fn project_entry(
         totp_settings,
         custom_attribute_keys,
         attachments: att_meta,
-        created: entry.times.get_creation().map(|dt| dt.and_utc().timestamp()),
+        created: entry
+            .times
+            .get_creation()
+            .map(|dt| dt.and_utc().timestamp()),
         modified: entry
             .times
             .get_last_modification()
@@ -1691,7 +1694,10 @@ fn project_entry(
 
 fn extract_totp_info(entry: &Entry) -> (bool, Option<TotpSettings>) {
     if let Some(otp) = entry.get("otp").filter(|s| !s.trim().is_empty()) {
-        return (true, Some(parse_totp_settings_from_uri_or_default(otp, None)));
+        return (
+            true,
+            Some(parse_totp_settings_from_uri_or_default(otp, None)),
+        );
     }
     if let Some(seed) = entry.get("TOTP Seed").filter(|s| !s.trim().is_empty()) {
         let raw_settings = entry
@@ -1793,7 +1799,10 @@ fn decode_private_key_bytes(raw: &[u8]) -> Option<Zeroizing<String>> {
 
 /// Extract `<Entry><UUID>...<Binary><Key>name</Key><Value Ref="id"/></Binary>` from raw KDBX XML
 /// and resolve binary payloads against `db.header_attachments` (KDBX4) or `db.meta.binaries` (KDBX3).
-fn extract_entry_attachments(db: &Database, xml_bytes: &[u8]) -> HashMap<Uuid, Vec<EntryAttachment>> {
+fn extract_entry_attachments(
+    db: &Database,
+    xml_bytes: &[u8],
+) -> HashMap<Uuid, Vec<EntryAttachment>> {
     let Ok(xml) = std::str::from_utf8(xml_bytes) else {
         return HashMap::new();
     };
@@ -1993,9 +2002,7 @@ pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, Stri
                             }
                         }
                     }
-                } else if top_tag == "Key"
-                    && stack.len() >= 2
-                    && stack[stack.len() - 2] == "Binary"
+                } else if top_tag == "Key" && stack.len() >= 2 && stack[stack.len() - 2] == "Binary"
                 {
                     let decoded = unescape_xml_entities(text);
                     if !decoded.is_empty() {
@@ -2179,12 +2186,8 @@ fn unescape_xml_entities(input: &str) -> String {
     out
 }
 
-fn walk_active_entries<F>(
-    group: &Group,
-    recycle_id: Option<Uuid>,
-    path: &[String],
-    visitor: &mut F,
-) where
+fn walk_active_entries<F>(group: &Group, recycle_id: Option<Uuid>, path: &[String], visitor: &mut F)
+where
     F: FnMut(&Entry, Uuid, &[String]),
 {
     if recycle_id == Some(group.uuid) {
@@ -2409,9 +2412,10 @@ fn set_entry_field(entry: &mut Entry, key: &str, value: &str, protect: bool) {
     if value.is_empty() {
         entry.fields.remove(key);
     } else if protect {
-        entry
-            .fields
-            .insert(key.to_string(), Value::Protected(value.as_bytes().to_vec().into()));
+        entry.fields.insert(
+            key.to_string(),
+            Value::Protected(value.as_bytes().to_vec().into()),
+        );
     } else {
         entry
             .fields
@@ -2423,8 +2427,10 @@ fn create_group_in_db(db: &mut Database, parent_id: Option<Uuid>, name: &str) ->
     validate_xml_text(name, true, MAX_FIELD_CHARS)?;
     let recycle_id = recycle_bin_uuid(db);
     let target_parent = parent_id.unwrap_or(db.root.uuid);
-    let parent_group = find_active_group_mut(&mut db.root, recycle_id, target_parent)
-        .ok_or_else(|| VaultError::InvalidInput("Destination parent group is unavailable.".to_string()))?;
+    let parent_group =
+        find_active_group_mut(&mut db.root, recycle_id, target_parent).ok_or_else(|| {
+            VaultError::InvalidInput("Destination parent group is unavailable.".to_string())
+        })?;
     let child = Group::new(name);
     let child_id = child.uuid;
     parent_group.groups.push(child);
@@ -2546,7 +2552,12 @@ fn create_entry_in_db(
 
     let mut entry = Entry::new();
     set_entry_field(&mut entry, "Title", &input.title, prot.protect_title);
-    set_entry_field(&mut entry, "UserName", &input.username, prot.protect_username);
+    set_entry_field(
+        &mut entry,
+        "UserName",
+        &input.username,
+        prot.protect_username,
+    );
     set_entry_field(&mut entry, "URL", &input.url, prot.protect_url);
     set_entry_field(&mut entry, "Password", &password, true);
     if let Some(ref notes) = input.notes {
@@ -2731,7 +2742,9 @@ fn apply_edit_to_db(
                     username: username.clone(),
                     url: url.clone(),
                     notes: notes.clone(),
-                    password: password.as_ref().map(|p| Zeroizing::new(p.as_str().to_owned())),
+                    password: password
+                        .as_ref()
+                        .map(|p| Zeroizing::new(p.as_str().to_owned())),
                     generate_password: *generate_password,
                     allow_root: !is_agent,
                 },
@@ -2755,7 +2768,9 @@ fn apply_edit_to_db(
                     username: username.clone(),
                     url: url.clone(),
                     notes: notes.clone(),
-                    password: password.as_ref().map(|p| Zeroizing::new(p.as_str().to_owned())),
+                    password: password
+                        .as_ref()
+                        .map(|p| Zeroizing::new(p.as_str().to_owned())),
                     generate_password: *generate_password,
                 },
             )?;
@@ -2787,7 +2802,9 @@ fn apply_edit_to_db(
                 db,
                 *entry_id,
                 UpdateEntryInput {
-                    password: password.as_ref().map(|p| Zeroizing::new(p.as_str().to_owned())),
+                    password: password
+                        .as_ref()
+                        .map(|p| Zeroizing::new(p.as_str().to_owned())),
                     generate_password: *generate_password,
                     ..Default::default()
                 },
@@ -2936,7 +2953,9 @@ mod internal_tests {
 
         db.header_attachments.push(HeaderAttachment {
             flags: 0,
-            content: b"-----BEGIN OPENSSH PRIVATE KEY-----\nkdbx4-key\n-----END OPENSSH PRIVATE KEY-----".to_vec(),
+            content:
+                b"-----BEGIN OPENSSH PRIVATE KEY-----\nkdbx4-key\n-----END OPENSSH PRIVATE KEY-----"
+                    .to_vec(),
         });
         db.meta.binaries.binaries.push(BinaryAttachment {
             identifier: Some("k3".to_string()),
@@ -2984,10 +3003,15 @@ mod internal_tests {
             attachments: resolved,
             entry_binary_refs: HashMap::new(),
         };
-        let ssh = vault.ssh_credentials(entry_id, None, Some("id_ed25519")).unwrap();
+        let ssh = vault
+            .ssh_credentials(entry_id, None, Some("id_ed25519"))
+            .unwrap();
         assert!(ssh.private_key.unwrap().contains("kdbx4-key"));
         assert_eq!(
-            vault.entry_attachment(entry_id, "ca.pub").unwrap().as_slice(),
+            vault
+                .entry_attachment(entry_id, "ca.pub")
+                .unwrap()
+                .as_slice(),
             b"legacy-cert"
         );
     }
@@ -3094,8 +3118,11 @@ mod internal_tests {
             keyfile_bytes: None,
         };
         let mut raw_without_refs = Vec::new();
-        db.save(&mut raw_without_refs, key_material.to_database_key().unwrap())
-            .unwrap();
+        db.save(
+            &mut raw_without_refs,
+            key_material.to_database_key().unwrap(),
+        )
+        .unwrap();
 
         // Inject initial <Binary> references to create a realistic KeePassXC-authored KDBX4 file.
         let initial_bytes = crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
@@ -3111,7 +3138,10 @@ mod internal_tests {
         let mut vault =
             KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, true).unwrap();
         assert_eq!(
-            vault.entry_attachment(ssh_entry_id, "id_ed25519").unwrap().as_slice(),
+            vault
+                .entry_attachment(ssh_entry_id, "id_ed25519")
+                .unwrap()
+                .as_slice(),
             ssh_key_bytes.as_slice()
         );
         assert_eq!(
@@ -3155,7 +3185,11 @@ mod internal_tests {
         let reopened =
             KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, false).unwrap();
         let snap = reopened.owner_snapshot();
-        let other_snap = snap.entries.iter().find(|e| e.id == other_entry_id).unwrap();
+        let other_snap = snap
+            .entries
+            .iter()
+            .find(|e| e.id == other_entry_id)
+            .unwrap();
         assert_eq!(other_snap.title, "Web App Updated");
         assert_eq!(other_snap.notes, "edited without losing attachments");
         assert_eq!(

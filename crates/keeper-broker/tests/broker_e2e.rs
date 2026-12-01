@@ -1,9 +1,8 @@
 use async_trait::async_trait;
 use keeper_broker::{
-    BROKER_RATE_LIMIT, BrokerRequestContext, BrokerResult, BrokerServer, BrokerServerConfig,
+    convert_owner_snapshot, BrokerRequestContext, BrokerResult, BrokerServer, BrokerServerConfig,
     BrokerService, CallerIdentity, CommandOutcome, CommandRequest, CommandRunner,
-    InProcessKdbxProvider, PeerCallerMapping, ScopedBroker, TOKEN_RATE_LIMIT,
-    convert_owner_snapshot,
+    InProcessKdbxProvider, PeerCallerMapping, ScopedBroker, BROKER_RATE_LIMIT, TOKEN_RATE_LIMIT,
 };
 use keeper_core::protocol::PROTOCOL_VERSION;
 use keeper_policy::{
@@ -14,21 +13,21 @@ use keeper_transports::contract::{
     AccountProvisionRequest, AccountProvisionResponse, BrowserFormRequest, BrowserFormResponse,
     ConsoleCloseRequest, ConsoleInputRequest, ConsoleOpenRequest, ConsoleResponse,
     ConsoleViewRequest, ConsoleWaitRequest, HttpsActionRequest, HttpsActionResponse,
-    HttpsResultRequest, HttpsResultResponse, SshDownloadRequest, SshExecRequest,
-    SshResultResponse, SshUploadRequest, TransportBackend, TransportError,
+    HttpsResultRequest, HttpsResultResponse, SshDownloadRequest, SshExecRequest, SshResultResponse,
+    SshUploadRequest, TransportBackend, TransportError,
 };
 use keeper_vault::{CreateEntryInput, KdbxVault};
 use keeper_win_sandbox::ipc::mock_pipe::MockPipeServer;
 use keeper_win_sandbox::ipc::{LocalTransportClient, PipeServerConfig};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Barrier, Notify, watch};
+use tokio::sync::{watch, Barrier, Notify};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -38,11 +37,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn minimal_1x1_png() -> Vec<u8> {
     vec![
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
-        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
-        0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
-        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ]
 }
 
@@ -541,12 +540,7 @@ impl TestHarness {
         }
     }
 
-    async fn enroll_and_approve(
-        &self,
-        token: &str,
-        identity: &str,
-        items: Value,
-    ) -> Uuid {
+    async fn enroll_and_approve(&self, token: &str, identity: &str, items: Value) -> Uuid {
         let req = json!({
             "version": PROTOCOL_VERSION,
             "operation": "request_access",
@@ -694,7 +688,10 @@ async fn enrollment_details_extend_release_list_and_cross_caller_isolation() {
     // list_vaults & list_entries respect field projection (username/url returned, notes NOT granted -> omitted).
     let lv = h
         .service
-        .dispatch(json!({ "version": 1, "operation": "list_vaults", "token": tok }), h.ctx())
+        .dispatch(
+            json!({ "version": 1, "operation": "list_vaults", "token": tok }),
+            h.ctx(),
+        )
         .await;
     assert_eq!(lv["vaults"][0]["name"], "TestVault");
 
@@ -832,13 +829,19 @@ async fn rate_limits_48_and_240_pools_log_sqlite_and_audit_failure_fails_closed(
             .service
             .dispatch(json!({ "version": 1, "operation": "discover" }), ctx)
             .await;
-        assert!(resp.get("vaults").is_some(), "unapproved {i} failed: {resp}");
+        assert!(
+            resp.get("vaults").is_some(),
+            "unapproved {i} failed: {resp}"
+        );
     }
     let mut overflow_ctx = h.ctx();
     overflow_ctx.client_key = "fresh-unapproved".to_owned();
     let unapproved_blocked = h
         .service
-        .dispatch(json!({ "version": 1, "operation": "discover" }), overflow_ctx)
+        .dispatch(
+            json!({ "version": 1, "operation": "discover" }),
+            overflow_ctx,
+        )
         .await;
     assert_eq!(unapproved_blocked["error"], "busy");
 
@@ -1128,7 +1131,10 @@ async fn use_password_bound_action_https_results_provision_write_status_and_edit
             h.ctx(),
         )
         .await;
-    assert!(matches!(create_edit["status"].as_str(), Some("pending" | "applied")));
+    assert!(matches!(
+        create_edit["status"].as_str(),
+        Some("pending" | "applied")
+    ));
     if create_edit["status"] == "pending" {
         let approved = h
             .service
@@ -1302,7 +1308,8 @@ async fn ssh_sudo_invariant_tofu_pin_mismatch_upload_download_and_reuse() {
     assert_eq!(mismatch["error"], "host_key_mismatch");
 
     // ssh_download text + base64 + truncation.
-    *h.transport.ssh_download_bytes.lock() = Some(format!("cfg password={}\n", h.entry_password).into_bytes());
+    *h.transport.ssh_download_bytes.lock() =
+        Some(format!("cfg password={}\n", h.entry_password).into_bytes());
     let approver_dl = h.spawn_auto_approver(true);
     let dl = h
         .service
@@ -1711,7 +1718,10 @@ async fn ipc_server_two_phase_binary_upload_handshake_over_mock_pipe() {
     // Two-phase `{"upload":true}\n` binary upload on use_password https_results.
     let binary_payload = b"hello-binary-artifact-payload-\x00\x01\xfe\xff".to_vec();
     let payload_sha = sha256_hex(&binary_payload);
-    let stream = client.connect(r"\\.\pipe\keeper-broker-e2e-test").await.unwrap();
+    let stream = client
+        .connect(r"\\.\pipe\keeper-broker-e2e-test")
+        .await
+        .unwrap();
     let (r_half, mut w_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(r_half);
 
@@ -1754,7 +1764,13 @@ async fn ipc_server_two_phase_binary_upload_handshake_over_mock_pipe() {
     let reply: Value = serde_json::from_str(line.trim_end()).unwrap();
     assert_eq!(reply["outcome"], "succeeded", "upload reply: {reply}");
     assert_eq!(
-        h.transport.https_results.lock().last().unwrap().upload.as_deref(),
+        h.transport
+            .https_results
+            .lock()
+            .last()
+            .unwrap()
+            .upload
+            .as_deref(),
         Some(binary_payload.as_slice())
     );
 
@@ -2160,14 +2176,23 @@ async fn custom_attributes_and_all_six_entry_fields_and_bound_saved_actions() {
         )
         .await;
     app_b.await.unwrap();
-    assert_eq!(bearer_res["outcome"], "succeeded", "bearer_res: {bearer_res}");
+    assert_eq!(
+        bearer_res["outcome"], "succeeded",
+        "bearer_res: {bearer_res}"
+    );
     let hreq = h.transport.https_actions.lock().last().unwrap().clone();
     assert_eq!(hreq.usage_type, "https_bearer_get");
     assert_eq!(hreq.headers.get("X-Env").map(String::as_str), Some("prod"));
     assert_eq!(hreq.query.get("page").map(String::as_str), Some("2"));
-    assert_eq!(hreq.certificate_sha256.as_deref(), Some("c".repeat(64).as_str()));
     assert_eq!(
-        hreq.secret.custom_attributes.get("api_token").map(|z| z.as_str()),
+        hreq.certificate_sha256.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
+    assert_eq!(
+        hreq.secret
+            .custom_attributes
+            .get("api_token")
+            .map(|z| z.as_str()),
         Some(attr_secret.as_str())
     );
 
@@ -2200,12 +2225,21 @@ async fn custom_attributes_and_all_six_entry_fields_and_bound_saved_actions() {
         )
         .await;
     app_r.await.unwrap();
-    assert_eq!(results_res["outcome"], "succeeded", "results_res: {results_res}");
+    assert_eq!(
+        results_res["outcome"], "succeeded",
+        "results_res: {results_res}"
+    );
     let rreq = h.transport.https_results.lock().last().unwrap().clone();
     assert_eq!(rreq.descriptor["request"]["path"], "/bound-results");
-    assert_eq!(rreq.certificate_sha256.as_deref(), Some("d".repeat(64).as_str()));
     assert_eq!(
-        rreq.secret.custom_attributes.get("api_token").map(|z| z.as_str()),
+        rreq.certificate_sha256.as_deref(),
+        Some("d".repeat(64).as_str())
+    );
+    assert_eq!(
+        rreq.secret
+            .custom_attributes
+            .get("api_token")
+            .map(|z| z.as_str()),
         Some(attr_secret.as_str())
     );
 
@@ -2242,7 +2276,12 @@ async fn custom_attributes_and_all_six_entry_fields_and_bound_saved_actions() {
     assert_eq!(prov["outcome"], "succeeded", "prov: {prov}");
     let synced_fp = {
         let st = h.service.scoped().lock_state();
-        st.workspace.registry.get(h.vault_id).unwrap().fingerprint.clone()
+        st.workspace
+            .registry
+            .get(h.vault_id)
+            .unwrap()
+            .fingerprint
+            .clone()
     };
     assert!(synced_fp.is_some());
 }
@@ -2293,7 +2332,10 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_login["error"], "ineligible", "denied_login: {denied_login}");
+    assert_eq!(
+        denied_login["error"], "ineligible",
+        "denied_login: {denied_login}"
+    );
 
     let denied_tmpl = h
         .service
@@ -2318,7 +2360,10 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_tmpl["error"], "ineligible", "denied_tmpl: {denied_tmpl}");
+    assert_eq!(
+        denied_tmpl["error"], "ineligible",
+        "denied_tmpl: {denied_tmpl}"
+    );
 
     let denied_guest = h
         .service
@@ -2353,7 +2398,10 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
-    assert_eq!(denied_guest["error"], "ineligible", "denied_guest: {denied_guest}");
+    assert_eq!(
+        denied_guest["error"], "ineligible",
+        "denied_guest: {denied_guest}"
+    );
 
     let denied_wf = h
         .service
@@ -2445,7 +2493,10 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             bad_upload_ctx,
         )
         .await;
-    assert_eq!(bad_local["error"], "invalid_request", "bad_local: {bad_local}");
+    assert_eq!(
+        bad_local["error"], "invalid_request",
+        "bad_local: {bad_local}"
+    );
     assert!(
         bad_local["detail"]
             .as_str()
@@ -2521,7 +2572,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(token_echo["error"], "invalid_request", "token_echo: {token_echo}");
+    assert_eq!(
+        token_echo["error"], "invalid_request",
+        "token_echo: {token_echo}"
+    );
 
     // 3. `discover` logs an Activity audit row.
     let disc = h
@@ -2594,9 +2648,15 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
         )
         .await;
     let notes = le["entries"][0]["notes"].as_str().unwrap();
-    assert!(!notes.contains(&h.entry_password), "password leaked in notes: {notes}");
+    assert!(
+        !notes.contains(&h.entry_password),
+        "password leaked in notes: {notes}"
+    );
     assert!(notes.contains("[REDACTED]"));
-    assert!(notes.contains('\n'), "multiline notes should preserve newlines");
+    assert!(
+        notes.contains('\n'),
+        "multiline notes should preserve newlines"
+    );
 
     // 5. `list_vaults` respects `requires_review(ReviewActionKey::ListVaults)` and logs Activity.
     {
@@ -2647,7 +2707,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(add_res["status"], "pending", "incremental mode=add failed: {add_res}");
+    assert_eq!(
+        add_res["status"], "pending",
+        "incremental mode=add failed: {add_res}"
+    );
 
     // 7. SSH: separate `sudo_entry` authorized even though primary entry ONLY has `ssh_exec` (no `ssh_sudo`),
     // AND `SHA256:<b64>` OpenSSH host-key fingerprint accepted, AND `ssh_download(base64)` rejects secret bytes!
@@ -2684,7 +2747,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(ssh_sudo_res["outcome"], "succeeded", "ssh_sudo_res: {ssh_sudo_res}");
+    assert_eq!(
+        ssh_sudo_res["outcome"], "succeeded",
+        "ssh_sudo_res: {ssh_sudo_res}"
+    );
 
     // ssh_download(base64) containing vault password MUST be rejected!
     *h.transport.ssh_download_bytes.lock() =
@@ -2704,7 +2770,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(b64_leak["error"], "invalid_response", "b64_leak: {b64_leak}");
+    assert_eq!(
+        b64_leak["error"], "invalid_response",
+        "b64_leak: {b64_leak}"
+    );
 
     // 8. Unordered independent workflow steps + `ScopedAutoApprovalKey::Workflow` auto-approval!
     {
@@ -2751,7 +2820,11 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(wf_req["id"], wf_id.to_string(), "auto-approved workflow failed: {wf_req}");
+    assert_eq!(
+        wf_req["id"],
+        wf_id.to_string(),
+        "auto-approved workflow failed: {wf_req}"
+    );
 
     // Run step_b BEFORE step_a (independent steps can run in any order!).
     let run_b = h
@@ -2767,7 +2840,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(run_b["outcome"], "succeeded", "unordered step_b failed: {run_b}");
+    assert_eq!(
+        run_b["outcome"], "succeeded",
+        "unordered step_b failed: {run_b}"
+    );
 
     // 9. Queueing `request_access` and `extend_access` succeeds while paused (only execution blocked).
     h.service.scoped().set_paused(true, false).unwrap();
@@ -2783,7 +2859,10 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
             h.ctx(),
         )
         .await;
-    assert_eq!(paused_ext["status"], "pending", "paused extend_access: {paused_ext}");
+    assert_eq!(
+        paused_ext["status"], "pending",
+        "paused extend_access: {paused_ext}"
+    );
     h.service.scoped().set_paused(false, false).unwrap();
 }
 

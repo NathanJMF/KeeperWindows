@@ -2,7 +2,7 @@
 //! UUID parsing, and secret-scrubbing across broker modules.
 
 use keeper_core::json_guard::validate_json_value;
-use keeper_core::protocol::{ErrorCode, ProtocolError, sanitize_error_detail};
+use keeper_core::protocol::{sanitize_error_detail, ErrorCode, ProtocolError};
 use keeper_core::scrub::{forbidden_variants, scrub_error_text};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -25,8 +25,16 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as usize;
-        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            chunk[1] as usize
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            chunk[2] as usize
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64_ALPHABET[(n >> 18) & 0x3f] as char);
         out.push(B64_ALPHABET[(n >> 12) & 0x3f] as char);
@@ -139,8 +147,12 @@ pub(crate) fn parse_uuid_str(raw: &str, field: &str) -> Result<Uuid, ProtocolErr
             format!("Invalid UUID for {field}."),
         ));
     }
-    Uuid::parse_str(raw)
-        .map_err(|_| proto_err(ErrorCode::InvalidRequest, format!("Invalid UUID for {field}.")))
+    Uuid::parse_str(raw).map_err(|_| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Invalid UUID for {field}."),
+        )
+    })
 }
 
 /// Ensures `obj` has no keys outside `allowed`.
@@ -207,9 +219,12 @@ pub(crate) fn opt_string_field<'a>(
     if val.is_null() {
         return Ok(None);
     }
-    val.as_str()
-        .map(Some)
-        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, format!("{key} must be a string.")))
+    val.as_str().map(Some).ok_or_else(|| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            format!("{key} must be a string."),
+        )
+    })
 }
 
 /// Reads a required non-empty trimmed string field.
@@ -249,9 +264,12 @@ pub(crate) fn opt_explicit_bool_field(
     if val.is_null() {
         return Ok(None);
     }
-    val.as_bool()
-        .map(Some)
-        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, format!("{key} must be a boolean.")))
+    val.as_bool().map(Some).ok_or_else(|| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            format!("{key} must be a boolean."),
+        )
+    })
 }
 
 /// Reads an optional boolean field (default if missing/null).
@@ -266,8 +284,12 @@ pub(crate) fn opt_bool_field(
     if val.is_null() {
         return Ok(default);
     }
-    val.as_bool()
-        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, format!("{key} must be a boolean.")))
+    val.as_bool().ok_or_else(|| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            format!("{key} must be a boolean."),
+        )
+    })
 }
 
 /// Reads an optional strict JSON integer (`i64`) field.
@@ -281,9 +303,12 @@ pub(crate) fn opt_i64_field(
     if val.is_null() {
         return Ok(None);
     }
-    val.as_i64()
-        .map(Some)
-        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, format!("{key} must be an integer.")))
+    val.as_i64().map(Some).ok_or_else(|| {
+        proto_err(
+            ErrorCode::InvalidRequest,
+            format!("{key} must be an integer."),
+        )
+    })
 }
 
 /// Reads a required strict JSON integer (`u64`) field.

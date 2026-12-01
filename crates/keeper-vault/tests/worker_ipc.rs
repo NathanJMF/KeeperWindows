@@ -247,7 +247,12 @@ async fn live_worker_rejects_wrong_password_and_recycle_when_disabled() {
     // Wrong password over IPC
     let worker1 = VaultWorkerClient::spawn(worker_config()).await.unwrap();
     let bad = worker1
-        .unlock(&path, Some(Zeroizing::new("bad-pw".to_string())), None, false)
+        .unlock(
+            &path,
+            Some(Zeroizing::new("bad-pw".to_string())),
+            None,
+            false,
+        )
         .await
         .unwrap_err();
     assert!(matches!(bad, VaultError::InvalidCredentials));

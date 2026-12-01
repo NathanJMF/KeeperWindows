@@ -390,7 +390,10 @@ impl CommandSandboxSpec {
             .map_err(|e| SandboxError::UntrustedExecutable(e.to_string()))?;
 
         if let Some(digest) = &self.expected_sha256_hex {
-            if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             {
                 return Err(SandboxError::UntrustedExecutable(
                     "expected_sha256_hex must be 64 lowercase hex chars".into(),
@@ -450,7 +453,9 @@ impl CommandSandboxSpec {
                         }
                         if socks_username.is_empty()
                             || socks_username.len() > 255
-                            || !socks_username.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                            || !socks_username
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                         {
                             return Err(SandboxError::Proxy(
                                 "invalid SOCKS5 username in sandbox spec".into(),
@@ -512,10 +517,7 @@ impl CommandSandboxSpec {
             }
 
             if let Some(pem) = trust_pem_path {
-                env.insert(
-                    "SSL_CERT_FILE".into(),
-                    pem.to_string_lossy().into_owned(),
-                );
+                env.insert("SSL_CERT_FILE".into(), pem.to_string_lossy().into_owned());
             }
             if let Some(prompt_exe) = prompt_exe_path {
                 env.insert(
@@ -578,9 +580,7 @@ fn validate_sandbox_env(env_map: &BTreeMap<String, String>) -> Result<()> {
         if name.is_empty()
             || name.len() > 64
             || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(SandboxError::AppContainer(
                 "invalid command environment variable name".into(),
@@ -792,9 +792,7 @@ impl IsolatedSandboxDir {
 
     /// Writes `trust.pem` inside the isolated sandbox directory and returns its path.
     pub fn write_trust_pem(&mut self, pem_contents: &str) -> Result<&Path> {
-        if pem_contents.trim().is_empty()
-            || !pem_contents.contains("-----BEGIN CERTIFICATE-----")
-        {
+        if pem_contents.trim().is_empty() || !pem_contents.contains("-----BEGIN CERTIFICATE-----") {
             return Err(SandboxError::AppContainer(
                 "trust.pem must contain at least one PEM certificate".into(),
             ));
@@ -1014,12 +1012,11 @@ pub mod windows_appcontainer {
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
         JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-        JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT,
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT, JOB_OBJECT_UILIMIT_DESKTOP,
-        JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-        JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+        JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT,
+        JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
         JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
@@ -1197,9 +1194,10 @@ pub mod windows_appcontainer {
 
     /// Exports all X.509 certificates from the Windows `ROOT` system certificate store to PEM.
     pub fn export_windows_root_cas_to_pem() -> Result<String> {
-        let store = unsafe { CertOpenSystemStoreW(HCRYPTPROV_LEGACY(0), w!("ROOT")) }.map_err(
-            |e| SandboxError::AppContainer(format!("CertOpenSystemStoreW(ROOT) failed: {e}")),
-        )?;
+        let store =
+            unsafe { CertOpenSystemStoreW(HCRYPTPROV_LEGACY(0), w!("ROOT")) }.map_err(|e| {
+                SandboxError::AppContainer(format!("CertOpenSystemStoreW(ROOT) failed: {e}"))
+            })?;
         let _store_guard = CertStoreGuard(store);
 
         let mut owned_certs: Vec<Vec<u8>> = Vec::new();
@@ -1217,7 +1215,10 @@ pub mod windows_appcontainer {
                 && !ctx_ref.pbCertEncoded.is_null()
             {
                 let der = unsafe {
-                    std::slice::from_raw_parts(ctx_ref.pbCertEncoded, ctx_ref.cbCertEncoded as usize)
+                    std::slice::from_raw_parts(
+                        ctx_ref.pbCertEncoded,
+                        ctx_ref.cbCertEncoded as usize,
+                    )
                 };
                 owned_certs.push(der.to_vec());
             }
@@ -1246,9 +1247,8 @@ pub mod windows_appcontainer {
         /// Creates and configures a Windows Job Object matching `limits`.
         pub fn create(limits: &SandboxLimits) -> Result<Self> {
             limits.validate()?;
-            let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| {
-                SandboxError::AppContainer(format!("CreateJobObjectW failed: {e}"))
-            })?;
+            let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
+                .map_err(|e| SandboxError::AppContainer(format!("CreateJobObjectW failed: {e}")))?;
             let handle = OwnedHandle::new(raw)?;
 
             let mut ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -1334,9 +1334,8 @@ pub mod windows_appcontainer {
 
         /// Terminates every process in the job with `exit_code`.
         pub fn terminate(&self, exit_code: u32) -> Result<()> {
-            unsafe { TerminateJobObject(self.handle.raw(), exit_code) }.map_err(|e| {
-                SandboxError::AppContainer(format!("TerminateJobObject failed: {e}"))
-            })
+            unsafe { TerminateJobObject(self.handle.raw(), exit_code) }
+                .map_err(|e| SandboxError::AppContainer(format!("TerminateJobObject failed: {e}")))
         }
     }
 
@@ -1365,10 +1364,15 @@ pub mod windows_appcontainer {
         };
         let mut size: u32 = 128;
         let mut buf = vec![0u8; size as usize];
-        unsafe { CreateWellKnownSid(well_known, PSID::default(), PSID(buf.as_mut_ptr().cast()), &mut size) }
-            .map_err(|e| {
-                SandboxError::AppContainer(format!("CreateWellKnownSid failed: {e}"))
-            })?;
+        unsafe {
+            CreateWellKnownSid(
+                well_known,
+                PSID::default(),
+                PSID(buf.as_mut_ptr().cast()),
+                &mut size,
+            )
+        }
+        .map_err(|e| SandboxError::AppContainer(format!("CreateWellKnownSid failed: {e}")))?;
         buf.truncate(size as usize);
         Ok(buf)
     }
@@ -1485,7 +1489,10 @@ pub mod windows_appcontainer {
             let _sid_guard = LocalSidGuard(psid);
 
             let ea = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE).0,
+                grfAccessPermissions: (FILE_GENERIC_READ
+                    | FILE_GENERIC_WRITE
+                    | FILE_GENERIC_EXECUTE)
+                    .0,
                 grfAccessMode: GRANT_ACCESS,
                 grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
                 Trustee: TRUSTEE_W {
@@ -1723,9 +1730,8 @@ pub mod windows_appcontainer {
 
         let target_w = to_wide_null(appcontainer_sid);
         let mut target_psid = PSID::default();
-        unsafe { ConvertStringSidToSidW(PCWSTR(target_w.as_ptr()), &mut target_psid) }.map_err(
-            |e| SandboxError::InvalidSid(format!("ConvertStringSidToSidW failed: {e}")),
-        )?;
+        unsafe { ConvertStringSidToSidW(PCWSTR(target_w.as_ptr()), &mut target_psid) }
+            .map_err(|e| SandboxError::InvalidSid(format!("ConvertStringSidToSidW failed: {e}")))?;
         let _target_guard = LocalSidGuard(target_psid);
 
         let mut count: u32 = 0;
@@ -1751,8 +1757,8 @@ pub mod windows_appcontainer {
         let mut updated: Vec<SID_AND_ATTRIBUTES> = Vec::with_capacity(existing.len() + 1);
         let mut already_present = false;
         for entry in existing {
-            let matches = !entry.Sid.is_invalid()
-                && unsafe { EqualSid(entry.Sid, target_psid) }.is_ok();
+            let matches =
+                !entry.Sid.is_invalid() && unsafe { EqualSid(entry.Sid, target_psid) }.is_ok();
             if matches {
                 already_present = true;
                 if add {
@@ -1787,7 +1793,8 @@ pub mod windows_appcontainer {
             if idx > 0 {
                 out.push(' ');
             }
-            let needs_quotes = arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+            let needs_quotes =
+                arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
             if !needs_quotes {
                 out.push_str(arg);
                 continue;
@@ -1874,7 +1881,10 @@ mod tests {
         assert!(local.validate(false).is_ok());
 
         let net_proxy = CommandSandboxSpec::networked(
-            vec![r"C:\Windows\System32\curl.exe".to_owned(), "https://api.example.com/".to_owned()],
+            vec![
+                r"C:\Windows\System32\curl.exe".to_owned(),
+                "https://api.example.com/".to_owned(),
+            ],
             "https://api.example.com/",
             NetworkTransportSpec::Socks5HttpsProxy {
                 relay_port: 49152,
@@ -1892,7 +1902,10 @@ mod tests {
 
         // ProxyCommand Named Pipe works without WFP and holds zero network capabilities.
         let pipe_proxy = CommandSandboxSpec::networked(
-            vec![r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned(), "host.example".to_owned()],
+            vec![
+                r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned(),
+                "host.example".to_owned(),
+            ],
             "https://host.example/",
             NetworkTransportSpec::ProxyCommandNamedPipe {
                 pipe_endpoint: r"\\.\pipe\keeper-relay-test".to_owned(),
@@ -1973,7 +1986,10 @@ mod tests {
         let mut user_env = BTreeMap::new();
         user_env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
         let spec = CommandSandboxSpec::networked(
-            vec![r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned(), "host.example".to_owned()],
+            vec![
+                r"C:\Windows\System32\OpenSSH\ssh.exe".to_owned(),
+                "host.example".to_owned(),
+            ],
             "https://host.example/",
             NetworkTransportSpec::Socks5HttpsProxy {
                 relay_port: 49152,
@@ -1992,14 +2008,35 @@ mod tests {
                 Some("socks5h://u:p@127.0.0.1:49152"),
             )
             .unwrap();
-        assert_eq!(child_env.get("SSH_ASKPASS_REQUIRE").map(String::as_str), Some("force"));
+        assert_eq!(
+            child_env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("force")
+        );
         assert_eq!(child_env.get("DISPLAY").map(String::as_str), Some("keeper"));
-        assert_eq!(child_env.get("KEEPER_GENERIC_PROMPT").map(String::as_str), Some("1"));
-        assert_eq!(child_env.get("KEEPER_PROMPT_CONTAINS").map(String::as_str), Some("passphrase"));
-        assert_eq!(child_env.get("SSL_CERT_FILE").map(String::as_str), Some(r"C:\Temp\sandbox-1\trust.pem"));
-        assert_eq!(child_env.get("HTTPS_PROXY").map(String::as_str), Some("socks5h://u:p@127.0.0.1:49152"));
-        assert_eq!(child_env.get("LOCALAPPDATA").map(String::as_str), Some(r"C:\Temp\sandbox-1"));
-        assert_eq!(child_env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(
+            child_env.get("KEEPER_GENERIC_PROMPT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            child_env.get("KEEPER_PROMPT_CONTAINS").map(String::as_str),
+            Some("passphrase")
+        );
+        assert_eq!(
+            child_env.get("SSL_CERT_FILE").map(String::as_str),
+            Some(r"C:\Temp\sandbox-1\trust.pem")
+        );
+        assert_eq!(
+            child_env.get("HTTPS_PROXY").map(String::as_str),
+            Some("socks5h://u:p@127.0.0.1:49152")
+        );
+        assert_eq!(
+            child_env.get("LOCALAPPDATA").map(String::as_str),
+            Some(r"C:\Temp\sandbox-1")
+        );
+        assert_eq!(
+            child_env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
     }
 
     #[test]

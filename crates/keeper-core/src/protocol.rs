@@ -100,8 +100,7 @@ pub const GUEST_OPERATIONS: [&str; 3] = ["guest_run", "guest_status", "guest_rel
 pub const SSH_OPERATIONS: [&str; 3] = ["ssh_exec", "ssh_upload", "ssh_download"];
 
 /// Wire operation names for reviewed multi-step workflows.
-pub const WORKFLOW_OPERATIONS: [&str; 3] =
-    ["workflow_request", "workflow_run", "workflow_status"];
+pub const WORKFLOW_OPERATIONS: [&str; 3] = ["workflow_request", "workflow_run", "workflow_status"];
 
 /// All 32 JSON-RPC / broker wire error codes matching `protocol.py` `ERRORS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -613,10 +612,7 @@ mod tests {
         assert_eq!(DEFAULT_TOKEN_LIFESPAN_DAYS, 3);
         assert_eq!(MIN_TOKEN_LIFESPAN_DAYS, 1);
         assert_eq!(MAX_GUEST_TEXT, 2048);
-        assert_eq!(
-            MCP_PROTOCOLS,
-            ["2025-06-18", "2025-03-26", "2024-11-05"]
-        );
+        assert_eq!(MCP_PROTOCOLS, ["2025-06-18", "2025-03-26", "2024-11-05"]);
     }
 
     #[test]
@@ -770,7 +766,10 @@ mod tests {
         assert_eq!(raw, &frame[..frame.len() - 1]);
 
         let mut cursor = Cursor::new(frame.clone());
-        assert_eq!(read_ndjson_frame(&mut cursor, REQUEST_LIMIT).unwrap(), frame);
+        assert_eq!(
+            read_ndjson_frame(&mut cursor, REQUEST_LIMIT).unwrap(),
+            frame
+        );
 
         // Trailing data after newline must be rejected.
         let mut bad = frame.clone();

@@ -189,7 +189,8 @@ fn settings_defaults_legacy_expansion_danger_gate_and_prerequisites() {
     ws.set_scoped_auto_approval("tls_first_pin", true).unwrap();
     ws.set_scoped_auto_approval("ssh_first_pin", true).unwrap();
     ws.set_scoped_auto_approval("ssh_reuse", true).unwrap();
-    ws.set_scoped_auto_approval("https_write_once", true).unwrap();
+    ws.set_scoped_auto_approval("https_write_once", true)
+        .unwrap();
     ws.set_scoped_auto_approval("workflow", true).unwrap();
 
     // use_https requires review blocks tls_first_pin; read_results starts ON (true) so https_write_once is blocked.
@@ -487,13 +488,19 @@ fn sqlite_wal_schema_recovery_pruning_and_512_receipt_cap() {
     assert!(applying_row.payload.is_none());
     assert!(applying_row.context.is_none());
 
-    let disp_row = store.get_edit_request("tok-1", "edit-disp").unwrap().unwrap();
+    let disp_row = store
+        .get_edit_request("tok-1", "edit-disp")
+        .unwrap()
+        .unwrap();
     assert_eq!(disp_row.status, "interrupted");
     assert!(disp_row.payload.is_none());
     assert!(disp_row.context.is_none());
 
     // Pruned old edit_requests scrubs identity/project/blobs while preserving digest & status!
-    let old_row = store.get_edit_request("tok-1", "edit-old").unwrap().unwrap();
+    let old_row = store
+        .get_edit_request("tok-1", "edit-old")
+        .unwrap()
+        .unwrap();
     assert_eq!(old_row.status, "applied");
     assert_eq!(old_row.digest, "dig-old-preserve");
     assert!(old_row.identity.is_empty());
@@ -825,7 +832,11 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
     ws.set_token_auto_approval("auto_approve_token_extensions", true)
         .unwrap();
     assert!(grants.is_auto_approvable(&ws, &AutoApprovalTarget::Extension { days: 3 }, now + 10.0));
-    assert!(!grants.is_auto_approvable(&ws, &AutoApprovalTarget::Extension { days: 7 }, now + 10.0));
+    assert!(!grants.is_auto_approvable(
+        &ws,
+        &AutoApprovalTarget::Extension { days: 7 },
+        now + 10.0
+    ));
     ws.set_token_auto_approval("auto_approve_extended_lifespans", true)
         .unwrap();
     let ext_res = grants
@@ -882,7 +893,9 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
     let after_release = grants.get(grant_id).unwrap().clone();
     assert!(after_release.scope.is_empty());
     assert!(after_release.pending_change().is_none());
-    assert!(after_release.released_entries.contains(&(vault_id, entry_1)));
+    assert!(after_release
+        .released_entries
+        .contains(&(vault_id, entry_1)));
     assert_eq!(after_release.generation, 3);
     assert_eq!(after_release.revocation_generation, 2);
 
@@ -928,7 +941,8 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
         uses: vec![CredentialUse::Https],
         origins: vec!["https://api.github.com/".to_owned()],
     };
-    ws.set_token_auto_approval("auto_approve_tokens", true).unwrap();
+    ws.set_token_auto_approval("auto_approve_tokens", true)
+        .unwrap();
     assert_eq!(
         grants
             .enroll(
@@ -961,7 +975,15 @@ fn grants_additive_merge_revocation_gen_pins_expiry_extend_release_and_auto_appr
     ws.set_token_auto_approval("auto_approve_token_rotations", true)
         .unwrap();
     let refreshed = grants
-        .refresh_rotated_credential(&ws, &activity, rot_id, vault_id, entry_1, &new_rev, now + 19.0)
+        .refresh_rotated_credential(
+            &ws,
+            &activity,
+            rot_id,
+            vault_id,
+            entry_1,
+            &new_rev,
+            now + 19.0,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1177,7 +1199,14 @@ fn edits_policy_root_rejection_move_into_owner_password_and_replay_protection() 
         .map(|i| grants.choices(&ws, i).remove(0))
         .collect();
     grants
-        .decide(&ws, &activity, grant_id, Some(ch_list), Some(cid), now + 2.0)
+        .decide(
+            &ws,
+            &activity,
+            grant_id,
+            Some(ch_list),
+            Some(cid),
+            now + 2.0,
+        )
         .unwrap();
     let token_with_move_into = grants.get(grant_id).unwrap().clone();
     assert!(EditPolicy::is_permitted(&token_with_move_into, &move_req));
@@ -1446,10 +1475,7 @@ async fn discovery_filtering_approval_queue_and_workspace_registry() {
     let reg_after_fp = reg_store.get(vault_id).unwrap();
     assert!(reg_after_fp.credential_epoch.is_some());
     assert!(reg_after_fp.credential_nonces.is_empty());
-    assert_ne!(
-        reg_after_fp.credential_revision(entry_1),
-        rev_after_nonce
-    );
+    assert_ne!(reg_after_fp.credential_revision(entry_1), rev_after_nonce);
 
     // Ensure verifier() works on lowercase 64-hex and rejects invalid.
     let (c, v) = test_credential(0xab);
@@ -1509,7 +1535,9 @@ async fn discovery_filtering_approval_queue_and_workspace_registry() {
             group: group_a,
         }],
     );
-    assert!(DiscoveryCatalog::filter_snapshot(cat.snapshot(vault_id).unwrap(), "strasse").is_some());
+    assert!(
+        DiscoveryCatalog::filter_snapshot(cat.snapshot(vault_id).unwrap(), "strasse").is_some()
+    );
 
     // ApprovalQueue capacity limit (Busy) & live() -> Revoked.
     let cap_q = ApprovalQueue::new(Duration::from_secs(5), 1);

@@ -83,10 +83,7 @@ impl Destination {
     /// - `tcp://`: requires explicit port `1..=65535`, forbids non-root paths, normalizes `path` to `""`.
     /// - Rejects userinfo (`@`), `%` in netloc, queries (`?`), fragments (`#`), and backslashes (`\`).
     pub fn parse(raw: &str, allowed_schemes: &[Scheme]) -> Result<Self, OriginError> {
-        if raw.is_empty()
-            || raw.len() > 2048
-            || !raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        {
+        if raw.is_empty() || raw.len() > 2048 || !raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
             return Err(OriginError::InvalidCharacters);
         }
         if raw.contains('?') || raw.contains('#') || raw.contains('\\') {
@@ -168,8 +165,13 @@ impl Destination {
             self.host.clone()
         };
         match self.scheme {
-            Scheme::Ssh | Scheme::Tcp => format!("{}://{}:{}", self.scheme, authority_host, self.port),
-            Scheme::Https => format!("{}://{}:{}{}", self.scheme, authority_host, self.port, self.path),
+            Scheme::Ssh | Scheme::Tcp => {
+                format!("{}://{}:{}", self.scheme, authority_host, self.port)
+            }
+            Scheme::Https => format!(
+                "{}://{}:{}{}",
+                self.scheme, authority_host, self.port, self.path
+            ),
         }
     }
 }
@@ -182,7 +184,8 @@ impl fmt::Display for Destination {
 
 fn parse_authority(netloc: &str, scheme: Scheme) -> Result<(String, u16), OriginError> {
     let (raw_host, port_opt) = if let Some(rest) = netloc.strip_prefix('[') {
-        let (addr_part, after_bracket) = rest.split_once(']').ok_or(OriginError::InvalidAuthority)?;
+        let (addr_part, after_bracket) =
+            rest.split_once(']').ok_or(OriginError::InvalidAuthority)?;
         if addr_part.is_empty()
             || !addr_part
                 .bytes()
@@ -221,7 +224,9 @@ fn parse_port(port_str: &str) -> Result<u16, OriginError> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(OriginError::InvalidAuthority);
     }
-    let port: u16 = port_str.parse().map_err(|_| OriginError::InvalidAuthority)?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| OriginError::InvalidAuthority)?;
     if port == 0 {
         return Err(OriginError::InvalidAuthority);
     }
@@ -237,7 +242,9 @@ fn is_valid_dns_or_ipv4_host(host: &str) -> bool {
         !bytes.is_empty()
             && bytes[0].is_ascii_alphanumeric()
             && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
     })
 }
 
@@ -247,15 +254,19 @@ mod tests {
 
     #[test]
     fn parses_and_normalizes_https_tcp_and_ssh() {
-        let https = Destination::parse_origin("HTTPS://Api.Example.COM/", &[Scheme::Https]).unwrap();
+        let https =
+            Destination::parse_origin("HTTPS://Api.Example.COM/", &[Scheme::Https]).unwrap();
         assert_eq!(https.url(), "https://api.example.com:443/");
         assert_eq!(https.port, 443);
 
-        let https_port = Destination::parse_origin("https://example.com:8443", &[Scheme::Https]).unwrap();
+        let https_port =
+            Destination::parse_origin("https://example.com:8443", &[Scheme::Https]).unwrap();
         assert_eq!(https_port.url(), "https://example.com:8443/");
 
-        let github_bare = Destination::parse_origin("https://github.com", &[Scheme::Https]).unwrap();
-        let github_slash = Destination::parse_origin("https://github.com/", &[Scheme::Https]).unwrap();
+        let github_bare =
+            Destination::parse_origin("https://github.com", &[Scheme::Https]).unwrap();
+        let github_slash =
+            Destination::parse_origin("https://github.com/", &[Scheme::Https]).unwrap();
         assert_eq!(github_bare, github_slash);
         assert_eq!(github_bare.url(), "https://github.com:443/");
         assert_eq!(
@@ -270,7 +281,8 @@ mod tests {
         assert_eq!(ssh.port, 22);
         assert_eq!(ssh.url(), "ssh://bastion.internal:22");
 
-        let ssh_root = Destination::parse_origin("ssh://bastion.internal:2222/", &[Scheme::Ssh]).unwrap();
+        let ssh_root =
+            Destination::parse_origin("ssh://bastion.internal:2222/", &[Scheme::Ssh]).unwrap();
         assert_eq!(ssh_root.url(), "ssh://bastion.internal:2222");
 
         let tcp = Destination::parse_origin("tcp://127.0.0.1:5432", &[Scheme::Tcp]).unwrap();
@@ -304,7 +316,8 @@ mod tests {
         }
 
         // Destination::parse permits non-double-slash paths for HTTPS action URLs.
-        let action_url = Destination::parse("https://example.com/v2/check", &[Scheme::Https]).unwrap();
+        let action_url =
+            Destination::parse("https://example.com/v2/check", &[Scheme::Https]).unwrap();
         assert_eq!(action_url.url(), "https://example.com:443/v2/check");
     }
 }

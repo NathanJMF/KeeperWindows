@@ -157,7 +157,12 @@ pub fn decode_base32_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>, TotpErro
     Ok(Zeroizing::new(key))
 }
 
-fn parse_int_param(value: &str, low: u32, high: u32, label: &'static str) -> Result<u32, TotpError> {
+fn parse_int_param(
+    value: &str,
+    low: u32,
+    high: u32,
+    label: &'static str,
+) -> Result<u32, TotpError> {
     let trimmed = value.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err(TotpError::InvalidParameter(label));
@@ -485,9 +490,8 @@ mod tests {
         ];
 
         for &(ts, alg, b32, expected) in vectors {
-            let uri = format!(
-                "otpauth://totp/Test:user?secret={b32}&algorithm={alg}&digits=8&period=30"
-            );
+            let uri =
+                format!("otpauth://totp/Test:user?secret={b32}&algorithm={alg}&digits=8&period=30");
             let code = compute_totp(&uri, Some(ts)).unwrap();
             assert_eq!(code.as_str(), expected, "ts={ts} alg={alg}");
         }
@@ -545,7 +549,10 @@ mod tests {
             &format!("otpauth://totp/Test?secret={valid_b32}&period=301"),
             &format!("otpauth://totp/Test?secret={valid_b32}&algorithm=MD5"),
         ] {
-            assert!(compute_totp(bad, Some(59)).is_err(), "expected error for {bad}");
+            assert!(
+                compute_totp(bad, Some(59)).is_err(),
+                "expected error for {bad}"
+            );
         }
 
         for bad_ts in [-1.0, -0.1, f64::NAN, f64::INFINITY] {

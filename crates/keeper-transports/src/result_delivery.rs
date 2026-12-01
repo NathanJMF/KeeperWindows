@@ -23,9 +23,7 @@ use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 use zeroize::Zeroizing;
 
-use crate::contract::{
-    HttpsResultRequest, HttpsResultResponse, SecretMaterial, TransportError,
-};
+use crate::contract::{HttpsResultRequest, HttpsResultResponse, SecretMaterial, TransportError};
 use crate::https::{append_query_to_path, resolve_secret_token};
 use crate::tls::{
     execute_pinned_https, method_allows_body, parse_safe_header_name, parse_safe_header_value,
@@ -199,9 +197,8 @@ pub(crate) async fn execute_https_results_internal(
 ) -> Result<HttpsResultResponse, TransportError> {
     let parsed_desc = parse_and_validate_descriptor(request)?;
     let origin_str = resolve_origin(&request.origin, parsed_desc.origin.as_deref())?;
-    let dest_origin = Destination::parse_https_origin(&origin_str).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid https_results origin: {e}"))
-    })?;
+    let dest_origin = Destination::parse_https_origin(&origin_str)
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid https_results origin: {e}")))?;
 
     let expected_pin = resolve_combined_pin(
         &dest_origin.url(),
@@ -406,8 +403,10 @@ pub(crate) fn parse_and_validate_descriptor(
     validate_json_value(&request.descriptor, RESULT_MAX_DEPTH)
         .map_err(|e| TransportError::InvalidUsage(format!("invalid descriptor JSON: {e}")))?;
 
-    let desc: RawResultsDescriptor = serde_json::from_value(request.descriptor.clone())
-        .map_err(|e| TransportError::InvalidUsage(format!("invalid https_results descriptor: {e}")))?;
+    let desc: RawResultsDescriptor =
+        serde_json::from_value(request.descriptor.clone()).map_err(|e| {
+            TransportError::InvalidUsage(format!("invalid https_results descriptor: {e}"))
+        })?;
 
     if let Some(kind) = desc.kind.as_deref() {
         if kind != "https_results" {
@@ -448,13 +447,11 @@ pub(crate) fn parse_and_validate_descriptor(
 }
 
 fn resolve_origin(req_origin: &str, desc_origin: Option<&str>) -> Result<String, TransportError> {
-    let req_norm = Destination::parse_https_origin(req_origin).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid request origin: {e}"))
-    })?;
+    let req_norm = Destination::parse_https_origin(req_origin)
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid request origin: {e}")))?;
     if let Some(raw_desc) = desc_origin {
-        let desc_norm = Destination::parse_https_origin(raw_desc).map_err(|e| {
-            TransportError::InvalidUsage(format!("invalid descriptor origin: {e}"))
-        })?;
+        let desc_norm = Destination::parse_https_origin(raw_desc)
+            .map_err(|e| TransportError::InvalidUsage(format!("invalid descriptor origin: {e}")))?;
         if desc_norm.url() != req_norm.url() {
             return Err(TransportError::InvalidUsage(
                 "descriptor origin does not match request origin".to_string(),
@@ -831,10 +828,7 @@ fn is_login_secret_candidate(value: &str, key: Option<&str>) -> bool {
     ) {
         return false;
     }
-    if lowered
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'.')
-    {
+    if lowered.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return false;
     }
     true
@@ -980,7 +974,8 @@ fn build_resource_request_spec(
         headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_STR));
     }
 
-    let (body, default_ct) = build_resource_body(req_desc, upload, body_override, secret, captured, &method)?;
+    let (body, default_ct) =
+        build_resource_body(req_desc, upload, body_override, secret, captured, &method)?;
     if let Some(ct) = default_ct {
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -1083,9 +1078,10 @@ fn build_resource_body(
     let allow_secrets = req_desc.auth == HttpsAuth::Template;
     if let Some(json_val) = &req_desc.json {
         let rendered = render_results_json(json_val, secret, captured, allow_secrets)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(&rendered).map_err(|e| {
-            TransportError::InvalidUsage(format!("JSON serialization error: {e}"))
-        })?);
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(&rendered).map_err(|e| {
+                TransportError::InvalidUsage(format!("JSON serialization error: {e}"))
+            })?);
         if bytes.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }
@@ -1268,7 +1264,10 @@ fn build_projected_payload(
 
     if status == 204 || body.iter().all(|b| b.is_ascii_whitespace()) {
         let mut obj = Map::new();
-        obj.insert("outcome".to_string(), Value::String("succeeded".to_string()));
+        obj.insert(
+            "outcome".to_string(),
+            Value::String("succeeded".to_string()),
+        );
         obj.insert("http_status".to_string(), json!(status));
         obj.insert("data".to_string(), Value::Array(Vec::new()));
         if let Some(hdrs) = exported_headers {
@@ -1290,7 +1289,10 @@ fn build_projected_payload(
     check_value_for_forbidden(&data, &forbidden)?;
 
     let mut obj = Map::new();
-    obj.insert("outcome".to_string(), Value::String("succeeded".to_string()));
+    obj.insert(
+        "outcome".to_string(),
+        Value::String("succeeded".to_string()),
+    );
     obj.insert("http_status".to_string(), json!(status));
     obj.insert("data".to_string(), data);
     if let Some(hdrs) = exported_headers {
@@ -1357,8 +1359,7 @@ fn project_json_result(doc: &Value, proj: &ResultProjection) -> Result<Value, Tr
                 Ok(Value::Array(rows))
             }
             _ => Err(TransportError::Unavailable(
-                "result.columns projection requires a JSON object or array of objects"
-                    .to_string(),
+                "result.columns projection requires a JSON object or array of objects".to_string(),
             )),
         };
     }

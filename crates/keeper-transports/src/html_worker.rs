@@ -103,10 +103,9 @@ pub async fn inspect_html_forms(
         let mut out_bytes = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            let n = stdout
-                .read(&mut chunk)
-                .await
-                .map_err(|e| TransportError::Unavailable(format!("worker stdout read failed: {e}")))?;
+            let n = stdout.read(&mut chunk).await.map_err(|e| {
+                TransportError::Unavailable(format!("worker stdout read failed: {e}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -207,16 +206,13 @@ pub fn run_worker_stdio<R: Read, W: Write>(
     let trimmed_str = std::str::from_utf8(&input)
         .map_err(|_| TransportError::InvalidUsage("worker input must be UTF-8 JSON".to_string()))?
         .trim();
-    let val = parse_strict_json_bytes(trimmed_str.as_bytes(), REQUEST_MAX_DEPTH).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid JSON request frame: {e}"))
-    })?;
-    let req: BrowserFormRequest = serde_json::from_value(val).map_err(|e| {
-        TransportError::InvalidUsage(format!("malformed BrowserFormRequest: {e}"))
-    })?;
+    let val = parse_strict_json_bytes(trimmed_str.as_bytes(), REQUEST_MAX_DEPTH)
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid JSON request frame: {e}")))?;
+    let req: BrowserFormRequest = serde_json::from_value(val)
+        .map_err(|e| TransportError::InvalidUsage(format!("malformed BrowserFormRequest: {e}")))?;
 
-    Destination::parse(&req.url, &[Scheme::Https]).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid request URL: {e}"))
-    })?;
+    Destination::parse(&req.url, &[Scheme::Https])
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid request URL: {e}")))?;
     if req.html_bytes.len() > MAX_HTML_INPUT_BYTES {
         return Err(TransportError::TooLarge);
     }
@@ -225,9 +221,8 @@ pub fn run_worker_stdio<R: Read, W: Write>(
     if let Some(ref target_id) = req.check_element_id {
         response.element_id_count = Some(count_elements_with_id(&req.html_bytes, target_id));
     }
-    let out_val = serde_json::to_value(&response).map_err(|e| {
-        TransportError::Unavailable(format!("response serialization failed: {e}"))
-    })?;
+    let out_val = serde_json::to_value(&response)
+        .map_err(|e| TransportError::Unavailable(format!("response serialization failed: {e}")))?;
     validate_json_value(&out_val, RESULT_MAX_DEPTH)
         .map_err(|e| TransportError::Unavailable(format!("invalid output JSON: {e}")))?;
     let line = canonical_json_ascii(&out_val)
@@ -314,8 +309,14 @@ pub fn extract_forms_from_html(
                     Value::String(truncate_attr(ac, 128)),
                 );
             }
-            item.insert("required".to_string(), Value::Bool(c_attr.attr("required").is_some()));
-            item.insert("disabled".to_string(), Value::Bool(c_attr.attr("disabled").is_some()));
+            item.insert(
+                "required".to_string(),
+                Value::Bool(c_attr.attr("required").is_some()),
+            );
+            item.insert(
+                "disabled".to_string(),
+                Value::Bool(c_attr.attr("disabled").is_some()),
+            );
             inputs.push(Value::Object(item));
         }
 

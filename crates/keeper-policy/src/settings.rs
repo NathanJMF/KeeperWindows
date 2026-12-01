@@ -7,9 +7,15 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use keeper_core::json_guard::{canonical_json_utf8, parse_strict_json, parse_strict_object, REQUEST_MAX_DEPTH};
+use keeper_core::json_guard::{
+    canonical_json_utf8, parse_strict_json, parse_strict_object, REQUEST_MAX_DEPTH,
+};
 use keeper_core::origin::{Destination, Scheme};
-use keeper_core::protocol::{DEFAULT_TOKEN_LIFESPAN_DAYS as CORE_DEFAULT_LIFESPAN_DAYS, MAX_TOKEN_LIFESPAN_DAYS as CORE_MAX_LIFESPAN_DAYS, MIN_TOKEN_LIFESPAN_DAYS as CORE_MIN_LIFESPAN_DAYS};
+use keeper_core::protocol::{
+    DEFAULT_TOKEN_LIFESPAN_DAYS as CORE_DEFAULT_LIFESPAN_DAYS,
+    MAX_TOKEN_LIFESPAN_DAYS as CORE_MAX_LIFESPAN_DAYS,
+    MIN_TOKEN_LIFESPAN_DAYS as CORE_MIN_LIFESPAN_DAYS,
+};
 use keeper_core::usage::{HttpMethod, HTTPS_BODY_LIMIT};
 pub use keeper_core::{GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey};
 use serde::{Deserialize, Serialize};
@@ -304,8 +310,7 @@ pub fn validate_action_id(value: &str) -> PolicyResult<String> {
 
 /// Parses a UUID string and returns its canonical lowercase hyphenated [`Uuid`].
 pub fn parse_uuid(value: &str) -> PolicyResult<Uuid> {
-    Uuid::parse_str(value)
-        .map_err(|_| PolicyError::Validation(format!("invalid UUID: {value}")))
+    Uuid::parse_str(value).map_err(|_| PolicyError::Validation(format!("invalid UUID: {value}")))
 }
 
 /// Returns the canonical lowercase hyphenated string for a [`Uuid`].
@@ -379,9 +384,9 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> PolicyResult<()> {
         fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o600)).map_err(|err| {
             PolicyError::Settings(format!("could not set private file permissions: {err}"))
         })?;
-        staged
-            .persist(path)
-            .map_err(|err| PolicyError::Settings(format!("could not persist file: {}", err.error)))?;
+        staged.persist(path).map_err(|err| {
+            PolicyError::Settings(format!("could not persist file: {}", err.error))
+        })?;
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -415,12 +420,15 @@ fn ensure_private_dir(dir: &Path) -> PolicyResult<()> {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|err| PolicyError::Settings(format!("could not create config directory: {err}")))
+            .map_err(|err| {
+                PolicyError::Settings(format!("could not create config directory: {err}"))
+            })
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(dir)
-            .map_err(|err| PolicyError::Settings(format!("could not create config directory: {err}")))?;
+        fs::create_dir_all(dir).map_err(|err| {
+            PolicyError::Settings(format!("could not create config directory: {err}"))
+        })?;
         keeper_win_sandbox::restrict_path_to_owner(dir).map_err(|err| {
             PolicyError::Settings(format!("could not restrict config directory ACL: {err}"))
         })
@@ -522,8 +530,9 @@ pub(crate) fn read_strict_json_file(path: &Path) -> Result<Option<serde_json::Va
             )));
         }
     };
-    let val = parse_strict_json(&text, 64)
-        .map_err(|err| PolicyError::Settings(format!("invalid JSON in {}: {err}", path.display())))?;
+    let val = parse_strict_json(&text, 64).map_err(|err| {
+        PolicyError::Settings(format!("invalid JSON in {}: {err}", path.display()))
+    })?;
     Ok(Some(val))
 }
 
@@ -1011,7 +1020,8 @@ impl AccessSettings {
                 "retention_days must be between 1 and 365".to_owned(),
             ));
         }
-        if !(MIN_TOKEN_LIFESPAN_DAYS..=MAX_TOKEN_LIFESPAN_DAYS).contains(&self.token_lifespan_days) {
+        if !(MIN_TOKEN_LIFESPAN_DAYS..=MAX_TOKEN_LIFESPAN_DAYS).contains(&self.token_lifespan_days)
+        {
             return Err(PolicyError::Settings(format!(
                 "token_lifespan_days must be between {MIN_TOKEN_LIFESPAN_DAYS} and {MAX_TOKEN_LIFESPAN_DAYS}"
             )));
@@ -1252,10 +1262,7 @@ impl AccessSettings {
     }
 
     /// Returns `true` when `operation` is enabled AND its transport prerequisites are satisfied.
-    pub fn scoped_auto_approval_enabled(
-        &self,
-        operation: impl IntoScopedAutoApprovalKey,
-    ) -> bool {
+    pub fn scoped_auto_approval_enabled(&self, operation: impl IntoScopedAutoApprovalKey) -> bool {
         let Some(key) = operation.into_scoped_key() else {
             return false;
         };

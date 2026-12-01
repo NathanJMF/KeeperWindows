@@ -17,8 +17,8 @@ use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
 use crate::contract::{
-    BrowserFormRequest, BrowserSignInSpec, HttpsActionRequest, HttpsActionResponse,
-    SecretMaterial, TransportError,
+    BrowserFormRequest, BrowserSignInSpec, HttpsActionRequest, HttpsActionResponse, SecretMaterial,
+    TransportError,
 };
 use crate::html_worker::{count_elements_with_id, extract_forms_from_html, inspect_html_forms};
 use crate::tls::{
@@ -88,7 +88,8 @@ pub async fn execute_https_action_with_worker(
     };
     let method = parse_http_method(&request.method, default_method)?;
 
-    if (request.json_body.is_some() || request.form_body.is_some()) && !method_allows_body(&method) {
+    if (request.json_body.is_some() || request.form_body.is_some()) && !method_allows_body(&method)
+    {
         return Err(TransportError::InvalidUsage(format!(
             "HTTP method {method} does not allow a request body"
         )));
@@ -195,14 +196,11 @@ async fn execute_browser_sign_in(
         ));
     }
 
-    let login_dest = Destination::parse(&request.url, &[Scheme::Https]).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid browser sign-in URL: {e}"))
-    })?;
-    let submit_dest = Destination::parse(&browser.submit_url, &[Scheme::Https]).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid browser submit_url: {e}"))
-    })?;
-    if (submit_dest.host.as_str(), submit_dest.port)
-        != (login_dest.host.as_str(), login_dest.port)
+    let login_dest = Destination::parse(&request.url, &[Scheme::Https])
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid browser sign-in URL: {e}")))?;
+    let submit_dest = Destination::parse(&browser.submit_url, &[Scheme::Https])
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid browser submit_url: {e}")))?;
+    if (submit_dest.host.as_str(), submit_dest.port) != (login_dest.host.as_str(), login_dest.port)
     {
         return Err(TransportError::InvalidUsage(
             "Login, submit, and success pages must share the same HTTPS origin.".to_string(),
@@ -220,7 +218,8 @@ async fn execute_browser_sign_in(
             })?;
             if (dest.host.as_str(), dest.port) != (login_dest.host.as_str(), login_dest.port) {
                 return Err(TransportError::InvalidUsage(
-                    "Login, submit, and success pages must share the same HTTPS origin.".to_string(),
+                    "Login, submit, and success pages must share the same HTTPS origin."
+                        .to_string(),
                 ));
             }
             Some(dest)
@@ -330,7 +329,9 @@ async fn execute_browser_sign_in(
             ));
         };
         let location = post_resp.headers.get("location").ok_or_else(|| {
-            TransportError::Unavailable("Browser sign-in redirect missing Location header.".to_string())
+            TransportError::Unavailable(
+                "Browser sign-in redirect missing Location header.".to_string(),
+            )
         })?;
         let base_url = Url::parse(&submit_dest.url()).map_err(|_| {
             TransportError::Unavailable("Invalid submit URL base for redirect.".to_string())
@@ -338,9 +339,10 @@ async fn execute_browser_sign_in(
         let resolved = base_url.join(location).map_err(|_| {
             TransportError::Unavailable("Invalid browser sign-in redirect Location.".to_string())
         })?;
-        let resolved_dest = Destination::parse(resolved.as_str(), &[Scheme::Https]).map_err(|_| {
-            TransportError::Unavailable("Browser sign-in redirect escaped HTTPS.".to_string())
-        })?;
+        let resolved_dest =
+            Destination::parse(resolved.as_str(), &[Scheme::Https]).map_err(|_| {
+                TransportError::Unavailable("Browser sign-in redirect escaped HTTPS.".to_string())
+            })?;
         if resolved_dest.url() != sdest.url() {
             return Err(TransportError::Unavailable(
                 "Browser sign-in redirected to an unexpected destination.".to_string(),
@@ -468,10 +470,9 @@ fn extract_verified_hidden_fields(
         )));
     }
     let form = matching[0];
-    let action_url = form
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| TransportError::Unavailable("Sign-in form has no valid HTTPS action.".to_string()))?;
+    let action_url = form.get("action").and_then(Value::as_str).ok_or_else(|| {
+        TransportError::Unavailable("Sign-in form has no valid HTTPS action.".to_string())
+    })?;
     let action_dest = Destination::parse(action_url, &[Scheme::Https]).map_err(|_| {
         TransportError::Unavailable("Sign-in form action is not a valid HTTPS URL.".to_string())
     })?;
@@ -689,10 +690,9 @@ fn build_action_body(
             }
             json_val.clone()
         };
-        let serialized = Zeroizing::new(
-            serde_json::to_vec(&rendered_val)
-                .map_err(|e| TransportError::InvalidUsage(format!("JSON serialization failed: {e}")))?,
-        );
+        let serialized = Zeroizing::new(serde_json::to_vec(&rendered_val).map_err(|e| {
+            TransportError::InvalidUsage(format!("JSON serialization failed: {e}"))
+        })?);
         if serialized.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }
@@ -787,7 +787,9 @@ pub fn resolve_secret_token(
         "username" => Ok(Zeroizing::new(secret.username.clone())),
         "password" => Ok(secret.password.clone()),
         "totp" => secret.totp_code.clone().ok_or_else(|| {
-            TransportError::InvalidUsage("TOTP requested by descriptor but entry has no TOTP".to_string())
+            TransportError::InvalidUsage(
+                "TOTP requested by descriptor but entry has no TOTP".to_string(),
+            )
         }),
         _ if token.starts_with("attr.") => {
             let attr_name = &token["attr.".len()..];
@@ -811,10 +813,7 @@ pub fn resolve_secret_token(
 }
 
 /// Recursively renders string leaves inside a JSON template value.
-pub fn render_json_value(
-    value: &Value,
-    secret: &SecretMaterial,
-) -> Result<Value, TransportError> {
+pub fn render_json_value(value: &Value, secret: &SecretMaterial) -> Result<Value, TransportError> {
     render_json_value_depth(value, secret, 0)
 }
 

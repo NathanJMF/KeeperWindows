@@ -211,7 +211,8 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
         let req = match read_wfp_request_line(&mut conn).await {
             Ok(req) => req,
             Err(err) => {
-                let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
+                let _ =
+                    write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
                 return Err(err);
             }
         };
@@ -230,17 +231,15 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
             return Ok(());
         }
 
-        let plan = match WfpFilterPlan::new(
-            &req.app_container_sid,
-            req.relay_port,
-            req.lifetime_sec,
-        ) {
-            Ok(plan) => plan,
-            Err(err) => {
-                let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
-                return Err(err);
-            }
-        };
+        let plan =
+            match WfpFilterPlan::new(&req.app_container_sid, req.relay_port, req.lifetime_sec) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string()))
+                        .await;
+                    return Err(err);
+                }
+            };
 
         match self.backend.install_filters(&plan) {
             Ok(lease) => {
@@ -262,7 +261,8 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
                 Ok(())
             }
             Err(err) => {
-                let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
+                let _ =
+                    write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
                 Err(err)
             }
         }
@@ -291,8 +291,8 @@ pub mod windows_scm {
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
         SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN,
         SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
 
     use super::{wfp_pipe_server_config, KeeperServiceKind, ServiceLifecycle, WfpPipeServer};
@@ -463,9 +463,8 @@ pub mod windows_scm {
             SERVICE_TABLE_ENTRYW::default(),
         ];
 
-        unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.map_err(|e| {
-            SandboxError::Service(format!("StartServiceCtrlDispatcherW failed: {e}"))
-        })
+        unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+            .map_err(|e| SandboxError::Service(format!("StartServiceCtrlDispatcherW failed: {e}")))
     }
 }
 
@@ -525,7 +524,10 @@ mod tests {
         let evil_client = transport.client_for_peer(777, EVIL_SID);
         let _evil_stream = evil_client.connect(server.endpoint()).await.unwrap();
         let err = server.serve_one().await.unwrap_err();
-        assert!(matches!(err, SandboxError::UnauthorizedClient { pid: 777, .. }));
+        assert!(matches!(
+            err,
+            SandboxError::UnauthorizedClient { pid: 777, .. }
+        ));
         assert_eq!(transport.bytes_read_from_rejected(), 0);
         assert_eq!(backend.active_lease_count(), 0);
 

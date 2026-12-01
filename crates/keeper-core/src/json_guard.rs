@@ -328,9 +328,8 @@ mod tests {
             }
             s
         };
-        let make_nested_arrays = |depth: usize| -> String {
-            format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
-        };
+        let make_nested_arrays =
+            |depth: usize| -> String { format!("{}1{}", "[".repeat(depth), "]".repeat(depth)) };
 
         assert!(parse_strict_json(&make_nested_objects(24), RESULT_MAX_DEPTH).is_ok());
         assert!(matches!(

@@ -392,7 +392,9 @@ impl<'a> StrictJsonScanner<'a> {
             Some(b'f') => self.expect_bytes(b"false"),
             Some(b'n') => self.expect_bytes(b"null"),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err(VaultError::InvalidInput("Malformed JSON value.".to_string())),
+            _ => Err(VaultError::InvalidInput(
+                "Malformed JSON value.".to_string(),
+            )),
         }
     }
 
@@ -488,11 +490,13 @@ impl<'a> StrictJsonScanner<'a> {
                     })?;
                     return Ok(s.to_owned());
                 }
-                let raw_quoted = std::str::from_utf8(&self.bytes[start - 1..self.pos]).map_err(|_| {
-                    VaultError::InvalidInput("Invalid UTF-8 in JSON string.".to_string())
-                })?;
-                return serde_json::from_str::<String>(raw_quoted)
-                    .map_err(|_| VaultError::InvalidInput("Invalid JSON string escape.".to_string()));
+                let raw_quoted =
+                    std::str::from_utf8(&self.bytes[start - 1..self.pos]).map_err(|_| {
+                        VaultError::InvalidInput("Invalid UTF-8 in JSON string.".to_string())
+                    })?;
+                return serde_json::from_str::<String>(raw_quoted).map_err(|_| {
+                    VaultError::InvalidInput("Invalid JSON string escape.".to_string())
+                });
             }
             if b == b'\\' {
                 has_escape = true;
@@ -538,7 +542,9 @@ impl<'a> StrictJsonScanner<'a> {
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(VaultError::InvalidInput("Invalid JSON fraction.".to_string()));
+                return Err(VaultError::InvalidInput(
+                    "Invalid JSON fraction.".to_string(),
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -550,7 +556,9 @@ impl<'a> StrictJsonScanner<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(VaultError::InvalidInput("Invalid JSON exponent.".to_string()));
+                return Err(VaultError::InvalidInput(
+                    "Invalid JSON exponent.".to_string(),
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -588,7 +596,10 @@ fn write_response_frame<W: Write>(writer: &mut W, resp: &WorkerResponse) -> io::
     writer.flush()
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut buf = Zeroizing::new(Vec::new());
     loop {
         let available = reader.fill_buf()?;
@@ -625,9 +636,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
 }
 
 fn decode_request_line(line: &[u8]) -> VaultResult<WorkerRequest> {
-    let trimmed = line
-        .strip_suffix(b"\r")
-        .unwrap_or(line);
+    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
     validate_strict_json(trimmed, MAX_JSON_DEPTH)?;
     serde_json::from_slice::<WorkerRequest>(trimmed)
         .map_err(|err| VaultError::InvalidInput(err.to_string()))
@@ -713,8 +722,12 @@ pub fn serve_worker_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io
                     continue;
                 }
                 let pw = password.map(SecretText::into_zeroizing);
-                match KdbxVault::open_with_optional_key(&database, pw, key_file.as_deref(), writable)
-                {
+                match KdbxVault::open_with_optional_key(
+                    &database,
+                    pw,
+                    key_file.as_deref(),
+                    writable,
+                ) {
                     Ok(opened) => {
                         let resp = WorkerResponse::Unlocked {
                             vault_id: opened.root_uuid(),
@@ -761,7 +774,15 @@ pub fn serve_worker_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io
                 write_response_frame(&mut writer, &resp)?;
             }
             WorkerRequest::OwnerEdit { edit, staged } => {
-                handle_edit_request(&mut vault, None, &edit, staged, false, &mut reader, &mut writer)?;
+                handle_edit_request(
+                    &mut vault,
+                    None,
+                    &edit,
+                    staged,
+                    false,
+                    &mut reader,
+                    &mut writer,
+                )?;
             }
             WorkerRequest::AgentEdit {
                 request_id,
@@ -974,11 +995,8 @@ fn resolve_secret_for_action(
             sudo_entry_id,
             attachment_name,
         } => {
-            let creds = vault.ssh_credentials(
-                entry_id,
-                *sudo_entry_id,
-                attachment_name.as_deref(),
-            )?;
+            let creds =
+                vault.ssh_credentials(entry_id, *sudo_entry_id, attachment_name.as_deref())?;
             Ok(SecretPayload::SshCredentials(creds))
         }
     }
@@ -1444,7 +1462,11 @@ impl VaultWorkerClient {
         }
     }
 
-    async fn exchange(&self, req: &WorkerRequest, timeout: Duration) -> VaultResult<WorkerResponse> {
+    async fn exchange(
+        &self,
+        req: &WorkerRequest,
+        timeout: Duration,
+    ) -> VaultResult<WorkerResponse> {
         let mut guard = self.io.lock().await;
         let io = guard
             .as_mut()
@@ -1521,7 +1543,9 @@ impl VaultWorkerClient {
 
         match initial_resp {
             WorkerResponse::Ready { ready: true } => {}
-            WorkerResponse::Error { code, message } => return Err(map_worker_error(&code, &message)),
+            WorkerResponse::Error { code, message } => {
+                return Err(map_worker_error(&code, &message))
+            }
             other => {
                 return Err(VaultError::Worker(format!(
                     "Unexpected staged edit response: {other:?}"

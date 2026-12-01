@@ -30,7 +30,9 @@ const MAX_IDENTIFIER_AUTHORITY: u64 = (1u64 << 48) - 1;
 /// prevents SDDL injection when interpolating SIDs into pipe security descriptors.
 pub fn validate_windows_sid(sid: &str) -> Result<&str> {
     if sid.is_empty() || sid.len() > MAX_SID_LEN {
-        return Err(SandboxError::InvalidSid("SID length is out of range".into()));
+        return Err(SandboxError::InvalidSid(
+            "SID length is out of range".into(),
+        ));
     }
     if !sid.is_ascii() {
         return Err(SandboxError::InvalidSid("SID must be ASCII".into()));
@@ -223,11 +225,7 @@ pub struct PipeServerConfig {
 
 impl PipeServerConfig {
     /// Creates and validates a pipe listener configuration.
-    pub fn new(
-        pipe_path: String,
-        sddl: String,
-        allowed_client_sids: Vec<String>,
-    ) -> Result<Self> {
+    pub fn new(pipe_path: String, sddl: String, allowed_client_sids: Vec<String>) -> Result<Self> {
         validate_pipe_path(&pipe_path)?;
         if !sddl.starts_with("D:P(") || sddl.contains('\0') {
             return Err(SandboxError::InvalidSid(
@@ -536,9 +534,8 @@ pub mod windows_pipe {
         if pid == 0 {
             return Err(SandboxError::Ipc("refusing PID 0 peer process".into()));
         }
-        let process_raw =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-                .map_err(|e| SandboxError::Ipc(format!("OpenProcess failed: {e}")))?;
+        let process_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .map_err(|e| SandboxError::Ipc(format!("OpenProcess failed: {e}")))?;
         let process = OwnedHandle::new(process_raw)?;
 
         let mut token_raw = HANDLE::default();
@@ -590,8 +587,9 @@ pub mod windows_pipe {
         // Confirm the pipe still belongs to the exact same PID while we hold `process` open
         // (preventing PID reuse between the initial PID query and `OpenProcess`).
         let mut confirm_pid: u32 = 0;
-        unsafe { GetNamedPipeClientProcessId(pipe, &mut confirm_pid) }
-            .map_err(|e| SandboxError::Ipc(format!("GetNamedPipeClientProcessId confirm failed: {e}")))?;
+        unsafe { GetNamedPipeClientProcessId(pipe, &mut confirm_pid) }.map_err(|e| {
+            SandboxError::Ipc(format!("GetNamedPipeClientProcessId confirm failed: {e}"))
+        })?;
         if confirm_pid != client_pid {
             return Err(SandboxError::Ipc(
                 "Named Pipe client PID changed during verification".into(),
@@ -724,14 +722,14 @@ pub mod windows_pipe {
 
     /// Verifies the connected Named Pipe client's token SID against `allowed_sids`
     /// BEFORE any payload bytes are read from the pipe.
-    pub fn verify_pipe_client_sid(
-        pipe: HANDLE,
-        allowed_sids: &[String],
-    ) -> Result<PeerIdentity> {
+    pub fn verify_pipe_client_sid(pipe: HANDLE, allowed_sids: &[String]) -> Result<PeerIdentity> {
         verify_pipe_client_identity(pipe, allowed_sids, &[])
     }
 
-    fn create_pipe_instance(config: &PipeServerConfig, first_instance: bool) -> Result<OwnedHandle> {
+    fn create_pipe_instance(
+        config: &PipeServerConfig,
+        first_instance: bool,
+    ) -> Result<OwnedHandle> {
         let sddl_w = to_wide_null(&config.sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         unsafe {
@@ -813,8 +811,7 @@ pub mod windows_pipe {
     fn overlapped_read_sync(pipe: HANDLE, buf: &mut [u8]) -> std::io::Result<usize> {
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let event = OwnedHandle::new(ev_raw)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let event = OwnedHandle::new(ev_raw).map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let mut overlapped = OVERLAPPED {
             hEvent: event.raw(),
@@ -822,8 +819,14 @@ pub mod windows_pipe {
         };
         let mut read = 0u32;
         let max_len = buf.len().min(u32::MAX as usize);
-        match unsafe { ReadFile(pipe, Some(&mut buf[..max_len]), Some(&mut read), Some(&mut overlapped)) }
-        {
+        match unsafe {
+            ReadFile(
+                pipe,
+                Some(&mut buf[..max_len]),
+                Some(&mut read),
+                Some(&mut overlapped),
+            )
+        } {
             Ok(()) => Ok(read as usize),
             Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
                 let _ = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
@@ -854,8 +857,7 @@ pub mod windows_pipe {
     fn overlapped_write_sync(pipe: HANDLE, buf: &[u8]) -> std::io::Result<usize> {
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let event = OwnedHandle::new(ev_raw)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let event = OwnedHandle::new(ev_raw).map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let mut overlapped = OVERLAPPED {
             hEvent: event.raw(),
@@ -863,8 +865,14 @@ pub mod windows_pipe {
         };
         let mut written = 0u32;
         let max_len = buf.len().min(u32::MAX as usize);
-        match unsafe { WriteFile(pipe, Some(&buf[..max_len]), Some(&mut written), Some(&mut overlapped)) }
-        {
+        match unsafe {
+            WriteFile(
+                pipe,
+                Some(&buf[..max_len]),
+                Some(&mut written),
+                Some(&mut overlapped),
+            )
+        } {
             Ok(()) => Ok(written as usize),
             Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => {
                 let _ = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
@@ -1428,7 +1436,10 @@ mod tests {
         assert!(validate_windows_sid(OWNER_SID).is_ok());
         assert!(validate_windows_sid("S-1-5-18").is_ok());
         assert!(validate_windows_sid("S-1-15-2-1-2-3-4").is_ok());
-        assert!(validate_windows_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464").is_ok());
+        assert!(validate_windows_sid(
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        )
+        .is_ok());
         assert!(validate_windows_sid("S-1-0x123456789abc-1").is_ok());
     }
 
@@ -1603,8 +1614,8 @@ mod tests {
         // 1. Same-user client accepted via ImpersonateNamedPipeClient when no AppContainer allowlist.
         let pipe_ok = format!(r"\\.\pipe\keeper-test-impersonate-{unique}");
         let sddl = build_pipe_sddl(&owner_sid, &owner_sid).unwrap();
-        let cfg_ok = PipeServerConfig::new(pipe_ok.clone(), sddl.clone(), vec![owner_sid.clone()])
-            .unwrap();
+        let cfg_ok =
+            PipeServerConfig::new(pipe_ok.clone(), sddl.clone(), vec![owner_sid.clone()]).unwrap();
         let server_ok = WindowsNamedPipeServer::bind(cfg_ok).unwrap();
 
         let client_ep = pipe_ok.clone();
@@ -1644,7 +1655,9 @@ mod tests {
         });
 
         let err = match server_ac.accept().await {
-            Ok(_) => panic!("unsandboxed same-user client must be rejected on AppContainer-only pipe"),
+            Ok(_) => {
+                panic!("unsandboxed same-user client must be rejected on AppContainer-only pipe")
+            }
             Err(e) => e,
         };
         assert!(matches!(err, SandboxError::UnauthorizedClient { .. }));

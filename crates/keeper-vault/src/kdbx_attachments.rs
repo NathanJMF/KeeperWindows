@@ -14,9 +14,7 @@ use aes::Aes256;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use cipher::block_padding::Pkcs7;
-use cipher::{
-    BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher,
-};
+use cipher::{BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -155,8 +153,12 @@ pub(crate) fn inject_binary_refs_into_kdbx4(
     }
 
     let payload_encrypted = read_hmac_block_stream(hmac_stream, &hmac_key)?;
-    let payload_compressed =
-        Zeroizing::new(decrypt_outer(hdr.outer_cipher, &master_key, &hdr.outer_iv, &payload_encrypted)?);
+    let payload_compressed = Zeroizing::new(decrypt_outer(
+        hdr.outer_cipher,
+        &master_key,
+        &hdr.outer_iv,
+        &payload_encrypted,
+    )?);
     let payload = Zeroizing::new(decompress_payload(hdr.compression, &payload_compressed)?);
 
     let inner_header_end = find_inner_header_end(&payload)?;
@@ -167,7 +169,8 @@ pub(crate) fn inject_binary_refs_into_kdbx4(
 
     let patched_xml = Zeroizing::new(inject_entry_binary_refs_xml(xml_str, entry_binary_refs));
 
-    let mut new_payload = Zeroizing::new(Vec::with_capacity(inner_header.len() + patched_xml.len()));
+    let mut new_payload =
+        Zeroizing::new(Vec::with_capacity(inner_header.len() + patched_xml.len()));
     new_payload.extend_from_slice(inner_header);
     new_payload.extend_from_slice(patched_xml.as_bytes());
 
@@ -184,7 +187,12 @@ pub(crate) fn inject_binary_refs_into_kdbx4(
     let new_header_sha256 = Sha256::digest(&new_header_data);
     let new_header_hmac = calculate_hmac_sha256(&[&new_header_data], header_hmac_key.as_slice());
 
-    let new_encrypted = encrypt_outer(hdr.outer_cipher, &master_key, &new_outer_iv, &new_compressed)?;
+    let new_encrypted = encrypt_outer(
+        hdr.outer_cipher,
+        &master_key,
+        &new_outer_iv,
+        &new_compressed,
+    )?;
     let new_hmac_stream = write_hmac_block_stream(&new_encrypted, &hmac_key);
 
     let mut out = Zeroizing::new(Vec::with_capacity(
@@ -385,7 +393,9 @@ fn push_xml_escaped(out: &mut String, input: &str) {
 
 fn parse_outer_header(data: &[u8]) -> VaultResult<ParsedOuterHeader> {
     if data.len() < 12 {
-        return Err(VaultError::SaveFailed("KDBX4 buffer too short.".to_string()));
+        return Err(VaultError::SaveFailed(
+            "KDBX4 buffer too short.".to_string(),
+        ));
     }
     let sig1 = u32::from_le_bytes(data[0..4].try_into().unwrap());
     let sig2 = u32::from_le_bytes(data[4..8].try_into().unwrap());
@@ -505,20 +515,27 @@ fn parse_kdf_variant_dict(buf: &[u8]) -> VaultResult<KdfParams> {
             break;
         }
         if pos + 4 > buf.len() {
-            return Err(VaultError::SaveFailed("Truncated variant dict key length.".to_string()));
+            return Err(VaultError::SaveFailed(
+                "Truncated variant dict key length.".to_string(),
+            ));
         }
         let klen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
         if pos + klen + 4 > buf.len() {
-            return Err(VaultError::SaveFailed("Truncated variant dict key.".to_string()));
+            return Err(VaultError::SaveFailed(
+                "Truncated variant dict key.".to_string(),
+            ));
         }
-        let key = std::str::from_utf8(&buf[pos..pos + klen])
-            .map_err(|_| VaultError::SaveFailed("Invalid UTF-8 in variant dict key.".to_string()))?;
+        let key = std::str::from_utf8(&buf[pos..pos + klen]).map_err(|_| {
+            VaultError::SaveFailed("Invalid UTF-8 in variant dict key.".to_string())
+        })?;
         pos += klen;
         let vlen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
         if pos + vlen > buf.len() {
-            return Err(VaultError::SaveFailed("Truncated variant dict value.".to_string()));
+            return Err(VaultError::SaveFailed(
+                "Truncated variant dict value.".to_string(),
+            ));
         }
         let val = &buf[pos..pos + vlen];
         pos += vlen;
@@ -526,8 +543,12 @@ fn parse_kdf_variant_dict(buf: &[u8]) -> VaultResult<KdfParams> {
         match (key, vtype) {
             ("$UUID", 0x42) => uuid = Some(val.to_vec()),
             ("S", 0x42) => salt = Some(val.to_vec()),
-            ("R", 0x05) if val.len() == 8 => rounds = Some(u64::from_le_bytes(val.try_into().unwrap())),
-            ("M", 0x05) if val.len() == 8 => memory = Some(u64::from_le_bytes(val.try_into().unwrap())),
+            ("R", 0x05) if val.len() == 8 => {
+                rounds = Some(u64::from_le_bytes(val.try_into().unwrap()))
+            }
+            ("M", 0x05) if val.len() == 8 => {
+                memory = Some(u64::from_le_bytes(val.try_into().unwrap()))
+            }
             ("I", 0x05) if val.len() == 8 => {
                 iterations = Some(u64::from_le_bytes(val.try_into().unwrap()))
             }
@@ -550,15 +571,22 @@ fn parse_kdf_variant_dict(buf: &[u8]) -> VaultResult<KdfParams> {
         } else {
             Algorithm::Argon2d
         };
-        let ver = match version.ok_or_else(|| VaultError::SaveFailed("Missing Argon2 version.".to_string()))? {
+        let ver = match version
+            .ok_or_else(|| VaultError::SaveFailed("Missing Argon2 version.".to_string()))?
+        {
             0x10 => Version::V0x10,
             0x13 => Version::V0x13,
-            _ => return Err(VaultError::SaveFailed("Unsupported Argon2 version.".to_string())),
+            _ => {
+                return Err(VaultError::SaveFailed(
+                    "Unsupported Argon2 version.".to_string(),
+                ))
+            }
         };
         Ok(KdfParams::Argon2 {
             algorithm,
             salt,
-            memory: memory.ok_or_else(|| VaultError::SaveFailed("Missing Argon2 memory.".to_string()))?,
+            memory: memory
+                .ok_or_else(|| VaultError::SaveFailed("Missing Argon2 memory.".to_string()))?,
             iterations: iterations
                 .ok_or_else(|| VaultError::SaveFailed("Missing Argon2 iterations.".to_string()))?,
             parallelism: parallelism
@@ -568,10 +596,13 @@ fn parse_kdf_variant_dict(buf: &[u8]) -> VaultResult<KdfParams> {
     } else if uuid.as_slice() == KDF_AES_KDBX4 || uuid.as_slice() == KDF_AES_KDBX3 {
         Ok(KdfParams::Aes {
             seed: salt,
-            rounds: rounds.ok_or_else(|| VaultError::SaveFailed("Missing AES KDF rounds.".to_string()))?,
+            rounds: rounds
+                .ok_or_else(|| VaultError::SaveFailed("Missing AES KDF rounds.".to_string()))?,
         })
     } else {
-        Err(VaultError::SaveFailed("Unsupported KDBX4 KDF UUID.".to_string()))
+        Err(VaultError::SaveFailed(
+            "Unsupported KDBX4 KDF UUID.".to_string(),
+        ))
     }
 }
 
@@ -835,8 +866,9 @@ fn decrypt_outer(
             Ok(buf)
         }
         OuterCipher::ChaCha20 => {
-            let mut dec = chacha20::ChaCha20::new_from_slices(key, iv)
-                .map_err(|e| VaultError::SaveFailed(format!("ChaCha20 decrypt init failed: {e}")))?;
+            let mut dec = chacha20::ChaCha20::new_from_slices(key, iv).map_err(|e| {
+                VaultError::SaveFailed(format!("ChaCha20 decrypt init failed: {e}"))
+            })?;
             let mut buf = ciphertext.to_vec();
             dec.apply_keystream(&mut buf);
             Ok(buf)
@@ -862,8 +894,9 @@ fn encrypt_outer(
             Ok(enc.encrypt_padded_vec_mut::<Pkcs7>(plaintext))
         }
         OuterCipher::ChaCha20 => {
-            let mut enc = chacha20::ChaCha20::new_from_slices(key, iv)
-                .map_err(|e| VaultError::SaveFailed(format!("ChaCha20 encrypt init failed: {e}")))?;
+            let mut enc = chacha20::ChaCha20::new_from_slices(key, iv).map_err(|e| {
+                VaultError::SaveFailed(format!("ChaCha20 encrypt init failed: {e}"))
+            })?;
             let mut buf = plaintext.to_vec();
             enc.apply_keystream(&mut buf);
             Ok(buf)

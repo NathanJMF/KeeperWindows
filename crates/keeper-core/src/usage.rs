@@ -617,11 +617,7 @@ fn validate_windows_drive_path_syntax(path: &str) -> Result<(), UsageError> {
         ));
     }
     let bytes = path.as_bytes();
-    if bytes.len() < 4
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || bytes[2] != b'\\'
-    {
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err(UsageError::InvalidCommand(
             "Windows executable path must be a canonical drive-absolute path",
         ));
@@ -931,12 +927,18 @@ impl UsageDescriptor {
                 }
                 match auth {
                     HttpsAuth::Basic | HttpsAuth::Bearer => {
-                        if headers.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                        if headers
+                            .keys()
+                            .any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
                             return Err(UsageError::InvalidUsage(
                                 "Basic and Bearer requests set Authorization automatically",
                             ));
                         }
-                        if headers.values().any(|v| v.contains("{{") || v.contains("}}")) {
+                        if headers
+                            .values()
+                            .any(|v| v.contains("{{") || v.contains("}}"))
+                        {
                             return Err(UsageError::InvalidUsage(
                                 "Basic and Bearer headers cannot embed credential references",
                             ));
@@ -944,7 +946,9 @@ impl UsageDescriptor {
                     }
                     HttpsAuth::Template => {
                         if canonical_body.is_some()
-                            && headers.keys().any(|k| k.eq_ignore_ascii_case("content-type"))
+                            && headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("content-type"))
                         {
                             return Err(UsageError::InvalidUsage(
                                 "JSON request bodies set Content-Type automatically",
@@ -1079,11 +1083,11 @@ fn validate_command_environment(env_map: &BTreeMap<String, String>) -> Result<()
         if name.is_empty()
             || name.len() > 64
             || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            return Err(UsageError::InvalidUsage("invalid environment variable name"));
+            return Err(UsageError::InvalidUsage(
+                "invalid environment variable name",
+            ));
         }
         let upper = name.to_ascii_uppercase();
         if PROTECTED_ENV_VARS.contains(&upper.as_str())
@@ -1358,8 +1362,7 @@ pub(crate) fn validate_json_pointer(pointer: &str) -> Result<(), UsageError> {
     if pointer.is_empty() {
         return Ok(());
     }
-    if pointer.len() > 256 || !pointer.starts_with('/') || !pointer.chars().all(is_printable_char)
-    {
+    if pointer.len() > 256 || !pointer.starts_with('/') || !pointer.chars().all(is_printable_char) {
         return Err(UsageError::InvalidUsage("invalid JSON pointer"));
     }
     let parts: Vec<&str> = pointer.split('/').skip(1).collect();
@@ -1394,7 +1397,9 @@ fn validate_results_login_inner(
     validate_resource_path(&login.path)?;
     if let Some(m) = login.method {
         if m != HttpMethod::Post {
-            return Err(UsageError::InvalidUsage("results login method must be POST"));
+            return Err(UsageError::InvalidUsage(
+                "results login method must be POST",
+            ));
         }
     }
     if login.form.is_some() && login.json.is_some() {
@@ -1576,12 +1581,7 @@ pub(crate) fn validate_result_projection(proj: &ResultProjection) -> Result<(), 
             ));
         }
     }
-    if proj.scalar.is_some()
-        && proj
-            .path
-            .split('/')
-            .any(is_private_column_segment)
-    {
+    if proj.scalar.is_some() && proj.path.split('/').any(is_private_column_segment) {
         return Err(UsageError::InvalidUsage(
             "scalar result path cannot reference a credential field",
         ));
@@ -1615,9 +1615,7 @@ fn is_valid_capture_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name.as_bytes()[0].is_ascii_alphabetic()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_valid_result_column(name: &str) -> bool {

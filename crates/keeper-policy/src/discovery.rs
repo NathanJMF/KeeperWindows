@@ -268,7 +268,10 @@ impl DiscoveryCatalog {
     ) -> PolicyResult<DiscoveryResponse> {
         let needle = match query {
             Some(q) => {
-                if q.trim().is_empty() || q.chars().count() > 128 || !q.chars().all(is_printable_char) {
+                if q.trim().is_empty()
+                    || q.chars().count() > 128
+                    || !q.chars().all(is_printable_char)
+                {
                     return Err(PolicyError::Validation(
                         "Invalid discovery query.".to_owned(),
                     ));

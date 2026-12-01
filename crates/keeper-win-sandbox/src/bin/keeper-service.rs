@@ -43,9 +43,8 @@ fn parse_args() -> Result<CliArgs> {
         }
     }
 
-    let owner_sid = owner_sid.ok_or_else(|| {
-        SandboxError::Service("--owner-sid <SID> is required".into())
-    })?;
+    let owner_sid =
+        owner_sid.ok_or_else(|| SandboxError::Service("--owner-sid <SID> is required".into()))?;
 
     Ok(CliArgs {
         kind,

@@ -21,7 +21,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
@@ -70,9 +73,7 @@ pub fn resolve_pin_for_origin(
     pinned_certificates: &[(String, String)],
 ) -> Result<Option<String>, TransportError> {
     let normalized_origin = normalize_https_origin(origin)?;
-    let explicit = explicit_pin
-        .map(normalize_sha256_pin)
-        .transpose()?;
+    let explicit = explicit_pin.map(normalize_sha256_pin).transpose()?;
 
     let mut store_pin: Option<String> = None;
     for (entry_origin, entry_fp) in pinned_certificates {
@@ -145,12 +146,18 @@ pub struct KeeperCertVerifier {
 
 impl KeeperCertVerifier {
     /// Constructs a [`KeeperCertVerifier`] with system + WebPKI roots and optional `extra_roots`.
-    pub fn new(expected_pin: Option<String>, extra_roots: &[CertificateDer<'static>]) -> Result<Self, TransportError> {
+    pub fn new(
+        expected_pin: Option<String>,
+        extra_roots: &[CertificateDer<'static>],
+    ) -> Result<Self, TransportError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let roots = build_root_store(extra_roots);
-        let fallback = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-            .build()
-            .map_err(|e| TransportError::Unavailable(format!("TLS verifier initialization failed: {e}")))?;
+        let fallback =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(|e| {
+                    TransportError::Unavailable(format!("TLS verifier initialization failed: {e}"))
+                })?;
 
         Ok(Self {
             expected_pin,
@@ -281,7 +288,9 @@ pub fn build_tls_client_config(
     let verifier = Arc::new(KeeperCertVerifier::new(expected_pin, &trust.extra_roots)?);
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| TransportError::Unavailable(format!("TLS protocol version setup failed: {e}")))?
+        .map_err(|e| {
+            TransportError::Unavailable(format!("TLS protocol version setup failed: {e}"))
+        })?
         .dangerous()
         .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
         .with_no_client_auth();
@@ -302,18 +311,14 @@ pub async fn connect_tls_stream(
     timeout_duration: Duration,
 ) -> Result<(TlsStream<TcpStream>, Option<String>), TransportError> {
     let (client_config, verifier) = build_tls_client_config(expected_pin, alpn_protocols, trust)?;
-    let server_name = ServerName::try_from(host.to_string()).map_err(|_| {
-        TransportError::InvalidUsage(format!("invalid TLS server host '{host}'"))
-    })?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| TransportError::InvalidUsage(format!("invalid TLS server host '{host}'")))?;
 
-    let addrs: Vec<SocketAddr> = timeout(
-        timeout_duration,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| TransportError::Timeout)?
-    .map_err(|e| TransportError::Unavailable(sanitize_io_error("DNS lookup failed", &e)))?
-    .collect();
+    let addrs: Vec<SocketAddr> = timeout(timeout_duration, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(|e| TransportError::Unavailable(sanitize_io_error("DNS lookup failed", &e)))?
+        .collect();
 
     if addrs.is_empty() {
         return Err(TransportError::Unavailable(
@@ -462,15 +467,16 @@ async fn execute_pinned_https_inner(
     .await?;
 
     let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-    let uri: Uri = spec.path_and_query.parse().map_err(|_| {
-        TransportError::InvalidUsage("invalid HTTP request target URI".to_string())
-    })?;
+    let uri: Uri = spec
+        .path_and_query
+        .parse()
+        .map_err(|_| TransportError::InvalidUsage("invalid HTTP request target URI".to_string()))?;
 
     let authority_host = format_host_header(&spec.destination.host, spec.destination.port);
     let mut req_builder = Request::builder().method(spec.method.clone()).uri(uri);
-    let headers_mut = req_builder
-        .headers_mut()
-        .ok_or_else(|| TransportError::Unavailable("failed to construct HTTP headers".to_string()))?;
+    let headers_mut = req_builder.headers_mut().ok_or_else(|| {
+        TransportError::Unavailable("failed to construct HTTP headers".to_string())
+    })?;
 
     for (name, val) in &spec.headers {
         headers_mut.append(name.clone(), val.clone());
@@ -530,11 +536,8 @@ async fn execute_pinned_https_inner(
             tracing::debug!(status, "refusing to follow HTTPS redirect");
         }
         let err_raw = read_truncated_body(response.into_body(), MAX_HTTP_ERROR_BODY_BYTES).await;
-        let err_decoded = decompress_truncated_error_body(
-            &err_raw,
-            &content_encoding,
-            MAX_HTTP_ERROR_BODY_BYTES,
-        );
+        let err_decoded =
+            decompress_truncated_error_body(&err_raw, &content_encoding, MAX_HTTP_ERROR_BODY_BYTES);
         let text = String::from_utf8_lossy(&err_decoded);
         let scrubbed = keeper_core::scrub::scrub_error_text(
             &text,
@@ -651,7 +654,11 @@ async fn read_truncated_body(mut body: Incoming, max_bytes: usize) -> Vec<u8> {
     out
 }
 
-fn decompress_truncated_error_body(raw: &[u8], content_encoding: &str, max_bytes: usize) -> Vec<u8> {
+fn decompress_truncated_error_body(
+    raw: &[u8],
+    content_encoding: &str,
+    max_bytes: usize,
+) -> Vec<u8> {
     if raw.is_empty() {
         return Vec::new();
     }
@@ -844,17 +851,13 @@ pub fn validate_http_query(query: &BTreeMap<String, String>) -> Result<(), Trans
 /// Validates and parses an HTTP header name, rejecting reserved transport headers.
 pub fn parse_safe_header_name(name: &str) -> Result<HeaderName, TransportError> {
     let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\r', '\n', '\0'])
-        || is_reserved_header(trimmed)
-    {
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) || is_reserved_header(trimmed) {
         return Err(TransportError::InvalidUsage(format!(
             "header '{trimmed}' is invalid or reserved"
         )));
     }
-    HeaderName::from_bytes(trimmed.as_bytes()).map_err(|_| {
-        TransportError::InvalidUsage(format!("invalid HTTP header name '{trimmed}'"))
-    })
+    HeaderName::from_bytes(trimmed.as_bytes())
+        .map_err(|_| TransportError::InvalidUsage(format!("invalid HTTP header name '{trimmed}'")))
 }
 
 /// Validates an HTTP header value (rejecting CR, LF, NUL, and excessive length).

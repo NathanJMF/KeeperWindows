@@ -536,7 +536,9 @@ async fn perform_server_handshake(
     client.read_exact(&mut req_hdr).await?;
     if req_hdr[0] != SOCKS5_VERSION || req_hdr[2] != 0x00 {
         let _ = send_socks5_reply(client, 0x01).await;
-        return Err(SandboxError::Proxy("malformed SOCKS5 CONNECT header".into()));
+        return Err(SandboxError::Proxy(
+            "malformed SOCKS5 CONNECT header".into(),
+        ));
     }
     if req_hdr[1] != SOCKS5_CMD_CONNECT {
         let _ = send_socks5_reply(client, 0x07).await; // Command not supported
@@ -608,7 +610,18 @@ async fn perform_server_handshake(
 }
 
 async fn send_socks5_reply(client: &mut TcpStream, rep: u8) -> Result<()> {
-    let reply = [SOCKS5_VERSION, rep, 0x00, SOCKS5_ATYP_IPV4, 0, 0, 0, 0, 0, 0];
+    let reply = [
+        SOCKS5_VERSION,
+        rep,
+        0x00,
+        SOCKS5_ATYP_IPV4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
     client.write_all(&reply).await?;
     client.flush().await?;
     Ok(())
@@ -629,11 +642,7 @@ async fn forward_bidirectional(
     Ok(())
 }
 
-async fn copy_with_budget<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    shared: &RelayShared,
-) -> Result<()>
+async fn copy_with_budget<R, W>(reader: &mut R, writer: &mut W, shared: &RelayShared) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -641,7 +650,9 @@ where
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         if shared.bytes_remaining() == 0 {
-            return Err(SandboxError::Proxy("SOCKS5 16 MiB relay budget exhausted".into()));
+            return Err(SandboxError::Proxy(
+                "SOCKS5 16 MiB relay budget exhausted".into(),
+            ));
         }
         let n = reader.read(&mut buf).await?;
         if n == 0 {
@@ -650,13 +661,17 @@ where
         }
         let granted = shared.reserve_bytes(n);
         if granted == 0 {
-            return Err(SandboxError::Proxy("SOCKS5 16 MiB relay budget exhausted".into()));
+            return Err(SandboxError::Proxy(
+                "SOCKS5 16 MiB relay budget exhausted".into(),
+            ));
         }
         shared.transferred.store(true, Ordering::SeqCst);
         writer.write_all(&buf[..granted]).await?;
         writer.flush().await?;
         if granted < n {
-            return Err(SandboxError::Proxy("SOCKS5 16 MiB relay budget exhausted".into()));
+            return Err(SandboxError::Proxy(
+                "SOCKS5 16 MiB relay budget exhausted".into(),
+            ));
         }
     }
 }
@@ -673,7 +688,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if port == 0 || host.is_empty() || host.len() > 255 {
-        return Err(SandboxError::Proxy("invalid SOCKS5 target host or port".into()));
+        return Err(SandboxError::Proxy(
+            "invalid SOCKS5 target host or port".into(),
+        ));
     }
 
     if let Some(creds) = credentials {
@@ -830,9 +847,14 @@ mod tests {
         let relay = Socks5Relay::bind(cfg).await.unwrap();
 
         let mut client = TcpStream::connect(relay.listen_addr()).await.unwrap();
-        socks5_client_connect(&mut client, "API.Example.Test", echo_addr.port(), Some(&creds))
-            .await
-            .unwrap();
+        socks5_client_connect(
+            &mut client,
+            "API.Example.Test",
+            echo_addr.port(),
+            Some(&creds),
+        )
+        .await
+        .unwrap();
         client.write_all(b"keeper-socks5-ok").await.unwrap();
         let mut buf = [0u8; 16];
         client.read_exact(&mut buf).await.unwrap();
@@ -857,9 +879,11 @@ mod tests {
 
         // 1. Reject no-auth (0x00).
         let mut no_auth = TcpStream::connect(relay.listen_addr()).await.unwrap();
-        assert!(socks5_client_connect(&mut no_auth, "127.0.0.1", echo_addr.port(), None)
-            .await
-            .is_err());
+        assert!(
+            socks5_client_connect(&mut no_auth, "127.0.0.1", echo_addr.port(), None)
+                .await
+                .is_err()
+        );
 
         // 2. Reject wrong RFC 1929 password.
         let bad_creds = Socks5AuthCredentials {
@@ -867,19 +891,25 @@ mod tests {
             password: Zeroizing::new("wrong-token-value".to_owned()),
         };
         let mut wrong_pw = TcpStream::connect(relay.listen_addr()).await.unwrap();
-        assert!(
-            socks5_client_connect(&mut wrong_pw, "127.0.0.1", echo_addr.port(), Some(&bad_creds))
-                .await
-                .is_err()
-        );
+        assert!(socks5_client_connect(
+            &mut wrong_pw,
+            "127.0.0.1",
+            echo_addr.port(),
+            Some(&bad_creds)
+        )
+        .await
+        .is_err());
 
         // 3. Reject unapproved host (IPv4 / IPv6 / domain) and unapproved port.
         let mut bad_host = TcpStream::connect(relay.listen_addr()).await.unwrap();
-        assert!(
-            socks5_client_connect(&mut bad_host, "evil.example.com", echo_addr.port(), Some(&good_creds))
-                .await
-                .is_err()
-        );
+        assert!(socks5_client_connect(
+            &mut bad_host,
+            "evil.example.com",
+            echo_addr.port(),
+            Some(&good_creds)
+        )
+        .await
+        .is_err());
 
         let mut bad_ipv6 = TcpStream::connect(relay.listen_addr()).await.unwrap();
         assert!(socks5_client_connect(
@@ -1022,10 +1052,9 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 8];
-        let read_res =
-            tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
-                .await
-                .unwrap();
+        let read_res = tokio::time::timeout(Duration::from_millis(500), client.read(&mut buf))
+            .await
+            .unwrap();
         assert_eq!(read_res.unwrap(), 0);
 
         relay.shutdown().await;

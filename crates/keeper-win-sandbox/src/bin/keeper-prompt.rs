@@ -53,8 +53,8 @@ fn build_one_shot_prompt_server(
     #[cfg(not(windows))]
     {
         let uid = current_euid();
-        let owner_sid = std::env::var("KEEPER_OWNER_SID")
-            .unwrap_or_else(|_| "S-1-5-21-0-0-0-1000".to_owned());
+        let owner_sid =
+            std::env::var("KEEPER_OWNER_SID").unwrap_or_else(|_| "S-1-5-21-0-0-0-1000".to_owned());
         Ok(Box::new(
             keeper_win_sandbox::ipc::mock_pipe::UnixLocalTransportServer::bind(
                 endpoint, uid, owner_sid,
@@ -168,17 +168,12 @@ async fn run_cli() -> Result<i32> {
 
     if args.len() >= 6 && args[1] == "--launch-generic" {
         let declared = parse_declared_env_json(&args[4])?;
-        return run_launcher(
-            &args[2],
-            &args[5..],
-            true,
-            Some(args[3].clone()),
-            declared,
-        )
-        .await;
+        return run_launcher(&args[2], &args[5..], true, Some(args[3].clone()), declared).await;
     }
 
-    Err(SandboxError::Prompt("invalid keeper-prompt invocation".into()))
+    Err(SandboxError::Prompt(
+        "invalid keeper-prompt invocation".into(),
+    ))
 }
 
 fn read_socks_credentials_from_env() -> Result<Option<Socks5AuthCredentials>> {

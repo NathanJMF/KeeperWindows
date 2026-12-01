@@ -191,12 +191,13 @@ impl EditPolicy {
             ));
         }
 
-        let req: EditRequest = serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
-            PolicyError::protocol(
-                ErrorCode::InvalidRequest,
-                Some(format!("Invalid edit request payload: {err}")),
-            )
-        })?;
+        let req: EditRequest =
+            serde_json::from_value(serde_json::Value::Object(map)).map_err(|err| {
+                PolicyError::protocol(
+                    ErrorCode::InvalidRequest,
+                    Some(format!("Invalid edit request payload: {err}")),
+                )
+            })?;
         req.validate().map_err(|err| {
             PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
         })?;
@@ -313,9 +314,8 @@ impl EditPolicy {
     }
 
     fn row_to_response(row: &EditRequestRow) -> PolicyResult<EditResponse> {
-        let id = Uuid::parse_str(&row.id).map_err(|_| {
-            PolicyError::Activity(format!("corrupt edit_requests id: {}", row.id))
-        })?;
+        let id = Uuid::parse_str(&row.id)
+            .map_err(|_| PolicyError::Activity(format!("corrupt edit_requests id: {}", row.id)))?;
         let status = EditStatus::from_db(&row.status)?.wire_str().to_owned();
         Ok(EditResponse {
             id,
@@ -345,8 +345,8 @@ impl EditPolicy {
             }
             _ => None,
         };
-        let token_id = Uuid::parse_str(&row.token)
-            .map_err(|err| PolicyError::Activity(err.to_string()))?;
+        let token_id =
+            Uuid::parse_str(&row.token).map_err(|err| PolicyError::Activity(err.to_string()))?;
         let status = EditStatus::from_db(&row.status)?.wire_str().to_owned();
         Ok(EditRecord {
             token_id,
@@ -529,7 +529,9 @@ impl EditPolicy {
         ) -> PolicyResult<Option<String>>,
     {
         let (frame, digest) = Self::canonical_digest(&request)?;
-        let attr = context.unwrap_or_else(|| token.context.clone()).validated()?;
+        let attr = context
+            .unwrap_or_else(|| token.context.clone())
+            .validated()?;
         let attr_bytes = canonical_json_ascii(&serde_json::to_value(&attr).unwrap())?.into_bytes();
 
         if !Self::token_is_current(grants, token, now) {
@@ -688,9 +690,12 @@ impl EditPolicy {
         request_id: Uuid,
     ) -> PolicyResult<EditPreview> {
         let record = Self::pending_record(activity, token_id, request_id)?;
-        let reg = workspace.registry.get(record.request.vault).ok_or_else(|| {
-            PolicyError::Vault("This request refers to a vault that is unavailable.".to_owned())
-        })?;
+        let reg = workspace
+            .registry
+            .get(record.request.vault)
+            .ok_or_else(|| {
+                PolicyError::Vault("This request refers to a vault that is unavailable.".to_owned())
+            })?;
         let session = workspace.session(record.request.vault).ok_or_else(|| {
             PolicyError::Vault("Unlock the requested vault before reviewing this edit.".to_owned())
         })?;
@@ -708,9 +713,9 @@ impl EditPolicy {
         now: f64,
     ) -> PolicyResult<()> {
         let record = Self::pending_record(activity, token_id, request_id)?;
-        let token = grants.get(token_id).ok_or_else(|| {
-            PolicyError::Vault("The requesting token is unavailable.".to_owned())
-        })?;
+        let token = grants
+            .get(token_id)
+            .ok_or_else(|| PolicyError::Vault("The requesting token is unavailable.".to_owned()))?;
         if let Some(prev) = preview {
             if prev.record != record {
                 return Err(PolicyError::Vault(
@@ -933,11 +938,10 @@ impl EditPolicy {
                 "Resume agent access before approving this edit.".to_owned(),
             ));
         }
-        if automatic && (!Self::is_auto_approvable(workspace, &active_token, &record.request) || !live)
+        if automatic
+            && (!Self::is_auto_approvable(workspace, &active_token, &record.request) || !live)
         {
-            return Err(PolicyError::Vault(
-                "The edit requires review.".to_owned(),
-            ));
+            return Err(PolicyError::Vault("The edit requires review.".to_owned()));
         }
 
         let checked = match Self::preview(workspace, activity, record.token_id, record.request.id) {
@@ -1027,9 +1031,10 @@ impl EditPolicy {
         let mut preview = claim.checked;
         if preview.record.request.password_source == Some(PasswordSource::Owner) {
             if let Some(pw) = owner_password {
-                preview
-                    .values
-                    .insert("password".to_owned(), serde_json::Value::String(pw.to_owned()));
+                preview.values.insert(
+                    "password".to_owned(),
+                    serde_json::Value::String(pw.to_owned()),
+                );
             }
         }
         let token_str = uuid_text(claim.token.id);
@@ -1200,9 +1205,12 @@ impl EditPolicy {
             scope.push(format!("Password source {ps_str}"));
         }
         let scope_str = scope.join(" · ");
-        let vault_name = preview
-            .map(|p| p.vault_name.clone())
-            .or_else(|| workspace.registry.get(request.vault).map(|r| r.name.clone()));
+        let vault_name = preview.map(|p| p.vault_name.clone()).or_else(|| {
+            workspace
+                .registry
+                .get(request.vault)
+                .map(|r| r.name.clone())
+        });
 
         let mut folder = None;
         let mut title = None;
@@ -1314,7 +1322,10 @@ fn unique_group(groups: &[DiscoveryGroup], id: Uuid) -> PolicyResult<&DiscoveryG
     Ok(matches[0])
 }
 
-fn group_path(groups: &[DiscoveryGroup], mut id: Option<Uuid>) -> PolicyResult<(Vec<String>, BTreeSet<Uuid>)> {
+fn group_path(
+    groups: &[DiscoveryGroup],
+    mut id: Option<Uuid>,
+) -> PolicyResult<(Vec<String>, BTreeSet<Uuid>)> {
     let mut path = Vec::new();
     let mut visited = BTreeSet::new();
     while let Some(gid) = id {
@@ -1458,12 +1469,7 @@ fn build_preview(
         EditOperation::CreateEntry => {
             new = ["title", "username", "url", "notes"]
                 .into_iter()
-                .map(|f| {
-                    (
-                        f.to_owned(),
-                        req.fields.get(f).cloned().unwrap_or_default(),
-                    )
-                })
+                .map(|f| (f.to_owned(), req.fields.get(f).cloned().unwrap_or_default()))
                 .collect();
             change = "put_entry".to_owned();
             values.insert(

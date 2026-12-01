@@ -162,9 +162,7 @@ async fn ws_handshake_over_bridge(
     poll_fn(|cx| {
         *waker_slot.lock() = Some(cx.waker().clone());
         let res = match state.take().expect("handshake state") {
-            WsHandshakeState::Init(req, stream) => {
-                client_with_config(req, stream, Some(ws_config))
-            }
+            WsHandshakeState::Init(req, stream) => client_with_config(req, stream, Some(ws_config)),
             WsHandshakeState::Mid(mid) => mid.handshake(),
         };
         match res {
@@ -296,10 +294,18 @@ impl RfBClientSession {
     }
 
     async fn write_rfb(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        ws_send(&mut self.ws, &self.waker_slot, Message::Binary(bytes.to_vec().into())).await
+        ws_send(
+            &mut self.ws,
+            &self.waker_slot,
+            Message::Binary(bytes.to_vec().into()),
+        )
+        .await
     }
 
-    async fn send_framebuffer_update_request(&mut self, incremental: bool) -> Result<(), TransportError> {
+    async fn send_framebuffer_update_request(
+        &mut self,
+        incremental: bool,
+    ) -> Result<(), TransportError> {
         let mut msg = [0u8; 10];
         msg[0] = 3; // FramebufferUpdateRequest
         msg[1] = if incremental { 1 } else { 0 };
@@ -318,7 +324,12 @@ impl RfBClientSession {
         self.write_rfb(&msg).await
     }
 
-    async fn send_pointer_event(&mut self, button_mask: u8, x: u16, y: u16) -> Result<(), TransportError> {
+    async fn send_pointer_event(
+        &mut self,
+        button_mask: u8,
+        x: u16,
+        y: u16,
+    ) -> Result<(), TransportError> {
         let mut msg = [0u8; 6];
         msg[0] = 5; // PointerEvent
         msg[1] = button_mask;
@@ -341,12 +352,8 @@ impl RfBClientSession {
                     let y = u16::from_be_bytes([rect_hdr[2], rect_hdr[3]]);
                     let w = u16::from_be_bytes([rect_hdr[4], rect_hdr[5]]);
                     let h = u16::from_be_bytes([rect_hdr[6], rect_hdr[7]]);
-                    let encoding = i32::from_be_bytes([
-                        rect_hdr[8],
-                        rect_hdr[9],
-                        rect_hdr[10],
-                        rect_hdr[11],
-                    ]);
+                    let encoding =
+                        i32::from_be_bytes([rect_hdr[8], rect_hdr[9], rect_hdr[10], rect_hdr[11]]);
 
                     if encoding == RFB_ENCODING_RAW {
                         let byte_len = (w as usize)
@@ -496,9 +503,9 @@ pub fn encode_framebuffer_png(
             let mut writer = encoder.write_header().map_err(|e| {
                 TransportError::Unavailable(format!("PNG header encode error: {e}"))
             })?;
-            writer.write_image_data(&scaled_rgb).map_err(|e| {
-                TransportError::Unavailable(format!("PNG image encode error: {e}"))
-            })?;
+            writer
+                .write_image_data(&scaled_rgb)
+                .map_err(|e| TransportError::Unavailable(format!("PNG image encode error: {e}")))?;
         }
         if png_out.len() <= MAX_PNG_BYTES || scale == 8 {
             if png_out.len() > MAX_PNG_BYTES {
@@ -563,9 +570,8 @@ impl ConsolePool {
         request: &ConsoleOpenRequest,
         trust: &TlsTrustOptions,
     ) -> Result<ConsoleResponse, TransportError> {
-        let origin_dest = Destination::parse_https_origin(&request.origin).map_err(|e| {
-            TransportError::InvalidUsage(format!("invalid console origin: {e}"))
-        })?;
+        let origin_dest = Destination::parse_https_origin(&request.origin)
+            .map_err(|e| TransportError::InvalidUsage(format!("invalid console origin: {e}")))?;
         let origin = origin_dest.url();
 
         if let Some(mins) = request.reuse_minutes {
@@ -597,7 +603,10 @@ impl ConsolePool {
             if let Some((existing_id, sess_arc)) = matched_id {
                 let mut sess = sess_arc.lock().await;
                 sess.touch_reuse();
-                let expires_in = sess.expires_at.saturating_duration_since(Instant::now()).as_secs();
+                let expires_in = sess
+                    .expires_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
                 return Ok(ConsoleResponse {
                     console_id: existing_id.clone(),
                     width: sess.width,
@@ -630,15 +639,22 @@ impl ConsolePool {
             }
         }
 
-        let session = open_rfb_websocket_session(request, &origin_dest, reuse_window, trust).await?;
+        let session =
+            open_rfb_websocket_session(request, &origin_dest, reuse_window, trust).await?;
         let width = session.width;
         let height = session.height;
-        let expires_in = session.expires_at.saturating_duration_since(Instant::now()).as_secs();
+        let expires_in = session
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
         let console_id = request.console_id.clone();
 
         {
             let mut guard = self.sessions.lock().await;
-            guard.insert(console_id.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+            guard.insert(
+                console_id.clone(),
+                Arc::new(tokio::sync::Mutex::new(session)),
+            );
         }
 
         Ok(ConsoleResponse {
@@ -666,7 +682,9 @@ impl ConsolePool {
         let mut guard = self.sessions.lock().await;
         Self::sweep_expired_locked(&mut guard, now);
         guard.get(console_id).cloned().ok_or_else(|| {
-            TransportError::Unavailable(format!("console session '{console_id}' not found or expired"))
+            TransportError::Unavailable(format!(
+                "console session '{console_id}' not found or expired"
+            ))
         })
     }
 
@@ -687,7 +705,10 @@ impl ConsolePool {
         let changed = sess
             .last_viewed_hash
             .is_none_or(|prev| prev != sess.frame_hash);
-        let expires_in = sess.expires_at.saturating_duration_since(Instant::now()).as_secs();
+        let expires_in = sess
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
 
         if request.status_only || !request.image {
             sess.last_viewed_hash = Some(sess.frame_hash);
@@ -951,7 +972,12 @@ async fn open_rfb_websocket_session(
     let path_and_query = append_query_to_path(&desc.socket.path, &rendered_query)?;
 
     let rfb_password = match &desc.socket.password {
-        Some(tmpl) => Some(render_console_template(tmpl, &request.secret, &captured, false)?),
+        Some(tmpl) => Some(render_console_template(
+            tmpl,
+            &request.secret,
+            &captured,
+            false,
+        )?),
         None => None,
     };
 
@@ -1529,8 +1555,8 @@ async fn dispatch_rfb_input_event(
             let (mod_syms, base) = parse_console_key_combo(&key)?;
             if mod_syms.is_empty() {
                 let keysym = named_or_char_keysym(&base)?;
-                let needs_shift = base.len() == 1
-                    && base.chars().next().is_some_and(is_shifted_us_char);
+                let needs_shift =
+                    base.len() == 1 && base.chars().next().is_some_and(is_shifted_us_char);
                 if needs_shift {
                     session.send_key_event(true, 0xffe1).await?;
                 }
@@ -1614,9 +1640,8 @@ fn char_to_keysym(ch: char) -> Option<u32> {
 
 fn named_or_char_keysym(raw: &str) -> Result<u32, TransportError> {
     if let Some(hex_val) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        return u32::from_str_radix(hex_val, 16).map_err(|_| {
-            TransportError::InvalidUsage(format!("invalid hex keysym '{raw}'"))
-        });
+        return u32::from_str_radix(hex_val, 16)
+            .map_err(|_| TransportError::InvalidUsage(format!("invalid hex keysym '{raw}'")));
     }
     let mut chars = raw.chars();
     if let (Some(ch), None) = (chars.next(), chars.next()) {

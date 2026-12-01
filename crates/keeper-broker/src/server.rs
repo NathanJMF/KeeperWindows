@@ -2,28 +2,30 @@
 //! [`keeper_win_sandbox::ipc::LocalTransportServer`], implementing strict `version: 1` framing and
 //! the two-phase `{"upload":true}\n` binary upload handshake.
 
-use keeper_core::json_guard::{REQUEST_MAX_DEPTH, parse_strict_json_bytes, validate_json_value};
+use keeper_core::json_guard::{parse_strict_json_bytes, validate_json_value, REQUEST_MAX_DEPTH};
 use keeper_core::protocol::{
-    CONSOLE_OPERATIONS, CLIENT_TIMEOUT, ErrorCode, FrameError, GUEST_OPERATIONS, PROTOCOL_VERSION,
-    REQUEST_LIMIT, RESPONSE_LIMIT, SSH_OPERATIONS, UPLOAD_LIMIT, WORKFLOW_OPERATIONS,
-    encode_ndjson_frame,
+    encode_ndjson_frame, ErrorCode, FrameError, CLIENT_TIMEOUT, CONSOLE_OPERATIONS,
+    GUEST_OPERATIONS, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT, SSH_OPERATIONS,
+    UPLOAD_LIMIT, WORKFLOW_OPERATIONS,
 };
 use keeper_policy::{ActivityStore, ApprovalQueue, GrantStore, Workspace};
 use keeper_transports::contract::TransportBackend;
 use keeper_win_sandbox::ipc::{LocalConnection, LocalTransportServer, PeerIdentity};
-use serde_json::{Value, json};
-use std::sync::Arc;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
 use crate::console::ConsoleAccess;
-use crate::error::{BrokerError, BrokerResult, protocol_error_to_json};
+use crate::error::{protocol_error_to_json, BrokerError, BrokerResult};
 use crate::guest::GuestAccess;
 use crate::scoped::{BrokerRequestContext, CallerIdentity, CommandRunner, ScopedBroker};
 use crate::ssh::SshAccess;
-use crate::util::{opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_u64_field, sha256_hex};
+use crate::util::{
+    opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_u64_field, sha256_hex,
+};
 use crate::vault_provider::VaultSecretProvider;
 use crate::workflow::WorkflowAccess;
 
@@ -273,8 +275,11 @@ impl BrokerServer {
             let mut raw_line = Vec::new();
             let read_res = {
                 let mut limited = (&mut reader).take((REQUEST_LIMIT + 1) as u64);
-                tokio::time::timeout(self.config.io_timeout, limited.read_until(b'\n', &mut raw_line))
-                    .await
+                tokio::time::timeout(
+                    self.config.io_timeout,
+                    limited.read_until(b'\n', &mut raw_line),
+                )
+                .await
             };
 
             let bytes_read = match read_res {
@@ -302,7 +307,10 @@ impl BrokerServer {
 
             if !raw_line.ends_with(b"\n") {
                 let reply = protocol_error_to_json(
-                    &proto_err(ErrorCode::InvalidRequest, "Request frame must end with newline."),
+                    &proto_err(
+                        ErrorCode::InvalidRequest,
+                        "Request frame must end with newline.",
+                    ),
                     &[],
                 );
                 let _ = write_ndjson_reply(&mut write_half, &reply).await;
@@ -315,15 +323,17 @@ impl BrokerServer {
                 .strip_suffix(b"\r")
                 .unwrap_or_else(|| raw_line.strip_suffix(b"\n").unwrap_or(&raw_line));
 
-            let req_val = match parse_strict_json_bytes(trimmed, REQUEST_MAX_DEPTH)
-                .and_then(|v| {
-                    validate_json_value(&v, REQUEST_MAX_DEPTH)?;
-                    Ok(v)
-                }) {
+            let req_val = match parse_strict_json_bytes(trimmed, REQUEST_MAX_DEPTH).and_then(|v| {
+                validate_json_value(&v, REQUEST_MAX_DEPTH)?;
+                Ok(v)
+            }) {
                 Ok(v) if v.is_object() => v,
                 Ok(_) => {
                     let reply = protocol_error_to_json(
-                        &proto_err(ErrorCode::InvalidRequest, "Request frame must be a JSON object."),
+                        &proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Request frame must be a JSON object.",
+                        ),
                         &[],
                     );
                     let _ = write_ndjson_reply(&mut write_half, &reply).await;
@@ -351,7 +361,14 @@ impl BrokerServer {
                     if write_upload_prompt(&mut write_half).await.is_err() {
                         break;
                     }
-                    match read_exact_upload(&mut reader, size, &expected_sha, self.config.request_timeout).await {
+                    match read_exact_upload(
+                        &mut reader,
+                        size,
+                        &expected_sha,
+                        self.config.request_timeout,
+                    )
+                    .await
+                    {
                         Ok(bytes) => Some(bytes),
                         Err(err) => {
                             let proto = err.into_protocol_error(&[]);
@@ -400,15 +417,25 @@ impl BrokerServer {
         }
     }
 
-    fn preflight_before_upload(&self, req_val: &Value, caller: &CallerIdentity) -> BrokerResult<()> {
+    fn preflight_before_upload(
+        &self,
+        req_val: &Value,
+        caller: &CallerIdentity,
+    ) -> BrokerResult<()> {
         let obj = req_val
             .as_object()
             .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "Request must be an object."))?;
         let Some(ver) = obj.get("version").and_then(Value::as_u64) else {
-            return Err(proto_err(ErrorCode::InvalidRequest, "Protocol version must be integer 1.").into());
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "Protocol version must be integer 1.",
+            )
+            .into());
         };
         if ver != PROTOCOL_VERSION as u64 {
-            return Err(proto_err(ErrorCode::InvalidRequest, "Unsupported protocol version.").into());
+            return Err(
+                proto_err(ErrorCode::InvalidRequest, "Unsupported protocol version.").into(),
+            );
         }
         let op = req_nonempty_str(obj, "operation")?;
         if op != "use_password" && op != "ssh_upload" {
@@ -419,7 +446,10 @@ impl BrokerServer {
             .into());
         }
         let cred = opt_string_field(obj, "token")?.ok_or_else(|| {
-            proto_err(ErrorCode::TokenRequired, "A broker token is required for upload.")
+            proto_err(
+                ErrorCode::TokenRequired,
+                "A broker token is required for upload.",
+            )
         })?;
         let mut st = self.service.scoped().lock_state();
         if st.workspace.paused {
@@ -440,7 +470,11 @@ impl BrokerServer {
             keeper_policy::now_unix_secs(),
         )?;
         if !keeper_policy::GrantStore::is_active(Some(&record), keeper_policy::now_unix_secs()) {
-            return Err(proto_err(ErrorCode::Ineligible, "An active token is required for upload.").into());
+            return Err(proto_err(
+                ErrorCode::Ineligible,
+                "An active token is required for upload.",
+            )
+            .into());
         }
         Ok(())
     }

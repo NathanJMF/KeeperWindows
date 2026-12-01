@@ -237,7 +237,11 @@ impl<'a> Parser<'a> {
                                 out.push(ch);
                             }
                         }
-                        _ => return Err(SandboxError::Ipc("unsupported JSON escape sequence".into())),
+                        _ => {
+                            return Err(SandboxError::Ipc(
+                                "unsupported JSON escape sequence".into(),
+                            ))
+                        }
                     }
                 }
                 0x00..=0x1f => {
@@ -251,9 +255,8 @@ impl<'a> Parser<'a> {
                 _ => {
                     // Decode UTF-8 sequence starting at `self.pos - 1`.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..]).map_err(|_| {
-                        SandboxError::Ipc("invalid UTF-8 in JSON string".into())
-                    })?;
+                    let rest = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| SandboxError::Ipc("invalid UTF-8 in JSON string".into()))?;
                     let ch = rest
                         .chars()
                         .next()
@@ -317,16 +320,22 @@ impl<'a> Parser<'a> {
             }
         }
         if self.pos == start {
-            return Err(SandboxError::Ipc("expected unsigned integer in JSON".into()));
+            return Err(SandboxError::Ipc(
+                "expected unsigned integer in JSON".into(),
+            ));
         }
         // Reject floats (`1.0`, `1e5`) and leading zeros (`01`).
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-            return Err(SandboxError::Ipc("floating-point numbers are forbidden".into()));
+            return Err(SandboxError::Ipc(
+                "floating-point numbers are forbidden".into(),
+            ));
         }
         let digits = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| SandboxError::Ipc("invalid integer bytes".into()))?;
         if digits.len() > 1 && digits.starts_with('0') {
-            return Err(SandboxError::Ipc("leading zeros forbidden in JSON integer".into()));
+            return Err(SandboxError::Ipc(
+                "leading zeros forbidden in JSON integer".into(),
+            ));
         }
         digits
             .parse::<u64>()

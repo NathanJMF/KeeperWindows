@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{ErrorCode, UPLOAD_LIMIT};
 use keeper_win_sandbox::appcontainer::{
-    CommandSandboxMode, CommandSandboxSpec, LOCAL_SECRET_LIMIT, NetworkTransportSpec,
+    CommandSandboxMode, CommandSandboxSpec, NetworkTransportSpec, LOCAL_SECRET_LIMIT,
 };
-use keeper_win_sandbox::prompt::{PromptMatchPolicy, validate_prompt_secret};
+use keeper_win_sandbox::prompt::{validate_prompt_secret, PromptMatchPolicy};
+use uuid::Uuid;
 #[cfg(any(windows, test))]
 use zeroize::Zeroize;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::{BrokerError, BrokerResult};
@@ -114,7 +114,10 @@ impl std::fmt::Debug for SandboxLaunchPlan {
                 "input_bytes_len",
                 &self.input_bytes.as_ref().map(|b| b.len()),
             )
-            .field("environment_keys", &self.environment.keys().collect::<Vec<_>>())
+            .field(
+                "environment_keys",
+                &self.environment.keys().collect::<Vec<_>>(),
+            )
             .field("network", &self.network)
             .field("opaque", &self.opaque)
             .finish()
@@ -190,10 +193,23 @@ impl SandboxLaunchPlan {
                     ));
                 }
                 if let Some(ref req_origin) = request.origin {
-                    let parsed_req = Destination::parse_origin(req_origin, &[Scheme::Https, Scheme::Tcp])
-                        .map_err(|_| unavailable_sandbox_error("Invalid networked command origin.", &scrub_secrets))?;
-                    let parsed_spec = Destination::parse_origin(origin, &[Scheme::Https, Scheme::Tcp])
-                        .map_err(|_| unavailable_sandbox_error("Invalid networked sandbox origin.", &scrub_secrets))?;
+                    let parsed_req =
+                        Destination::parse_origin(req_origin, &[Scheme::Https, Scheme::Tcp])
+                            .map_err(|_| {
+                                unavailable_sandbox_error(
+                                    "Invalid networked command origin.",
+                                    &scrub_secrets,
+                                )
+                            })?;
+                    let parsed_spec =
+                        Destination::parse_origin(origin, &[Scheme::Https, Scheme::Tcp]).map_err(
+                            |_| {
+                                unavailable_sandbox_error(
+                                    "Invalid networked sandbox origin.",
+                                    &scrub_secrets,
+                                )
+                            },
+                        )?;
                     if parsed_req != parsed_spec {
                         return Err(unavailable_sandbox_error(
                             "Command origin did not match sandbox specification.",
@@ -209,7 +225,8 @@ impl SandboxLaunchPlan {
                         ));
                     }
                 }
-                if request.prompt_contains.is_some() && &request.prompt_contains != prompt_contains {
+                if request.prompt_contains.is_some() && &request.prompt_contains != prompt_contains
+                {
                     return Err(unavailable_sandbox_error(
                         "Prompt verification substring did not match sandbox specification.",
                         &scrub_secrets,
@@ -249,16 +266,15 @@ impl SandboxLaunchPlan {
                     )
                 })?;
 
-                let mut pipe_endpoint = format!(r"\\.\pipe\keeper-askpass-{}", uuid_str(Uuid::new_v4()));
+                let mut pipe_endpoint =
+                    format!(r"\\.\pipe\keeper-askpass-{}", uuid_str(Uuid::new_v4()));
                 if let NetworkTransportSpec::ProxyCommandNamedPipe {
                     pipe_endpoint: proxy_ep,
                 } = transport
                 {
                     if pipe_endpoint == *proxy_ep {
-                        pipe_endpoint = format!(
-                            r"\\.\pipe\keeper-askpass-{}",
-                            uuid_str(Uuid::new_v4())
-                        );
+                        pipe_endpoint =
+                            format!(r"\\.\pipe\keeper-askpass-{}", uuid_str(Uuid::new_v4()));
                     }
                 }
 
@@ -342,9 +358,7 @@ fn validate_override_env(
         if name.is_empty()
             || name.len() > 64
             || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return Err(unavailable_sandbox_error(
                 "Invalid command environment variable name.",
@@ -436,7 +450,8 @@ pub(crate) fn build_isolated_environment(
 /// block suitable for Win32 `CREATE_UNICODE_ENVIRONMENT`.
 #[cfg(any(windows, test))]
 pub(crate) fn encode_utf16_env_block(vars: &BTreeMap<String, String>) -> Zeroizing<Vec<u16>> {
-    let mut entries: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut entries: Vec<(&str, &str)> =
+        vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     entries.sort_by(|a, b| {
         a.0.to_ascii_uppercase()
             .cmp(&b.0.to_ascii_uppercase())
@@ -618,38 +633,36 @@ mod windows_exec {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use keeper_win_sandbox::SandboxError;
     use keeper_win_sandbox::appcontainer::windows_appcontainer::{
-        WinAppContainerProfile, WinJobObject, export_windows_root_cas_to_pem,
+        export_windows_root_cas_to_pem, WinAppContainerProfile, WinJobObject,
     };
     use keeper_win_sandbox::appcontainer::{
         AppContainerLoopbackExemption, IsolatedSandboxDir, NetworkTransportSpec,
     };
     use keeper_win_sandbox::ipc::windows_pipe::{WindowsNamedPipeClient, WindowsNamedPipeServer};
-    use keeper_win_sandbox::ipc::{LocalTransportServer, PipeServerConfig, build_pipe_sddl};
+    use keeper_win_sandbox::ipc::{build_pipe_sddl, LocalTransportServer, PipeServerConfig};
     use keeper_win_sandbox::paths::windows_paths::verify_trusted_executable;
-    use keeper_win_sandbox::paths::{LOCAL_SYSTEM_SID, current_user_sid};
+    use keeper_win_sandbox::paths::{current_user_sid, LOCAL_SYSTEM_SID};
     use keeper_win_sandbox::prompt::serve_one_shot_prompt;
-    use keeper_win_sandbox::socks5::{
-        Socks5Relay, Socks5RelayConfig, resolve_approved_addresses,
-    };
+    use keeper_win_sandbox::socks5::{resolve_approved_addresses, Socks5Relay, Socks5RelayConfig};
     use keeper_win_sandbox::wfp::windows_wfp::WindowsWfpManager;
     use keeper_win_sandbox::wfp::{
-        MAX_WFP_LIFETIME_SEC, MIN_WFP_LIFETIME_SEC, NetworkIsolationMode, WfpBackend,
-        WfpFilterPlan, WfpHelperClient, WfpHelperRequest, WfpPolicyCheck, validate_wfp_policy,
-        wfp_pipe_path,
+        validate_wfp_policy, wfp_pipe_path, NetworkIsolationMode, WfpBackend, WfpFilterPlan,
+        WfpHelperClient, WfpHelperRequest, WfpPolicyCheck, MAX_WFP_LIFETIME_SEC,
+        MIN_WFP_LIFETIME_SEC,
     };
+    use keeper_win_sandbox::SandboxError;
     use tokio::net::TcpStream;
     use tokio::sync::oneshot;
     use zeroize::Zeroizing;
 
     use super::{
-        SandboxLaunchPlan, SandboxNetworkPlan, StagedInputFile, build_isolated_environment,
-        encode_utf16_env_block, map_command_exit_outcome, unavailable_sandbox_error,
+        build_isolated_environment, encode_utf16_env_block, map_command_exit_outcome,
+        unavailable_sandbox_error, SandboxLaunchPlan, SandboxNetworkPlan, StagedInputFile,
     };
     use crate::error::BrokerResult;
     use crate::scoped::{CommandOutcome, CommandRequest};
@@ -779,7 +792,9 @@ mod windows_exec {
                 candidates.push(PathBuf::from(trimmed).join(r"Keeper\bin\keeper-prompt.exe"));
             }
         }
-        candidates.push(PathBuf::from(r"C:\ProgramData\Keeper\bin\keeper-prompt.exe"));
+        candidates.push(PathBuf::from(
+            r"C:\ProgramData\Keeper\bin\keeper-prompt.exe",
+        ));
         if let Ok(curr) = std::env::current_exe() {
             if let Some(dir) = curr.parent() {
                 candidates.push(dir.join("keeper-prompt.exe"));
@@ -826,8 +841,11 @@ mod windows_exec {
                 std::ptr::null_mut(),
             )
         };
-        WinHandleGuard::new(h)
-            .map_err(|_| format!("CreateFileW(\\\\.\\NUL) failed ({})", unsafe { GetLastError() }))
+        WinHandleGuard::new(h).map_err(|_| {
+            format!("CreateFileW(\\\\.\\NUL) failed ({})", unsafe {
+                GetLastError()
+            })
+        })
     }
 
     fn open_inheritable_read_file(path: &Path) -> Result<WinHandleGuard, String> {
@@ -1104,9 +1122,7 @@ mod windows_exec {
                     &job,
                 )
             }
-            .map_err(|e| {
-                unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets)
-            })?;
+            .map_err(|e| unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets))?;
 
             // Close parent copies of inheritable stdio handles so child sees EOF cleanly.
             drop(stdin_pipe_read);
@@ -1149,7 +1165,11 @@ mod windows_exec {
             } else {
                 let mut code = 1u32;
                 let ok = unsafe { GetExitCodeProcess(proc_raw, &mut code) };
-                if ok == 0 { None } else { Some(code) }
+                if ok == 0 {
+                    None
+                } else {
+                    Some(code)
+                }
             };
 
             // Terminate the job tree before dropping handles and joining the stdin writer so no
@@ -1252,7 +1272,9 @@ mod windows_exec {
                                 Ok(resp) => {
                                     let lease_id = resp
                                         .lease_id
-                                        .filter(|id| resp.ok && resp.filter_ids.len() == 4 && !id.is_empty())
+                                        .filter(|id| {
+                                            resp.ok && resp.filter_ids.len() == 4 && !id.is_empty()
+                                        })
                                         .ok_or_else(|| {
                                             unavailable_sandbox_error(
                                                 "WFP helper returned incomplete filter lease.",
@@ -1361,10 +1383,8 @@ mod windows_exec {
                         }
                     }
 
-                    let prompt_sddl =
-                        build_pipe_sddl(&prep.owner_sid, &prep.ac_sid).map_err(|e| {
-                            unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
-                        })?;
+                    let prompt_sddl = build_pipe_sddl(&prep.owner_sid, &prep.ac_sid)
+                        .map_err(|e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets))?;
                     let prompt_cfg = PipeServerConfig::new(
                         prompt.pipe_endpoint.clone(),
                         prompt_sddl,
@@ -1465,7 +1485,8 @@ mod windows_exec {
                 std::process::id(),
                 &lease.owner_sid,
             );
-            let _ = tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke)).await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke)).await;
         }
         drop(loopback_exemption);
         drop(wfp_direct_mgr);
@@ -1608,7 +1629,9 @@ mod tests {
                     PromptMatchPolicy::ContainsCaseInsensitive("Passphrase".to_owned())
                 );
                 assert_ne!(prompt.pipe_endpoint, proxy_ep);
-                assert!(prompt.pipe_endpoint.starts_with(r"\\.\pipe\keeper-askpass-"));
+                assert!(prompt
+                    .pipe_endpoint
+                    .starts_with(r"\\.\pipe\keeper-askpass-"));
                 assert_eq!(prompt.secret.as_slice(), b"ssh-passphrase-1");
             }
             SandboxNetworkPlan::Local => panic!("expected Networked plan"),
@@ -1736,17 +1759,32 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(env.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
-        assert_eq!(env.get("TEMP").map(String::as_str), Some(r"C:\Temp\keeper-sb-1"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            env.get("TEMP").map(String::as_str),
+            Some(r"C:\Temp\keeper-sb-1")
+        );
         assert_eq!(env.get("SAFE_VAR").map(String::as_str), Some("ok-value"));
         assert_eq!(
             env.get("SSH_ASKPASS").map(String::as_str),
             Some(r"C:\ProgramData\Keeper\bin\keeper-prompt.exe")
         );
-        assert_eq!(env.get("SSH_ASKPASS_REQUIRE").map(String::as_str), Some("force"));
+        assert_eq!(
+            env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("force")
+        );
         assert_eq!(env.get("DISPLAY").map(String::as_str), Some("keeper"));
-        assert_eq!(env.get("KEEPER_GENERIC_PROMPT").map(String::as_str), Some("1"));
-        assert_eq!(env.get("KEEPER_PROMPT_CONTAINS").map(String::as_str), Some("Token"));
+        assert_eq!(
+            env.get("KEEPER_GENERIC_PROMPT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("KEEPER_PROMPT_CONTAINS").map(String::as_str),
+            Some("Token")
+        );
         assert_eq!(
             env.get("HTTPS_PROXY").map(String::as_str),
             Some("socks5h://u:tok@127.0.0.1:49201")
@@ -1794,7 +1832,11 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+                let mode = std::fs::metadata(&staged_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
                 assert_eq!(mode, 0o600);
             }
             drop(staged);

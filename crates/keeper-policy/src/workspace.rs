@@ -448,7 +448,9 @@ impl WorkspaceRegistry {
     pub fn rename(&mut self, vault_id: Uuid, new_name: &str) -> PolicyResult<()> {
         validate_label(new_name, 160)?;
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
-            return Err(PolicyError::Vault("Vault registration not found.".to_owned()));
+            return Err(PolicyError::Vault(
+                "Vault registration not found.".to_owned(),
+            ));
         };
         reg.name = new_name.to_owned();
         self.save()
@@ -464,7 +466,9 @@ impl WorkspaceRegistry {
         new_fingerprint: &str,
     ) -> PolicyResult<bool> {
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
-            return Err(PolicyError::Vault("Vault registration not found.".to_owned()));
+            return Err(PolicyError::Vault(
+                "Vault registration not found.".to_owned(),
+            ));
         };
         let changed = reg.fingerprint.as_deref() != Some(new_fingerprint);
         if changed {
@@ -498,7 +502,9 @@ impl WorkspaceRegistry {
             return Ok(false);
         }
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
-            return Err(PolicyError::Vault("Vault registration not found.".to_owned()));
+            return Err(PolicyError::Vault(
+                "Vault registration not found.".to_owned(),
+            ));
         };
         for binding in &mut reg.bindings {
             if binding.action.entry == entry_id {
@@ -520,7 +526,9 @@ impl WorkspaceRegistry {
     ) -> PolicyResult<Uuid> {
         let action = action.validated()?;
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
-            return Err(PolicyError::Vault("Vault registration not found.".to_owned()));
+            return Err(PolicyError::Vault(
+                "Vault registration not found.".to_owned(),
+            ));
         };
         let old_idx = original_action_id.and_then(|orig| {
             reg.bindings
@@ -559,7 +567,9 @@ impl WorkspaceRegistry {
         action_id: &str,
     ) -> PolicyResult<bool> {
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
-            return Err(PolicyError::Vault("Vault registration not found.".to_owned()));
+            return Err(PolicyError::Vault(
+                "Vault registration not found.".to_owned(),
+            ));
         };
         let before = reg.bindings.len();
         reg.bindings
@@ -581,10 +591,14 @@ fn fsync_parent_dir(path: &Path) -> PolicyResult<()> {
     #[cfg(unix)]
     {
         let dir = std::fs::File::open(parent).map_err(|_| {
-            PolicyError::Settings("Could not save the new credential approval revision safely.".to_owned())
+            PolicyError::Settings(
+                "Could not save the new credential approval revision safely.".to_owned(),
+            )
         })?;
         dir.sync_all().map_err(|_| {
-            PolicyError::Settings("Could not save the new credential approval revision safely.".to_owned())
+            PolicyError::Settings(
+                "Could not save the new credential approval revision safely.".to_owned(),
+            )
         })?;
     }
     #[cfg(not(unix))]
@@ -644,11 +658,7 @@ impl Workspace {
     }
 
     /// Registers an active unlocked vault snapshot and updates `discovery.json`.
-    pub fn set_unlocked_session(
-        &mut self,
-        vault_id: Uuid,
-        mut snapshot: UnlockedVaultSnapshot,
-    ) {
+    pub fn set_unlocked_session(&mut self, vault_id: Uuid, mut snapshot: UnlockedVaultSnapshot) {
         snapshot.session_seq = self.next_session_seq;
         self.next_session_seq += 1;
         let d_entries = snapshot.discovery_entries();
@@ -750,10 +760,7 @@ impl Workspace {
     }
 
     /// Returns `true` when `operation` is enabled and its transport prerequisites are satisfied.
-    pub fn scoped_auto_approval_enabled(
-        &self,
-        operation: impl IntoScopedAutoApprovalKey,
-    ) -> bool {
+    pub fn scoped_auto_approval_enabled(&self, operation: impl IntoScopedAutoApprovalKey) -> bool {
         self.settings.scoped_auto_approval_enabled(operation)
     }
 
@@ -766,7 +773,8 @@ impl Workspace {
         let mut persisted = self.access_store.read()?;
         let had_enabled = persisted.set_token_auto_approval_acknowledged(acknowledged);
         self.access_store.write(&persisted)?;
-        self.settings.set_token_auto_approval_acknowledged(acknowledged);
+        self.settings
+            .set_token_auto_approval_acknowledged(acknowledged);
         if !acknowledged && had_enabled {
             self.generation += 1;
         }

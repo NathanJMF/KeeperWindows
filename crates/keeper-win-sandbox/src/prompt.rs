@@ -17,9 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use crate::appcontainer::{
-    PROMPT_SECRET_LIMIT, SANDBOX_READY_BANNER, SANDBOX_START_BYTE,
-};
+use crate::appcontainer::{PROMPT_SECRET_LIMIT, SANDBOX_READY_BANNER, SANDBOX_START_BYTE};
 use crate::ipc::{LocalTransportClient, LocalTransportServer};
 use crate::socks5::{socks5_client_connect, Socks5AuthCredentials};
 use crate::wire_json::{encode_string_map, parse_string_map};
@@ -239,7 +237,9 @@ pub enum ProxyStdioTarget {
 /// Validates `--proxy-stdio <host> <port>` arguments.
 pub fn validate_proxy_stdio_target(host: &str, port: u16) -> Result<()> {
     if port == 0 {
-        return Err(SandboxError::Proxy("proxy-stdio port must be 1..=65535".into()));
+        return Err(SandboxError::Proxy(
+            "proxy-stdio port must be 1..=65535".into(),
+        ));
     }
     if host.is_empty() || host.len() > 255 || !host.is_ascii() {
         return Err(SandboxError::Proxy("invalid proxy-stdio host".into()));
@@ -273,12 +273,12 @@ where
             relay_addr,
             credentials,
         } => {
-            let mut tcp = tokio::time::timeout(
-                Duration::from_secs(5),
-                TcpStream::connect(*relay_addr),
-            )
-            .await
-            .map_err(|_| SandboxError::Proxy("timed out connecting to SOCKS5 relay".into()))??;
+            let mut tcp =
+                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(*relay_addr))
+                    .await
+                    .map_err(|_| {
+                        SandboxError::Proxy("timed out connecting to SOCKS5 relay".into())
+                    })??;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 socks5_client_connect(&mut tcp, host, port, credentials.as_ref()),
@@ -294,10 +294,9 @@ where
             let client = local_client.ok_or_else(|| {
                 SandboxError::Proxy("local transport client required for Named Pipe relay".into())
             })?;
-            let mut stream =
-                tokio::time::timeout(Duration::from_secs(5), client.connect(endpoint))
-                    .await
-                    .map_err(|_| SandboxError::Proxy("timed out connecting to relay pipe".into()))??;
+            let mut stream = tokio::time::timeout(Duration::from_secs(5), client.connect(endpoint))
+                .await
+                .map_err(|_| SandboxError::Proxy("timed out connecting to relay pipe".into()))??;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 socks5_client_connect(&mut stream, host, port, credentials.as_ref()),
@@ -310,20 +309,15 @@ where
             let client = local_client.ok_or_else(|| {
                 SandboxError::Proxy("local transport client required for Named Pipe relay".into())
             })?;
-            let stream =
-                tokio::time::timeout(Duration::from_secs(5), client.connect(endpoint))
-                    .await
-                    .map_err(|_| SandboxError::Proxy("timed out connecting to relay pipe".into()))??;
+            let stream = tokio::time::timeout(Duration::from_secs(5), client.connect(endpoint))
+                .await
+                .map_err(|_| SandboxError::Proxy("timed out connecting to relay pipe".into()))??;
             bridge_stdio_stream(stdio_in, stdio_out, stream).await
         }
     }
 }
 
-async fn bridge_stdio_stream<R, W, S>(
-    mut stdio_in: R,
-    mut stdio_out: W,
-    mut relay: S,
-) -> Result<()>
+async fn bridge_stdio_stream<R, W, S>(mut stdio_in: R, mut stdio_out: W, mut relay: S) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -471,9 +465,11 @@ mod tests {
         let policy = PromptMatchPolicy::from_settings(true, Some("passphrase")).unwrap();
 
         // Mismatched prompt must fail closed WITHOUT consuming the one-shot pipe!
-        assert!(fetch_verified_askpass_secret("Enter username:", &policy, &client, &endpoint)
-            .await
-            .is_err());
+        assert!(
+            fetch_verified_askpass_secret("Enter username:", &policy, &client, &endpoint)
+                .await
+                .is_err()
+        );
 
         // Valid prompt consumes the one-shot secret and prints `<secret>\n`.
         let mut stdout_buf = Vec::new();
@@ -606,7 +602,9 @@ mod tests {
         in_w.write_all(&frame).await.unwrap();
         in_w.shutdown().await.unwrap();
 
-        let parsed = read_launch_secret_frame(&mut out_w, &mut in_r).await.unwrap();
+        let parsed = read_launch_secret_frame(&mut out_w, &mut in_r)
+            .await
+            .unwrap();
         assert_eq!(&*parsed, secret);
         let mut banner = [0u8; 13];
         out_r.read_exact(&mut banner).await.unwrap();

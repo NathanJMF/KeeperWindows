@@ -249,9 +249,8 @@ pub async fn provision_account(
         }
     }
 
-    let origin_dest = Destination::parse_https_origin(&request.origin).map_err(|e| {
-        TransportError::InvalidUsage(format!("invalid provision origin: {e}"))
-    })?;
+    let origin_dest = Destination::parse_https_origin(&request.origin)
+        .map_err(|e| TransportError::InvalidUsage(format!("invalid provision origin: {e}")))?;
 
     // Check descriptor validity and prevent field collision before delivering.
     let result_req_preview = HttpsResultRequest {
@@ -412,10 +411,10 @@ fn build_provision_body_override(
             json_map.insert(uname_field.clone(), Value::String(account.username.clone()));
         }
         let val = Value::Object(json_map);
-        let serialized = Zeroizing::new(
-            serde_json::to_string(&val)
-                .map_err(|e| TransportError::InvalidUsage(format!("JSON serialization error: {e}")))?,
-        );
+        let serialized =
+            Zeroizing::new(serde_json::to_string(&val).map_err(|e| {
+                TransportError::InvalidUsage(format!("JSON serialization error: {e}"))
+            })?);
         if serialized.len() > keeper_core::usage::HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }

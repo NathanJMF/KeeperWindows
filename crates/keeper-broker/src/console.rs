@@ -2,28 +2,28 @@
 //! `console_close`) backed by [`keeper_transports::contract::TransportBackend`] with bounded active
 //! slots, reuse permits, PNG size/signature validation, and automatic background session reaper.
 
-use keeper_core::contracts::{ConsoleInputEvent, ConsoleOpenDescriptor, validate_console_inputs};
+use keeper_core::contracts::{validate_console_inputs, ConsoleInputEvent, ConsoleOpenDescriptor};
 use keeper_core::origin::Destination;
-use keeper_core::protocol::{CONSOLE_SECONDS, ErrorCode, MAX_CONSOLE_REUSE_MINUTES};
+use keeper_core::protocol::{ErrorCode, CONSOLE_SECONDS, MAX_CONSOLE_REUSE_MINUTES};
 use keeper_core::usage::CredentialUse;
 use keeper_policy::{
-    Attribution, BeginActivity, FinishActivity, Grant, GrantStore, GuestAutoApprovalKey,
-    ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
+    now_unix_secs, Attribution, BeginActivity, FinishActivity, Grant, GrantStore,
+    GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{
     ConsoleCloseRequest, ConsoleInputRequest, ConsoleOpenRequest, ConsoleViewRequest,
     SecretMaterial,
 };
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::{BrokerResult, protocol_error_to_json};
-use crate::scoped::{BrokerRequestContext, CallerIdentity, ScopedBroker, resolve_target_vault};
+use crate::error::{protocol_error_to_json, BrokerResult};
+use crate::scoped::{resolve_target_vault, BrokerRequestContext, CallerIdentity, ScopedBroker};
 use crate::util::{
     encode_base64, opt_bool_field, opt_explicit_bool_field, opt_u64_field, opt_uuid_field,
     proto_err, reject_unknown_keys, req_uuid_field, uuid_str,
@@ -128,13 +128,10 @@ impl ConsoleAccess {
                 .filter_map(|(&cid, s)| {
                     let paused = st.workspace.paused;
                     let locked = st.workspace.session(s.vault_id).is_none();
-                    let grant_ok = st
-                        .grants
-                        .get(s.token_id)
-                        .is_some_and(|g| {
-                            GrantStore::is_active(Some(g), now_unix_secs())
-                                && g.generation == s.generation
-                        });
+                    let grant_ok = st.grants.get(s.token_id).is_some_and(|g| {
+                        GrantStore::is_active(Some(g), now_unix_secs())
+                            && g.generation == s.generation
+                    });
                     (paused || locked || !grant_ok).then_some(cid)
                 })
                 .collect();
@@ -202,9 +199,12 @@ impl ConsoleAccess {
                         "context",
                     ],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let explicit_vault = opt_uuid_field(env.obj, "vault")?;
                 let vault_id = {
                     let st = self.scoped.lock_state();
@@ -257,9 +257,12 @@ impl ConsoleAccess {
                         "context",
                     ],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let console_id = req_uuid_field(env.obj, "console")?;
                 let status_only = opt_bool_field(env.obj, "status_only", false)?;
                 let image = match opt_explicit_bool_field(env.obj, "image")? {
@@ -281,17 +284,29 @@ impl ConsoleAccess {
             "console_input" => {
                 reject_unknown_keys(
                     env.obj,
-                    &["version", "operation", "token", "console", "events", "context"],
+                    &[
+                        "version",
+                        "operation",
+                        "token",
+                        "console",
+                        "events",
+                        "context",
+                    ],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let console_id = req_uuid_field(env.obj, "console")?;
-                let raw_events = env
-                    .obj
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "events must be a JSON array."))?;
+                let raw_events =
+                    env.obj
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            proto_err(ErrorCode::InvalidRequest, "events must be a JSON array.")
+                        })?;
                 let parsed_events: Vec<ConsoleInputEvent> =
                     serde_json::from_value(Value::Array(raw_events.clone())).map_err(|e| {
                         proto_err(
@@ -313,9 +328,12 @@ impl ConsoleAccess {
                     env.obj,
                     &["version", "operation", "token", "console", "context"],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, false)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    false,
+                )?;
                 let console_id = req_uuid_field(env.obj, "console")?;
                 self.close_console(&grant, &ctx.caller, console_id).await
             }
@@ -434,11 +452,9 @@ impl ConsoleAccess {
                     fp,
                 );
                 if changed {
-                    return Err(proto_err(
-                        ErrorCode::Revoked,
-                        "Approved TLS certificate changed.",
-                    )
-                    .into());
+                    return Err(
+                        proto_err(ErrorCode::Revoked, "Approved TLS certificate changed.").into(),
+                    );
                 }
                 pins_vec = pins
                     .iter()
@@ -632,7 +648,8 @@ impl ConsoleAccess {
             .scoped
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
-        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
+        self.scoped
+            .check_params_against_secrets(raw_req, secrets_out)?;
 
         let console_uuid = Uuid::new_v4();
         let console_uuid_str = uuid_str(console_uuid);
@@ -707,7 +724,10 @@ impl ConsoleAccess {
 
         let mut map = Map::new();
         map.insert("console".to_owned(), Value::String(console_uuid_str));
-        map.insert("expires_in".to_owned(), Value::Number(CONSOLE_SECONDS.into()));
+        map.insert(
+            "expires_in".to_owned(),
+            Value::Number(CONSOLE_SECONDS.into()),
+        );
         if reuse_minutes.is_some() {
             map.insert(
                 "reuse_expires_in".to_owned(),

@@ -47,7 +47,9 @@ pub fn credential_target_name(item_id: &str) -> Result<String> {
 /// Formats the DPAPI optional entropy string (`keeper-vault-v1:<item_id>`).
 pub fn dpapi_entropy_bytes(item_id: &str) -> Result<Zeroizing<Vec<u8>>> {
     let id = validate_item_id(item_id)?;
-    Ok(Zeroizing::new(format!("{DPAPI_ENTROPY_PREFIX}{id}").into_bytes()))
+    Ok(Zeroizing::new(
+        format!("{DPAPI_ENTROPY_PREFIX}{id}").into_bytes(),
+    ))
 }
 
 /// Cross-platform keyring trait matching Linux `SystemKeyring` (`keyring.py`).
@@ -331,9 +333,7 @@ pub mod windows_keyring {
             let raw_slice = if plain_blob.cbData == 0 || plain_blob.pbData.is_null() {
                 &[]
             } else {
-                unsafe {
-                    std::slice::from_raw_parts(plain_blob.pbData, plain_blob.cbData as usize)
-                }
+                unsafe { std::slice::from_raw_parts(plain_blob.pbData, plain_blob.cbData as usize) }
             };
             let raw_copy = Zeroizing::new(raw_slice.to_vec());
             let decoded = std::str::from_utf8(&raw_copy).map_err(|_| {
@@ -401,7 +401,10 @@ pub mod windows_keyring {
                     Ok(()) => removed += 1,
                     Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => {}
                     Err(err) => {
-                        tracing::warn!(error_code = err.code().0, "CredDeleteW failed during remove_all");
+                        tracing::warn!(
+                            error_code = err.code().0,
+                            "CredDeleteW failed during remove_all"
+                        );
                         return Err(SandboxError::Keyring("Keyring cleanup is pending.".into()));
                     }
                 }
@@ -427,7 +430,10 @@ mod tests {
         );
 
         for bad in ["", "*", "a*", "a/b", r"a\b", "id with space", "bad\0id"] {
-            assert!(validate_item_id(bad).is_err(), "expected failure for {bad:?}");
+            assert!(
+                validate_item_id(bad).is_err(),
+                "expected failure for {bad:?}"
+            );
         }
     }
 

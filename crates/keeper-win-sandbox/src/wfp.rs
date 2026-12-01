@@ -182,11 +182,7 @@ impl WfpHelperRequest {
     }
 
     /// Validates all request bounds AND verifies `verified_peer` against `expected_owner_sid`.
-    pub fn validate(
-        &self,
-        verified_peer: &PeerIdentity,
-        expected_owner_sid: &str,
-    ) -> Result<()> {
+    pub fn validate(&self, verified_peer: &PeerIdentity, expected_owner_sid: &str) -> Result<()> {
         validate_windows_sid(expected_owner_sid)?;
         if !is_sid_allowed(&verified_peer.sid, &[expected_owner_sid.to_owned()])? {
             return Err(SandboxError::UnauthorizedClient {
@@ -270,7 +266,9 @@ impl WfpHelperRequest {
                     | "caller_sid"
                     | "revoke_lease_id"
             ) {
-                return Err(SandboxError::Wfp(format!("unexpected WFP request key: {key}")));
+                return Err(SandboxError::Wfp(format!(
+                    "unexpected WFP request key: {key}"
+                )));
             }
         }
 
@@ -396,7 +394,9 @@ impl WfpHelperResponse {
                 key.as_str(),
                 "ok" | "lease_id" | "filter_ids" | "lifetime_sec" | "error"
             ) {
-                return Err(SandboxError::Wfp(format!("unexpected WFP response key: {key}")));
+                return Err(SandboxError::Wfp(format!(
+                    "unexpected WFP response key: {key}"
+                )));
             }
         }
 
@@ -652,7 +652,9 @@ where
         .await
         .map_err(|_| SandboxError::Wfp("timed out reading WFP request".into()))??;
     if n == 0 {
-        return Err(SandboxError::Wfp("unexpected EOF reading WFP request".into()));
+        return Err(SandboxError::Wfp(
+            "unexpected EOF reading WFP request".into(),
+        ));
     }
     if line.len() > MAX_WFP_WIRE_BYTES {
         return Err(SandboxError::Wfp("WFP request exceeds wire limit".into()));
@@ -673,15 +675,15 @@ pub mod windows_wfp {
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0,
-        FwpmSubLayerAdd0, FWPM_ACTION0, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-        FWPM_FILTER_FLAG_NONE, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-        FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-        FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL,
-        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWP_ACTION_BLOCK,
-        FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL,
-        FWP_SID, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-        FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmSubLayerAdd0,
+        FWPM_ACTION0, FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL,
+        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+        FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_NONE,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0,
+        FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
+        FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID, FWP_UINT16,
+        FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+        FWP_VALUE0, FWP_VALUE0_0,
     };
     use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows::Win32::Security::{PSID, SID};

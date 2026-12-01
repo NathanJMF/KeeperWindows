@@ -144,8 +144,7 @@ fn validate_windows_components(path: &str) -> Result<String> {
         ));
     }
     let bytes = stripped.as_bytes();
-    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
-    {
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err(SandboxError::InvalidPath(
             "path must be an absolute Windows drive path (e.g. C:\\...)".into(),
         ));
@@ -452,9 +451,7 @@ pub mod windows_paths {
         FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS,
     };
-    use windows::Win32::System::SystemServices::{
-        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
-    };
+    use windows::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{
@@ -560,7 +557,9 @@ pub mod windows_paths {
                 &mut needed,
             )
         }
-        .map_err(|e| SandboxError::UntrustedExecutable(format!("GetTokenInformation failed: {e}")))?;
+        .map_err(|e| {
+            SandboxError::UntrustedExecutable(format!("GetTokenInformation failed: {e}"))
+        })?;
 
         let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
         sid_to_string(token_user.User.Sid)
@@ -714,7 +713,9 @@ pub mod windows_paths {
 
             if ace_type == ACCESS_ALLOWED_ACE_TYPE {
                 if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
-                    return Err(SandboxError::UntrustedExecutable("truncated ALLOW ACE".into()));
+                    return Err(SandboxError::UntrustedExecutable(
+                        "truncated ALLOW ACE".into(),
+                    ));
                 }
                 let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
                 let psid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut c_void);
@@ -737,7 +738,9 @@ pub mod windows_paths {
                 });
             } else if ace_type == ACCESS_DENIED_ACE_TYPE {
                 if (header.AceSize as usize) < std::mem::size_of::<ACCESS_DENIED_ACE>() {
-                    return Err(SandboxError::UntrustedExecutable("truncated DENY ACE".into()));
+                    return Err(SandboxError::UntrustedExecutable(
+                        "truncated DENY ACE".into(),
+                    ));
                 }
                 let ace = unsafe { &*(ace_ptr as *const ACCESS_DENIED_ACE) };
                 let psid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut c_void);
@@ -1042,9 +1045,12 @@ mod tests {
 
         assert!(verify_dacl_aces(TRUSTED_INSTALLER_SID, Some(&valid_dacl), Some(USER_SID)).is_ok());
         assert!(verify_dacl_aces(LOCAL_SYSTEM_SID, Some(&valid_dacl), Some(USER_SID)).is_ok());
-        assert!(
-            verify_dacl_aces(BUILTIN_ADMINISTRATORS_SID, Some(&valid_dacl), Some(USER_SID)).is_ok()
-        );
+        assert!(verify_dacl_aces(
+            BUILTIN_ADMINISTRATORS_SID,
+            Some(&valid_dacl),
+            Some(USER_SID)
+        )
+        .is_ok());
 
         // Untrusted owner (e.g. interactive user) must be rejected.
         assert!(verify_dacl_aces(USER_SID, Some(&valid_dacl), Some(USER_SID)).is_err());
@@ -1062,7 +1068,9 @@ mod tests {
             sid: USERS_GROUP_SID.to_owned(),
             inherit_only: false,
         });
-        assert!(verify_dacl_aces(LOCAL_SYSTEM_SID, Some(&with_user_write), Some(USER_SID)).is_err());
+        assert!(
+            verify_dacl_aces(LOCAL_SYSTEM_SID, Some(&with_user_write), Some(USER_SID)).is_err()
+        );
 
         let mut with_everyone_write_dac = valid_dacl.clone();
         with_everyone_write_dac.push(ParsedAce {
@@ -1072,10 +1080,12 @@ mod tests {
             sid: EVERYONE_SID.to_owned(),
             inherit_only: false,
         });
-        assert!(
-            verify_dacl_aces(LOCAL_SYSTEM_SID, Some(&with_everyone_write_dac), Some(USER_SID))
-                .is_err()
-        );
+        assert!(verify_dacl_aces(
+            LOCAL_SYSTEM_SID,
+            Some(&with_everyone_write_dac),
+            Some(USER_SID)
+        )
+        .is_err());
 
         // Unknown ACE type fails closed.
         let mut with_unknown_ace = valid_dacl;

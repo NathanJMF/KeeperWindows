@@ -17,20 +17,20 @@ pub use keeper_policy;
 pub use keeper_transports;
 pub use keeper_vault;
 
-pub use console::{ConsoleAccess, MAX_CONSOLE_PNG_BYTES, MAX_CONSOLES, MAX_REUSABLE_CONSOLES};
-pub use error::{BrokerError, BrokerResult, protocol_error_to_json};
-pub use guest::{GUEST_JOB_SECONDS, GuestAccess, MAX_GUEST_JOBS, MAX_JOBS_PER_TOKEN};
+pub use console::{ConsoleAccess, MAX_CONSOLES, MAX_CONSOLE_PNG_BYTES, MAX_REUSABLE_CONSOLES};
+pub use error::{protocol_error_to_json, BrokerError, BrokerResult};
+pub use guest::{GuestAccess, GUEST_JOB_SECONDS, MAX_GUEST_JOBS, MAX_JOBS_PER_TOKEN};
 pub use scoped::{
-    BROKER_RATE_LIMIT, BrokerRequestContext, BrokerState, COMMAND_SEMAPHORE_LIMIT, CallerIdentity,
-    CommandOutcome, CommandRequest, CommandRunner, RATE_LIMIT_WINDOW_SECS, SandboxCommandRunner,
-    ScopedBroker, TOKEN_RATE_LIMIT, access_details, convert_owner_snapshot,
+    access_details, convert_owner_snapshot, BrokerRequestContext, BrokerState, CallerIdentity,
+    CommandOutcome, CommandRequest, CommandRunner, SandboxCommandRunner, ScopedBroker,
+    BROKER_RATE_LIMIT, COMMAND_SEMAPHORE_LIMIT, RATE_LIMIT_WINDOW_SECS, TOKEN_RATE_LIMIT,
 };
 pub use server::{BrokerServer, BrokerServerConfig, BrokerService, PeerCallerMapping};
-pub use ssh::{MAX_SSH_DOWNLOAD_BYTES, MAX_SSH_PERMITS, SshAccess};
+pub use ssh::{SshAccess, MAX_SSH_DOWNLOAD_BYTES, MAX_SSH_PERMITS};
 pub use vault_provider::{
     InProcessKdbxProvider, VaultEntryView, VaultSecretProvider, VaultWorkerProvider,
 };
-pub use workflow::{DEFAULT_WORKFLOW_MINUTES, MAX_WORKFLOWS, WorkflowAccess};
+pub use workflow::{WorkflowAccess, DEFAULT_WORKFLOW_MINUTES, MAX_WORKFLOWS};
 
 /// Crate identifier for broker diagnostics.
 pub const BROKER_CRATE_NAME: &str = "keeper-broker";
@@ -48,7 +48,13 @@ mod tests {
 
     #[test]
     fn base64_roundtrip_and_strict_validation() {
-        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"hello keeper-broker!\x00\xff"] {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello keeper-broker!\x00\xff",
+        ] {
             let enc = encode_base64(sample);
             let dec = decode_base64(&enc).expect("valid base64");
             assert_eq!(dec, sample);
@@ -69,7 +75,10 @@ mod tests {
         let proto = err.into_protocol_error(&[secret]);
         assert_eq!(proto.error, ErrorCode::Unavailable);
         let detail = proto.detail.as_deref().unwrap_or("");
-        assert!(!detail.contains(secret), "secret leaked in detail: {detail}");
+        assert!(
+            !detail.contains(secret),
+            "secret leaked in detail: {detail}"
+        );
 
         let mismatch = BrokerError::Transport(TransportError::HostKeyMismatch {
             origin: "ssh://host.example:22".to_owned(),
@@ -122,6 +131,9 @@ mod tests {
 
         rl.advance_by(Duration::from_secs(61));
         assert!(rl.check_and_record(CallerTier::Unapproved, "u1").is_ok());
-        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }

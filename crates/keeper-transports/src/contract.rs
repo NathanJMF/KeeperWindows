@@ -32,10 +32,7 @@ impl fmt::Debug for SecretMaterial {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("url", &self.url)
-            .field(
-                "totp_code",
-                &self.totp_code.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
             .field(
                 "custom_attributes",
                 &self
@@ -98,10 +95,7 @@ pub enum TransportError {
 
     /// Upstream HTTPS endpoint returned an error HTTP status code.
     #[error("upstream HTTP request failed with status {status}")]
-    HttpStatus {
-        status: u16,
-        body: Option<String>,
-    },
+    HttpStatus { status: u16, body: Option<String> },
 
     /// Transport unavailable or failed to complete.
     #[error("transport unavailable: {0}")]
@@ -451,7 +445,10 @@ impl TransportBackend for NoopTransportBackend {
         ))
     }
 
-    async fn ssh_exec(&self, _request: SshExecRequest) -> Result<SshResultResponse, TransportError> {
+    async fn ssh_exec(
+        &self,
+        _request: SshExecRequest,
+    ) -> Result<SshResultResponse, TransportError> {
         Err(TransportError::Unavailable(
             "SSH transport backend is not configured".to_string(),
         ))

@@ -49,7 +49,9 @@ pub fn parse_ssh_fingerprint_bytes(raw: &str) -> Result<[u8; 32], TransportError
             TransportError::InvalidUsage("invalid OpenSSH SHA256 host-key fingerprint".to_string())
         })?;
         return decoded.try_into().map_err(|_| {
-            TransportError::InvalidUsage("SSH SHA256 fingerprint must decode to 32 bytes".to_string())
+            TransportError::InvalidUsage(
+                "SSH SHA256 fingerprint must decode to 32 bytes".to_string(),
+            )
         });
     }
 
@@ -84,7 +86,11 @@ pub fn server_key_sha256(key: &PublicKey) -> Result<([u8; 32], String), Transpor
     Ok((digest, hex_fp))
 }
 
-fn normalize_ssh_origin(origin: &str, host: &str, port: u16) -> Result<(String, String, u16), TransportError> {
+fn normalize_ssh_origin(
+    origin: &str,
+    host: &str,
+    port: u16,
+) -> Result<(String, String, u16), TransportError> {
     if port == 0 {
         return Err(TransportError::InvalidUsage(
             "SSH target port must be 1..=65535".to_string(),
@@ -210,27 +216,28 @@ async fn connect_and_authenticate(
         ..Default::default()
     });
 
-    let mut session = match timeout(timeout_dur, client::connect(config, (host, port), handler)).await {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(err)) => {
-            if pin_mismatch.load(Ordering::SeqCst) {
-                return Err(TransportError::HostKeyMismatch {
-                    origin: origin.to_string(),
-                });
+    let mut session =
+        match timeout(timeout_dur, client::connect(config, (host, port), handler)).await {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(err)) => {
+                if pin_mismatch.load(Ordering::SeqCst) {
+                    return Err(TransportError::HostKeyMismatch {
+                        origin: origin.to_string(),
+                    });
+                }
+                if pin_required.load(Ordering::SeqCst) {
+                    let fp = presented_hex.lock().clone().unwrap_or_default();
+                    return Err(TransportError::HostKeyPinRequired {
+                        origin: origin.to_string(),
+                        fingerprint: fp,
+                    });
+                }
+                return Err(TransportError::Unavailable(format!(
+                    "SSH connection failed: {err}"
+                )));
             }
-            if pin_required.load(Ordering::SeqCst) {
-                let fp = presented_hex.lock().clone().unwrap_or_default();
-                return Err(TransportError::HostKeyPinRequired {
-                    origin: origin.to_string(),
-                    fingerprint: fp,
-                });
-            }
-            return Err(TransportError::Unavailable(format!(
-                "SSH connection failed: {err}"
-            )));
-        }
-        Err(_) => return Err(TransportError::Timeout),
-    };
+            Err(_) => return Err(TransportError::Timeout),
+        };
 
     let host_fp = presented_hex
         .lock()
@@ -364,8 +371,10 @@ pub async fn ssh_exec(request: &SshExecRequest) -> Result<SshResultResponse, Tra
 
     let raw_secrets = ssh_raw_secrets(&request.secret, sudo_secret.as_ref());
     let secret_refs: Vec<&str> = raw_secrets.iter().map(String::as_str).collect();
-    let (stdout, out_trunc) = scrub_multiline_output(&raw_stdout, &secret_refs, MAX_SSH_OUTPUT_BYTES);
-    let (stderr, err_trunc) = scrub_multiline_output(&raw_stderr, &secret_refs, MAX_SSH_OUTPUT_BYTES);
+    let (stdout, out_trunc) =
+        scrub_multiline_output(&raw_stdout, &secret_refs, MAX_SSH_OUTPUT_BYTES);
+    let (stderr, err_trunc) =
+        scrub_multiline_output(&raw_stderr, &secret_refs, MAX_SSH_OUTPUT_BYTES);
 
     Ok(SshResultResponse {
         exit_code,
@@ -441,9 +450,9 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
                         permissions: Some(mode & 0o7777),
                         ..Default::default()
                     };
-                    sftp.set_metadata(&target_path, attrs)
-                        .await
-                        .map_err(|e| TransportError::Unavailable(format!("SFTP chmod failed: {e}")))?;
+                    sftp.set_metadata(&target_path, attrs).await.map_err(|e| {
+                        TransportError::Unavailable(format!("SFTP chmod failed: {e}"))
+                    })?;
                 }
             }
             Ok(())
@@ -461,7 +470,11 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
         if request.use_sudo {
             let token = generate_sudo_prompt_token();
             let mode_cmd = match request.mode {
-                Some(m) => format!(" && chmod {:04o} {}", m & 0o7777, shell_quote(&request.remote_path)),
+                Some(m) => format!(
+                    " && chmod {:04o} {}",
+                    m & 0o7777,
+                    shell_quote(&request.remote_path)
+                ),
                 None => String::new(),
             };
             let move_cmd = format!(
@@ -474,13 +487,9 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
                     mode_cmd
                 ))
             );
-            let res = run_ssh_command_channel(
-                &session,
-                &move_cmd,
-                Some(&token),
-                sudo_secret.as_ref(),
-            )
-            .await;
+            let res =
+                run_ssh_command_channel(&session, &move_cmd, Some(&token), sudo_secret.as_ref())
+                    .await;
             match res {
                 Ok((code, stdout_raw, stderr_raw, channel_truncated)) => {
                     let _ = sftp.close().await;
@@ -530,7 +539,9 @@ pub async fn ssh_upload(request: &SshUploadRequest) -> Result<SshResultResponse,
 }
 
 /// Downloads raw bytes over SFTP (or `sudo cat` when `use_sudo` is `true`), capped at `max_bytes`.
-pub async fn ssh_download(request: &SshDownloadRequest) -> Result<SshResultResponse, TransportError> {
+pub async fn ssh_download(
+    request: &SshDownloadRequest,
+) -> Result<SshResultResponse, TransportError> {
     let (origin, host, port) = normalize_ssh_origin(&request.origin, &request.host, request.port)?;
     validate_remote_path(&request.remote_path)?;
     let sudo_secret = if request.use_sudo {
@@ -788,10 +799,7 @@ fn validate_ssh_command(cmd: &str) -> Result<(), TransportError> {
 }
 
 fn validate_remote_path(path: &str) -> Result<(), TransportError> {
-    if path.is_empty()
-        || path.len() > MAX_REMOTE_PATH_BYTES
-        || path.contains(['\r', '\n', '\0'])
-    {
+    if path.is_empty() || path.len() > MAX_REMOTE_PATH_BYTES || path.contains(['\r', '\n', '\0']) {
         return Err(TransportError::InvalidUsage(
             "invalid remote SSH/SFTP file path".to_string(),
         ));

@@ -155,10 +155,7 @@ where
     let printable = strip_ansi_and_control(text);
     let redacted = redact_variants(printable, forbidden);
 
-    let collapsed = redacted
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return String::new();
     }
@@ -278,7 +275,8 @@ mod tests {
     }
 
     #[test]
-    fn scrub_multiline_output_preserves_formatting_unicode_redacts_and_truncates_on_utf8_boundary() {
+    fn scrub_multiline_output_preserves_formatting_unicode_redacts_and_truncates_on_utf8_boundary()
+    {
         let secret = "SuperS3cret!";
         let b64 = B64_STANDARD.encode(secret.as_bytes());
         let raw = format!(

@@ -181,11 +181,9 @@ async fn write_http1_response(
 }
 
 fn self_signed_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
-    let ck = rcgen::generate_simple_self_signed(vec![
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-    ])
-    .unwrap();
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .unwrap();
     let cert_der = CertificateDer::from(ck.cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()));
     let fp = cert_sha256_hex(&cert_der);
@@ -198,33 +196,29 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
     let redirect_target_hits = Arc::new(AtomicUsize::new(0));
     let target_hits_srv = Arc::clone(&redirect_target_hits);
 
-    let (port, _srv) = spawn_tls_http_server(
-        vec![leaf_cert],
-        leaf_key,
-        move |req| {
-            let target_hits_srv = Arc::clone(&target_hits_srv);
-            async move {
-                match req.uri().path() {
-                    "/redir" => Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header("Location", "/secret-target")
-                        .body(Full::new(Bytes::from_static(b"redirecting")))
-                        .unwrap(),
-                    "/secret-target" => {
-                        target_hits_srv.fetch_add(1, Ordering::SeqCst);
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .body(Full::new(Bytes::from_static(b"should not hit")))
-                            .unwrap()
-                    }
-                    _ => Response::builder()
+    let (port, _srv) = spawn_tls_http_server(vec![leaf_cert], leaf_key, move |req| {
+        let target_hits_srv = Arc::clone(&target_hits_srv);
+        async move {
+            match req.uri().path() {
+                "/redir" => Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header("Location", "/secret-target")
+                    .body(Full::new(Bytes::from_static(b"redirecting")))
+                    .unwrap(),
+                "/secret-target" => {
+                    target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
                         .status(StatusCode::OK)
-                        .body(Full::new(Bytes::from_static(b"ok")))
-                        .unwrap(),
+                        .body(Full::new(Bytes::from_static(b"should not hit")))
+                        .unwrap()
                 }
+                _ => Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"ok")))
+                    .unwrap(),
             }
-        },
-    )
+        }
+    })
     .await;
 
     let origin = format!("https://127.0.0.1:{port}/");
@@ -250,7 +244,10 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
         timeout_secs: 5,
         secret: secret.clone(),
     };
-    let err = backend.https_action(unpinned_req.clone()).await.unwrap_err();
+    let err = backend
+        .https_action(unpinned_req.clone())
+        .await
+        .unwrap_err();
     assert_eq!(
         err,
         TransportError::CertificatePinRequired {
@@ -274,7 +271,10 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
     pinned_req.pinned_certificates = vec![(origin.clone(), leaf_fp.clone())];
     let ok = backend.https_action(pinned_req.clone()).await.unwrap();
     assert_eq!(ok.status, 200);
-    assert_eq!(ok.certificate_fingerprint.as_deref(), Some(leaf_fp.as_str()));
+    assert_eq!(
+        ok.certificate_fingerprint.as_deref(),
+        Some(leaf_fp.as_str())
+    );
 
     // 4. Redirect response -> HttpStatus(302) and zero requests to Location
     let mut redir_req = pinned_req;
@@ -298,15 +298,18 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
     let signed_leaf = leaf_params.signed_by(&leaf_kp, &ca_cert, &ca_key).unwrap();
     let signed_leaf_der = CertificateDer::from(signed_leaf.der().to_vec());
     let signed_leaf_fp = cert_sha256_hex(&signed_leaf_der);
-    let signed_leaf_key =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der()));
+    let signed_leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der()));
 
-    let (ca_port, _ca_srv) = spawn_tls_http_server(vec![signed_leaf_der, ca_der.clone()], signed_leaf_key, |_| async {
-        Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(Full::new(Bytes::new()))
-            .unwrap()
-    })
+    let (ca_port, _ca_srv) = spawn_tls_http_server(
+        vec![signed_leaf_der, ca_der.clone()],
+        signed_leaf_key,
+        |_| async {
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        },
+    )
     .await;
 
     let ca_backend = DefaultTransportBackend::new().with_extra_roots(vec![ca_der]);
@@ -337,7 +340,9 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
 #[tokio::test]
 async fn https_action_injects_basic_bearer_and_templates() {
     let (cert_der, key_der, cert_fp) = self_signed_cert();
-    let captured_reqs = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, Vec<u8>)>::new()));
+    let captured_reqs = Arc::new(Mutex::new(
+        Vec::<(String, String, Option<String>, Vec<u8>)>::new(),
+    ));
     let captured_srv = Arc::clone(&captured_reqs);
 
     let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, move |req| {
@@ -354,15 +359,14 @@ async fn https_action_injects_basic_bearer_and_templates() {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            captured_srv.lock().push((
-                req.uri().to_string(),
-                x_api,
-                auth,
-                req.into_body(),
-            ));
+            captured_srv
+                .lock()
+                .push((req.uri().to_string(), x_api, auth, req.into_body()));
             Response::builder()
                 .status(StatusCode::OK)
-                .body(Full::new(Bytes::from_static(b"SUPER_SENSITIVE_DISCARDED_BODY")))
+                .body(Full::new(Bytes::from_static(
+                    b"SUPER_SENSITIVE_DISCARDED_BODY",
+                )))
                 .unwrap()
         }
     })
@@ -370,7 +374,10 @@ async fn https_action_injects_basic_bearer_and_templates() {
 
     let backend = DefaultTransportBackend::new();
     let mut custom_attrs = BTreeMap::new();
-    custom_attrs.insert("tenant_key".to_string(), Zeroizing::new("attr-val-99".to_string()));
+    custom_attrs.insert(
+        "tenant_key".to_string(),
+        Zeroizing::new("attr-val-99".to_string()),
+    );
     let secret = SecretMaterial {
         username: "deploy".to_string(),
         password: Zeroizing::new("hunter2!".to_string()),
@@ -457,10 +464,7 @@ async fn https_action_injects_basic_bearer_and_templates() {
         assert_eq!(body0["otp"], "482910");
 
         assert_eq!(log[1].2.as_deref(), Some("Bearer hunter2!"));
-        let expected_basic = format!(
-            "Basic {}",
-            BASE64_STANDARD.encode(b"deploy:hunter2!")
-        );
+        let expected_basic = format!("Basic {}", BASE64_STANDARD.encode(b"deploy:hunter2!"));
         assert_eq!(log[2].2.as_deref(), Some(expected_basic.as_str()));
     }
 
@@ -749,12 +753,10 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
                         .body(Full::new(Bytes::from_static(b"{\"id\":\"usr-77\"}")))
                         .unwrap()
                 }
-                "/api/echo-secret" => {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .body(Full::new(Bytes::from(req.into_body())))
-                        .unwrap()
-                }
+                "/api/echo-secret" => Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from(req.into_body())))
+                    .unwrap(),
                 _ => Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(Full::new(Bytes::new()))
@@ -1179,7 +1181,10 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
     let origin = format!("ssh://127.0.0.1:{port}");
     let backend = DefaultTransportBackend::new();
     let mut attrs = BTreeMap::new();
-    attrs.insert("sudo_password".to_string(), Zeroizing::new("sudo-pass-654".to_string()));
+    attrs.insert(
+        "sudo_password".to_string(),
+        Zeroizing::new("sudo-pass-654".to_string()),
+    );
     let pw_secret = SecretMaterial {
         username: "ops".to_string(),
         password: Zeroizing::new("ssh-pass-987".to_string()),
@@ -1249,9 +1254,15 @@ async fn ssh_tofu_pin_auth_exec_sudo_sftp_and_scrub() {
         .await
         .unwrap();
     assert_eq!(exec_res.exit_code, Some(0));
-    assert_eq!(exec_res.stdout, "ok line1\nleaked=[REDACTED] and sudo=[REDACTED]\n");
+    assert_eq!(
+        exec_res.stdout,
+        "ok line1\nleaked=[REDACTED] and sudo=[REDACTED]\n"
+    );
     assert_eq!(exec_res.stderr, "err [REDACTED]\n");
-    assert_eq!(exec_res.host_key_fingerprint.as_deref(), Some(host_fp.as_str()));
+    assert_eq!(
+        exec_res.host_key_fingerprint.as_deref(),
+        Some(host_fp.as_str())
+    );
 
     // 4. Encrypted OpenSSH private key + passphrase auth + sudo stdin prompt delivery
     let key_secret = SecretMaterial {
@@ -1345,7 +1356,10 @@ fn rfb_des_bit_reversal_and_png_encoding_vectors() {
     let ct2 = vnc_des_encrypt("secret", &challenge);
     assert_eq!(ct1, ct2);
     // Notice RFB truncates passwords at 8 chars, so 9th char does not alter ciphertext
-    assert_eq!(vnc_des_encrypt("12345678", &challenge), vnc_des_encrypt("123456789", &challenge));
+    assert_eq!(
+        vnc_des_encrypt("12345678", &challenge),
+        vnc_des_encrypt("123456789", &challenge)
+    );
     // Verify two identical 8-byte challenge halves encrypt identically (ECB)
     assert_eq!(&ct1[..8], &ct1[8..]);
     // Verify known RFB DES key bit-reversal vector ('b' = 0x62 bit-reverses to 0x46 = 'F')
@@ -1562,7 +1576,9 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
     tokio::spawn(async move {
         // Step 1: HTTP POST /api/login
         {
-            let Ok((tcp, _)) = listener.accept().await else { return; };
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let req = read_http1_request(&mut tls).await.unwrap();
             assert_eq!(req.uri().path(), "/api/login");
@@ -1576,7 +1592,9 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
         }
         // Step 2: HTTP POST /api/vncproxy
         {
-            let Ok((tcp, _)) = listener.accept().await else { return; };
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
             let mut tls = acceptor.accept(tcp).await.unwrap();
             let req = read_http1_request(&mut tls).await.unwrap();
             assert_eq!(req.uri().path(), "/api/vncproxy");
@@ -1586,8 +1604,7 @@ async fn vnc_wss_rfb_console_pool_lifecycle() {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             assert_eq!(auth, "Bearer PVE:sess-tok");
-            let body =
-                json!({ "data": { "port": "5900", "ticket": "vnc-pw" } }).to_string();
+            let body = json!({ "data": { "port": "5900", "ticket": "vnc-pw" } }).to_string();
             let resp = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
@@ -2007,7 +2024,9 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
             "/fail400" => Response::builder()
                 .status(StatusCode::BAD_REQUEST)
                 .header("content-type", "text/plain")
-                .body(Full::new(Bytes::from("invalid token super-secret-pw in request")))
+                .body(Full::new(Bytes::from(
+                    "invalid token super-secret-pw in request",
+                )))
                 .unwrap(),
             _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -2063,7 +2082,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
         })
         .await
         .unwrap();
-    assert_eq!(obj.payload["data"], json!([{ "status": "running", "cpu": 4 }]));
+    assert_eq!(
+        obj.payload["data"],
+        json!([{ "status": "running", "cpu": 4 }])
+    );
 
     // 3. HTTP 204 returns succeeded with empty data: []
     let empty = backend
@@ -2109,7 +2131,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
         TransportError::HttpStatus { status, body } => {
             assert_eq!(status, 400);
             let b = body.unwrap();
-            assert!(!b.contains("super-secret-pw"), "secret leaked in error body: {b}");
+            assert!(
+                !b.contains("super-secret-pw"),
+                "secret leaked in error body: {b}"
+            );
             assert!(b.contains("[REDACTED]"), "expected redacted marker in: {b}");
         }
         other => panic!("expected HttpStatus(400), got {other:?}"),

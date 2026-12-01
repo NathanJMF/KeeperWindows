@@ -390,11 +390,15 @@ impl ConsoleOpenDescriptor {
             ));
         }
         if self.connect.capture.is_empty() || self.connect.capture.len() > 4 {
-            return Err(ContractError::InvalidContract("Use named console captures."));
+            return Err(ContractError::InvalidContract(
+                "Use named console captures.",
+            ));
         }
         for (key, pointer) in &self.connect.capture {
             if !is_valid_capture_name(key) {
-                return Err(ContractError::InvalidContract("Use named console captures."));
+                return Err(ContractError::InvalidContract(
+                    "Use named console captures.",
+                ));
             }
             validate_json_pointer(pointer)
                 .map_err(|e| ContractError::InvalidDetail(e.to_string()))?;
@@ -432,10 +436,7 @@ impl ConsoleOpenDescriptor {
             return Err(ContractError::InvalidContract("Invalid WebSocket query."));
         }
         for (k, v) in &self.socket.query {
-            if !is_valid_ws_query_key(k)
-                || v.len() > 256
-                || !v.chars().all(is_printable_char)
-            {
+            if !is_valid_ws_query_key(k) || v.len() > 256 || !v.chars().all(is_printable_char) {
                 return Err(ContractError::InvalidContract("Invalid WebSocket query."));
             }
         }
@@ -632,7 +633,9 @@ pub fn validate_console_key_spec(spec: &str) -> Result<(), ContractError> {
             }
         }
     }
-    Err(ContractError::InvalidContract("Unsupported key specification."))
+    Err(ContractError::InvalidContract(
+        "Unsupported key specification.",
+    ))
 }
 
 // ============================================================================
@@ -936,8 +939,7 @@ impl GuestWorkflowDescriptor {
         };
         let mut req = normalized.poll.request.clone();
         req.query.insert(normalized.job_query.clone(), job_str);
-        validate_http_query(&req.query)
-            .map_err(|e| ContractError::InvalidDetail(e.to_string()))?;
+        validate_http_query(&req.query).map_err(|e| ContractError::InvalidDetail(e.to_string()))?;
 
         let usage = UsageDescriptor::HttpsResults {
             origin: normalized.origin,
@@ -1085,9 +1087,7 @@ fn is_valid_capture_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name.as_bytes()[0].is_ascii_alphabetic()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn is_valid_field_name(name: &str) -> bool {
@@ -1219,7 +1219,10 @@ mod tests {
             "provision_account",
         ];
         assert_eq!(ScopedAutoApprovalKey::ALL.len(), expected_scoped.len());
-        for (key, tag) in ScopedAutoApprovalKey::ALL.iter().zip(expected_scoped.iter()) {
+        for (key, tag) in ScopedAutoApprovalKey::ALL
+            .iter()
+            .zip(expected_scoped.iter())
+        {
             assert_eq!(key.as_str(), *tag);
             assert_eq!(ScopedAutoApprovalKey::from_str(tag).unwrap(), *key);
         }
@@ -1285,10 +1288,14 @@ mod tests {
         assert!(validate_console_inputs(&events).is_ok());
 
         // Reject mixed keys (deny_unknown_fields).
-        assert!(serde_json::from_str::<ConsoleInputEvent>(r#"{"key":"Enter","text":"hi"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ConsoleInputEvent>(r#"{"key":"Enter","text":"hi"}"#).is_err()
+        );
 
         // Reject out-of-range click, bad modifier, empty text, and >16 events.
-        assert!(ConsoleInputEvent::Click { x: 2048, y: 10 }.validate().is_err());
+        assert!(ConsoleInputEvent::Click { x: 2048, y: 10 }
+            .validate()
+            .is_err());
         assert!(ConsoleInputEvent::Key {
             key: "Ctrl+Ctrl+C".into()
         }

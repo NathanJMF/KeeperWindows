@@ -3,14 +3,12 @@
 //! reuse permits (`MAX_SSH_PERMITS = 64`), and secret-scrubbed output truncation.
 
 use keeper_core::origin::{Destination, Scheme};
-use keeper_core::protocol::{
-    ErrorCode, MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, UPLOAD_LIMIT,
-};
+use keeper_core::protocol::{ErrorCode, MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, UPLOAD_LIMIT};
 use keeper_core::scrub::scrub_multiline_output;
 use keeper_core::usage::CredentialUse;
 use keeper_policy::{
-    Attribution, BeginActivity, FinishActivity, Grant, GrantStore, ReviewActionKey,
-    ScopedAutoApprovalKey, now_unix_secs,
+    now_unix_secs, Attribution, BeginActivity, FinishActivity, Grant, GrantStore, ReviewActionKey,
+    ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{
     SecretMaterial, SshDownloadRequest, SshExecRequest, SshResultResponse, SshUploadRequest,
@@ -26,8 +24,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::{BrokerResult, protocol_error_to_json};
-use crate::scoped::{BrokerRequestContext, BrokerState, ScopedBroker, resolve_target_vault};
+use crate::error::{protocol_error_to_json, BrokerResult};
+use crate::scoped::{resolve_target_vault, BrokerRequestContext, BrokerState, ScopedBroker};
 use crate::util::{
     decode_base64, encode_base64, opt_bool_field, opt_string_field, opt_u64_field, opt_uuid_field,
     proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field, scrub_detail, uuid_str,
@@ -122,9 +120,9 @@ impl SshAccess {
             false,
         )?;
 
-        let grant = self
-            .scoped
-            .require_active_grant(&ctx.caller, env.token.as_deref(), false, true)?;
+        let grant =
+            self.scoped
+                .require_active_grant(&ctx.caller, env.token.as_deref(), false, true)?;
         let explicit_vault = opt_uuid_field(env.obj, "vault")?;
         let vault_id = {
             let st = self.scoped.lock_state();
@@ -485,8 +483,13 @@ impl SshAccess {
             }
 
             let curr_rev_str = rev.as_deref().unwrap_or("");
-            let existing_pins =
-                GrantStore::ssh_host_key_pins(&grant, vault_id, entry_id, curr_rev_str, &origin_url);
+            let existing_pins = GrantStore::ssh_host_key_pins(
+                &grant,
+                vault_id,
+                entry_id,
+                curr_rev_str,
+                &origin_url,
+            );
             let mut pins_vec: Vec<(String, String)> = existing_pins
                 .iter()
                 .flatten()
@@ -698,7 +701,8 @@ impl SshAccess {
                 secrets_out,
             )
             .await?;
-        self.scoped.check_params_against_secrets(req_val, secrets_out)?;
+        self.scoped
+            .check_params_against_secrets(req_val, secrets_out)?;
 
         // Execute with single TOFU retry if server demands HostKeyPinRequired on unpinned host.
         let result = self
@@ -864,7 +868,14 @@ impl SshAccess {
                         &origin,
                         &fingerprint,
                     );
-                    (if auto_pins.is_empty() { pins } else { auto_pins }, auto_ok)
+                    (
+                        if auto_pins.is_empty() {
+                            pins
+                        } else {
+                            auto_pins
+                        },
+                        auto_ok,
+                    )
                 };
                 if !auto_pin {
                     self.scoped
@@ -1002,9 +1013,11 @@ impl SshAccess {
         let creds = match payload {
             SecretPayload::SshCredentials(c) => c,
             _ => {
-                return Err(
-                    proto_err(ErrorCode::Unavailable, "Unexpected SSH secret payload type.").into(),
+                return Err(proto_err(
+                    ErrorCode::Unavailable,
+                    "Unexpected SSH secret payload type.",
                 )
+                .into())
             }
         };
 
@@ -1143,7 +1156,10 @@ fn format_ssh_response(
                 0
             };
             map.insert("remote_path".to_owned(), Value::String(remote_path.clone()));
-            map.insert("bytes_written".to_owned(), Value::Number((written as u64).into()));
+            map.insert(
+                "bytes_written".to_owned(),
+                Value::Number((written as u64).into()),
+            );
         }
         SshOpKind::Download {
             remote_path,
@@ -1224,7 +1240,9 @@ fn parse_ssh_host_port(origin: &str) -> BrokerResult<(String, u16)> {
     let host_port = rest.split('/').next().unwrap_or("");
     if let Some(bracketed) = host_port.strip_prefix('[') {
         let Some((h, after)) = bracketed.split_once(']') else {
-            return Err(proto_err(ErrorCode::InvalidRequest, "Invalid IPv6 host in origin.").into());
+            return Err(
+                proto_err(ErrorCode::InvalidRequest, "Invalid IPv6 host in origin.").into(),
+            );
         };
         let port = if let Some(p) = after.strip_prefix(':') {
             p.parse::<u16>()

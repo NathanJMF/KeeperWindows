@@ -108,7 +108,10 @@ pub fn verifier(credential: &str) -> PolicyResult<String> {
         ));
     }
     let raw = hex::decode(credential).map_err(|_| {
-        PolicyError::protocol(ErrorCode::Ineligible, Some("Invalid token credential.".to_owned()))
+        PolicyError::protocol(
+            ErrorCode::Ineligible,
+            Some("Invalid token credential.".to_owned()),
+        )
     })?;
     Ok(hex::encode(Sha256::digest(&raw)))
 }
@@ -187,10 +190,7 @@ impl Item {
         self.uses = uses;
         self.origins = origins;
 
-        if !self.metadata
-            && self.action.is_none()
-            && self.edits.is_empty()
-            && self.uses.is_empty()
+        if !self.metadata && self.action.is_none() && self.edits.is_empty() && self.uses.is_empty()
         {
             return Err(PolicyError::Validation(
                 "Grant item must request at least one permission.".to_owned(),
@@ -258,10 +258,8 @@ impl Item {
             let dest =
                 Destination::parse_origin(raw_origin, &[Scheme::Https, Scheme::Ssh, Scheme::Tcp])
                     .map_err(|_| {
-                        PolicyError::Validation(format!(
-                            "Invalid approved destination: {raw_origin}"
-                        ))
-                    })?;
+                    PolicyError::Validation(format!("Invalid approved destination: {raw_origin}"))
+                })?;
             if !normalized_origins.insert(dest.url()) {
                 return Err(PolicyError::Validation(
                     "Approved destinations must be unique.".to_owned(),
@@ -285,10 +283,7 @@ impl Item {
     }
 }
 
-fn validate_edit_list(
-    edits: &[EditOperation],
-    is_group: bool,
-) -> PolicyResult<Vec<EditOperation>> {
+fn validate_edit_list(edits: &[EditOperation], is_group: bool) -> PolicyResult<Vec<EditOperation>> {
     let mut set = BTreeSet::new();
     for op in edits {
         let ok = if is_group {
@@ -331,8 +326,7 @@ fn validate_origin_pins(
     let mut normalized = Vec::with_capacity(pins.len());
     for (origin, fp) in pins {
         if !origins.iter().any(|o| o == origin)
-            || required_scheme
-                .is_some_and(|scheme| !origin.starts_with(&format!("{scheme}://")))
+            || required_scheme.is_some_and(|scheme| !origin.starts_with(&format!("{scheme}://")))
             || !is_lower_sha256_hex(fp)
             || !seen_origins.insert(origin.clone())
         {
@@ -453,7 +447,12 @@ impl Scope {
                 .map(uuid_text)
                 .unwrap_or_else(|| "None".to_owned()),
         };
-        format!("{}/{} ({})", uuid_text(self.vault), resource, ops.join(", "))
+        format!(
+            "{}/{} ({})",
+            uuid_text(self.vault),
+            resource,
+            ops.join(", ")
+        )
     }
 
     fn without_revision_key(&self) -> ScopeNoRevisionKey<'_> {
@@ -872,9 +871,11 @@ impl GrantStore {
             ));
         }
         let identity_key = draft.identity.trim().to_lowercase();
-        if self.records.values().any(|row| {
-            row.status.is_live() && row.identity.trim().to_lowercase() == identity_key
-        }) {
+        if self
+            .records
+            .values()
+            .any(|row| row.status.is_live() && row.identity.trim().to_lowercase() == identity_key)
+        {
             return Err(PolicyError::protocol(ErrorCode::IdentityInUse, None));
         }
         Ok(())
@@ -931,9 +932,7 @@ impl GrantStore {
             superseded_changes: Vec::new(),
             released_entries: Vec::new(),
             workflow: Some(workflow),
-            expires_at: Some(
-                now + (workspace.settings.token_lifespan_days as f64) * 86_400.0,
-            ),
+            expires_at: Some(now + (workspace.settings.token_lifespan_days as f64) * 86_400.0),
             extension: None,
         }
         .validated()?;
@@ -1066,10 +1065,7 @@ impl GrantStore {
                     record.status,
                     GrantStatus::Expired | GrantStatus::Removed | GrantStatus::Denied
                 );
-                if terminal
-                    && anchor <= cutoff
-                    && record.last_used.is_none_or(|lu| lu <= cutoff)
-                {
+                if terminal && anchor <= cutoff && record.last_used.is_none_or(|lu| lu <= cutoff) {
                     affected.insert(*id);
                     pruned = true;
                 } else {
@@ -1148,9 +1144,9 @@ impl GrantStore {
         attribution: Attribution,
         now: f64,
     ) -> PolicyResult<GrantStatus> {
-        let attribution = attribution
-            .validated()
-            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
+        let attribution = attribution.validated().map_err(|err| {
+            PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+        })?;
         if req.mode == ChangeMode::Add && req.change_id.is_none() {
             return Err(PolicyError::protocol(
                 ErrorCode::InvalidRequest,
@@ -1168,7 +1164,9 @@ impl GrantStore {
             .as_deref()
             .map(|id| validate_label(id, 160).map(|s| s.trim().to_owned()))
             .transpose()
-            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
+            .map_err(|err| {
+                PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+            })?;
         if identity.as_deref().is_some_and(str::is_empty) {
             return Err(PolicyError::protocol(
                 ErrorCode::InvalidRequest,
@@ -1180,12 +1178,16 @@ impl GrantStore {
             .as_deref()
             .map(|p| validate_label(p, 160))
             .transpose()
-            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
+            .map_err(|err| {
+                PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+            })?;
 
         if req.items.is_empty() || req.items.len() > MAX_ITEMS {
             return Err(PolicyError::protocol(
                 ErrorCode::InvalidRequest,
-                Some(format!("Provide between 1 and {MAX_ITEMS} permission items.")),
+                Some(format!(
+                    "Provide between 1 and {MAX_ITEMS} permission items."
+                )),
             ));
         }
         let mut items = Vec::with_capacity(req.items.len());
@@ -1196,7 +1198,9 @@ impl GrantStore {
             } else {
                 raw_item.validated()
             }
-            .map_err(|err| PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string())))?;
+            .map_err(|err| {
+                PolicyError::protocol(ErrorCode::InvalidRequest, Some(err.to_string()))
+            })?;
             let serialized = serde_json::to_string(&item).unwrap_or_default();
             if !seen_items.insert(serialized) {
                 return Err(PolicyError::protocol(
@@ -1224,7 +1228,9 @@ impl GrantStore {
                 {
                     return Err(PolicyError::protocol(
                         ErrorCode::Ineligible,
-                        Some("This token is closed and cannot accept permission changes.".to_owned()),
+                        Some(
+                            "This token is closed and cannot accept permission changes.".to_owned(),
+                        ),
                     ));
                 }
                 stale_record = Some(record);
@@ -1272,15 +1278,20 @@ impl GrantStore {
         if req.change_id.is_some() {
             return Err(PolicyError::protocol(
                 ErrorCode::Ineligible,
-                Some("No existing token matches this credential for a permission change.".to_owned()),
+                Some(
+                    "No existing token matches this credential for a permission change.".to_owned(),
+                ),
             ));
         }
-        let ident = identity.ok_or_else(|| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
+        let ident =
+            identity.ok_or_else(|| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
         let proj = project.ok_or_else(|| PolicyError::protocol(ErrorCode::InvalidRequest, None))?;
         let identity_key = ident.to_lowercase();
-        if self.records.values().any(|row| {
-            row.status.is_live() && row.identity.trim().to_lowercase() == identity_key
-        }) {
+        if self
+            .records
+            .values()
+            .any(|row| row.status.is_live() && row.identity.trim().to_lowercase() == identity_key)
+        {
             return Err(PolicyError::protocol(ErrorCode::IdentityInUse, None));
         }
 
@@ -1309,9 +1320,7 @@ impl GrantStore {
             superseded_changes: Vec::new(),
             released_entries: Vec::new(),
             workflow: None,
-            expires_at: Some(
-                now + (workspace.settings.token_lifespan_days as f64) * 86_400.0,
-            ),
+            expires_at: Some(now + (workspace.settings.token_lifespan_days as f64) * 86_400.0),
             extension: None,
         };
 
@@ -1334,15 +1343,14 @@ impl GrantStore {
             return Err(err);
         }
 
-        let choices = if !workspace.paused
-            && workspace.token_auto_approval_enabled("auto_approve_tokens")
-        {
-            let allow_uses =
-                workspace.token_auto_approval_enabled("auto_approve_token_credential_uses");
-            self.automatic_choices(workspace, &items, allow_uses)
-        } else {
-            None
-        };
+        let choices =
+            if !workspace.paused && workspace.token_auto_approval_enabled("auto_approve_tokens") {
+                let allow_uses =
+                    workspace.token_auto_approval_enabled("auto_approve_token_credential_uses");
+                self.automatic_choices(workspace, &items, allow_uses)
+            } else {
+                None
+            };
 
         if let Some(selected) = choices {
             let live_record = self.records[&record_id].clone();
@@ -1375,8 +1383,12 @@ impl GrantStore {
         }
 
         fn merge_pair(base: &Item, extra: &Item) -> PolicyResult<Item> {
-            let edits: BTreeSet<EditOperation> =
-                base.edits.iter().chain(extra.edits.iter()).copied().collect();
+            let edits: BTreeSet<EditOperation> = base
+                .edits
+                .iter()
+                .chain(extra.edits.iter())
+                .copied()
+                .collect();
             let uses: BTreeSet<CredentialUse> =
                 base.uses.iter().chain(extra.uses.iter()).copied().collect();
             let origins: BTreeSet<String> = base
@@ -1494,10 +1506,7 @@ impl GrantStore {
         }
         if let Some(ref previous) = record.change {
             if change_id == previous.id {
-                let expected = previous
-                    .submitted_items
-                    .as_ref()
-                    .unwrap_or(&previous.items);
+                let expected = previous.submitted_items.as_ref().unwrap_or(&previous.items);
                 if previous.mode != mode || expected != &items {
                     return Err(PolicyError::protocol(ErrorCode::InvalidRequest, None));
                 }
@@ -1562,7 +1571,9 @@ impl GrantStore {
                 }
                 let mut new_counts: BTreeMap<ScopeNoRevisionKey<'_>, usize> = BTreeMap::new();
                 for c in &candidate {
-                    *new_counts.entry(c.scope.without_revision_key()).or_insert(0) += 1;
+                    *new_counts
+                        .entry(c.scope.without_revision_key())
+                        .or_insert(0) += 1;
                 }
                 if old_counts == new_counts {
                     choices = Some(candidate);
@@ -1669,11 +1680,7 @@ impl GrantStore {
                 continue;
             };
             if let Some(group_id) = item.group {
-                let matches: Vec<_> = session
-                    .groups
-                    .iter()
-                    .filter(|g| g.id == group_id)
-                    .collect();
+                let matches: Vec<_> = session.groups.iter().filter(|g| g.id == group_id).collect();
                 if matches.len() == 1
                     && !(matches[0].parent.is_none()
                         && item.edits.contains(&EditOperation::CreateEntry))
@@ -1730,9 +1737,7 @@ impl GrantStore {
                     .action
                     .as_deref()
                     .and_then(|aid| reg.binding(entry.id, aid));
-                if item.action.is_some()
-                    && binding.is_none_or(|b| !b.action.enabled)
-                {
+                if item.action.is_some() && binding.is_none_or(|b| !b.action.enabled) {
                     continue;
                 }
                 let use_revision = if item.uses.is_empty() {
@@ -1907,9 +1912,11 @@ impl GrantStore {
         change_id: Option<Uuid>,
         now: f64,
     ) -> PolicyResult<()> {
-        let record = self.records.get(&grant_id).cloned().ok_or_else(|| {
-            PolicyError::protocol(ErrorCode::Revoked, None)
-        })?;
+        let record = self
+            .records
+            .get(&grant_id)
+            .cloned()
+            .ok_or_else(|| PolicyError::protocol(ErrorCode::Revoked, None))?;
         self.decide_internal(workspace, activity, record, choices, change_id, false, now)
     }
 
@@ -2042,8 +2049,7 @@ impl GrantStore {
                 ..record
             }
         } else {
-            let lifespan =
-                now + (workspace.settings.token_lifespan_days as f64) * 86_400.0;
+            let lifespan = now + (workspace.settings.token_lifespan_days as f64) * 86_400.0;
             let expires_at = record.expires_at.unwrap_or(now).max(lifespan);
             Grant {
                 status: GrantStatus::Active,
@@ -2731,11 +2737,16 @@ impl GrantStore {
         is_ssh: bool,
         required_uses: &[CredentialUse],
     ) -> (Vec<Option<String>>, bool, bool, bool) {
-        let pins = Self::origin_pins(record, vault, entry, revision, origin, is_ssh, required_uses);
-        let trusted = !pins.is_empty()
-            && pins
-                .iter()
-                .all(|p| p.as_deref() == Some(fingerprint));
+        let pins = Self::origin_pins(
+            record,
+            vault,
+            entry,
+            revision,
+            origin,
+            is_ssh,
+            required_uses,
+        );
+        let trusted = !pins.is_empty() && pins.iter().all(|p| p.as_deref() == Some(fingerprint));
         let first_pin = !pins.is_empty() && pins.iter().all(Option::is_none);
         let changed_pin = !pins.is_empty() && pins.iter().any(Option::is_some) && !trusted;
         (pins, trusted, first_pin, changed_pin)
@@ -2808,8 +2819,16 @@ impl GrantStore {
         fingerprint: &str,
     ) -> (Vec<Option<String>>, bool, bool) {
         let required = [CredentialUse::Https, CredentialUse::HttpsResults];
-        let (pins, trusted, first_pin, changed_pin) =
-            Self::pin_status(record, vault, entry, revision, origin, fingerprint, false, &required);
+        let (pins, trusted, first_pin, changed_pin) = Self::pin_status(
+            record,
+            vault,
+            entry,
+            revision,
+            origin,
+            fingerprint,
+            false,
+            &required,
+        );
         let auto_pin = (first_pin
             && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::TlsFirstPin))
             || (changed_pin
@@ -2884,8 +2903,16 @@ impl GrantStore {
         fingerprint: &str,
     ) -> (Vec<Option<String>>, bool, bool) {
         let required = [CredentialUse::SshExec, CredentialUse::SshSftp];
-        let (pins, trusted, first_pin, changed_pin) =
-            Self::pin_status(record, vault, entry, revision, origin, fingerprint, true, &required);
+        let (pins, trusted, first_pin, changed_pin) = Self::pin_status(
+            record,
+            vault,
+            entry,
+            revision,
+            origin,
+            fingerprint,
+            true,
+            &required,
+        );
         let auto_pin = (first_pin
             && workspace.scoped_auto_approval_enabled(ScopedAutoApprovalKey::SshFirstPin))
             || (changed_pin
@@ -2977,7 +3004,15 @@ impl GrantStore {
         if !Self::is_active(Some(&record), now) || record.generation != generation {
             return Err(PolicyError::protocol(ErrorCode::Revoked, None));
         }
-        let pins = Self::origin_pins(&record, vault, entry, revision, origin, is_ssh, required_uses);
+        let pins = Self::origin_pins(
+            &record,
+            vault,
+            entry,
+            revision,
+            origin,
+            is_ssh,
+            required_uses,
+        );
         if pins.is_empty()
             || (pins.as_slice() != expected
                 && pins.iter().any(|p| p.as_deref() != Some(fingerprint)))
@@ -3067,14 +3102,16 @@ impl GrantStore {
                 };
                 let mut choices = None;
                 if workspace.token_auto_approval_enabled("auto_approve_token_changes") {
-                    let allow_uses = workspace
-                        .token_auto_approval_enabled("auto_approve_token_credential_uses");
+                    let allow_uses =
+                        workspace.token_auto_approval_enabled("auto_approve_token_credential_uses");
                     choices = self.automatic_choices(workspace, &effective_items, allow_uses);
                 }
                 if choices.is_none()
                     && workspace.token_auto_approval_enabled("auto_approve_token_rotations")
                 {
-                    if let Some(candidate) = self.automatic_choices(workspace, &effective_items, true) {
+                    if let Some(candidate) =
+                        self.automatic_choices(workspace, &effective_items, true)
+                    {
                         let mut old_counts: BTreeMap<ScopeNoRevisionKey<'_>, usize> =
                             BTreeMap::new();
                         for s in &record.scope {
@@ -3083,7 +3120,9 @@ impl GrantStore {
                         let mut new_counts: BTreeMap<ScopeNoRevisionKey<'_>, usize> =
                             BTreeMap::new();
                         for c in &candidate {
-                            *new_counts.entry(c.scope.without_revision_key()).or_insert(0) += 1;
+                            *new_counts
+                                .entry(c.scope.without_revision_key())
+                                .or_insert(0) += 1;
                         }
                         if old_counts == new_counts {
                             choices = Some(candidate);

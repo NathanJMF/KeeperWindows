@@ -22,8 +22,8 @@ pub use revision::{
 pub use secret::{SecretBytes, SecretText};
 pub use worker::{
     resolve_worker_executable, run_worker_stdio, serve_worker_io, validate_strict_json,
-    SecretPayload, SecretPurpose, UnlockInfo, VaultWorkerClient, VaultWorkerConfig,
-    WorkerRequest, WorkerResponse, EDIT_LIMIT, EDIT_TIMEOUT, UNLOCK_TIMEOUT, WORKER_TIMEOUT,
+    SecretPayload, SecretPurpose, UnlockInfo, VaultWorkerClient, VaultWorkerConfig, WorkerRequest,
+    WorkerResponse, EDIT_LIMIT, EDIT_TIMEOUT, UNLOCK_TIMEOUT, WORKER_TIMEOUT,
 };
 
 /// Crate identifier for vault worker diagnostics.
@@ -56,9 +56,7 @@ mod tests {
         )
         .expect("create_new");
 
-        let work_group = vault
-            .create_group(None, "Work")
-            .expect("create Work group");
+        let work_group = vault.create_group(None, "Work").expect("create Work group");
         let entry_id = vault
             .create_entry(
                 work_group,
@@ -162,7 +160,12 @@ mod tests {
         assert!(matches!(wrong_pw, Err(VaultError::InvalidCredentials)));
 
         // Missing keyfile rejected with InvalidCredentials
-        let no_kf = KdbxVault::open(&kdbx_path, Zeroizing::new("master-pw".to_string()), None, false);
+        let no_kf = KdbxVault::open(
+            &kdbx_path,
+            Zeroizing::new("master-pw".to_string()),
+            None,
+            false,
+        );
         assert!(matches!(no_kf, Err(VaultError::InvalidCredentials)));
 
         // Correct password + keyfile unlocks
@@ -185,7 +188,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let (path, _gid, eid) = create_sample_vault_file(dir.path(), "secret.kdbx", "pw123", true);
 
-        let vault = KdbxVault::open(&path, Zeroizing::new("pw123".to_string()), None, false).unwrap();
+        let vault =
+            KdbxVault::open(&path, Zeroizing::new("pw123".to_string()), None, false).unwrap();
         let snap = vault.owner_snapshot();
 
         let snap_json = serde_json::to_string(&snap).unwrap();
@@ -239,8 +243,13 @@ mod tests {
         db_dup_entry
             .save(&mut raw_bytes, DatabaseKey::new().with_password("pw"))
             .unwrap();
-        let err = KdbxVault::open_bytes(&raw_bytes, Some(Zeroizing::new("pw".to_string())), None, false)
-            .unwrap_err();
+        let err = KdbxVault::open_bytes(
+            &raw_bytes,
+            Some(Zeroizing::new("pw".to_string())),
+            None,
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             VaultError::DuplicateUuid { kind: "entry", uuid } if uuid == dup_entry_uuid
@@ -313,10 +322,12 @@ mod tests {
         );
 
         // Both bytes1 and bytes2 still decrypt cleanly with the same password
-        let v1 = KdbxVault::open_bytes(&bytes1, Some(Zeroizing::new("pw".to_string())), None, false)
-            .unwrap();
-        let v2 = KdbxVault::open_bytes(&bytes2, Some(Zeroizing::new("pw".to_string())), None, false)
-            .unwrap();
+        let v1 =
+            KdbxVault::open_bytes(&bytes1, Some(Zeroizing::new("pw".to_string())), None, false)
+                .unwrap();
+        let v2 =
+            KdbxVault::open_bytes(&bytes2, Some(Zeroizing::new("pw".to_string())), None, false)
+                .unwrap();
         assert_eq!(v1.owner_snapshot(), v2.owner_snapshot());
     }
 

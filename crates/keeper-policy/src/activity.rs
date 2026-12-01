@@ -124,22 +124,10 @@ impl Attribution {
     /// Validates attribution string lengths and printability (`180` for `note`, `160` otherwise).
     pub fn validated(self) -> PolicyResult<Self> {
         Ok(Self {
-            model: self
-                .model
-                .map(|v| validate_label(&v, 160))
-                .transpose()?,
-            chat: self
-                .chat
-                .map(|v| validate_label(&v, 160))
-                .transpose()?,
-            chat_id: self
-                .chat_id
-                .map(|v| validate_label(&v, 160))
-                .transpose()?,
-            note: self
-                .note
-                .map(|v| validate_label(&v, 180))
-                .transpose()?,
+            model: self.model.map(|v| validate_label(&v, 160)).transpose()?,
+            chat: self.chat.map(|v| validate_label(&v, 160)).transpose()?,
+            chat_id: self.chat_id.map(|v| validate_label(&v, 160)).transpose()?,
+            note: self.note.map(|v| validate_label(&v, 180)).transpose()?,
         })
     }
 }
@@ -190,9 +178,7 @@ pub fn entry_target_labels<'a, I>(entries: I, entry_id: Uuid) -> (Option<String>
 where
     I: IntoIterator<Item = EntryLabelRef<'a>>,
 {
-    let mut matches = entries
-        .into_iter()
-        .filter(|row| row.id == entry_id);
+    let mut matches = entries.into_iter().filter(|row| row.id == entry_id);
     let Some(first) = matches.next() else {
         return (None, None);
     };
@@ -438,7 +424,9 @@ impl ActivityStore {
 
             match fs::symlink_metadata(&self.path) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() || (meta.mode() & 0o077) != 0
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || (meta.mode() & 0o077) != 0
                     {
                         return Err(PolicyError::Activity(
                             "activity database has unsafe file type or permissions".to_owned(),
@@ -643,10 +631,16 @@ impl ActivityStore {
 
         let receipt_cols = table_columns(tx, "write_receipts")?;
         if !receipt_cols.contains("captured_id") {
-            tx.execute("ALTER TABLE write_receipts ADD COLUMN captured_id INTEGER", [])?;
+            tx.execute(
+                "ALTER TABLE write_receipts ADD COLUMN captured_id INTEGER",
+                [],
+            )?;
         }
         if !receipt_cols.contains("captured_value") {
-            tx.execute("ALTER TABLE write_receipts ADD COLUMN captured_value TEXT", [])?;
+            tx.execute(
+                "ALTER TABLE write_receipts ADD COLUMN captured_value TEXT",
+                [],
+            )?;
         }
         if !receipt_cols.contains("secondary_entry") {
             tx.execute(
@@ -994,8 +988,7 @@ impl ActivityStore {
         http_status: Option<i64>,
         captured_value: Option<&serde_json::Value>,
     ) -> PolicyResult<()> {
-        let legacy_id: Option<i64> =
-            captured_value.and_then(|v| v.as_i64());
+        let legacy_id: Option<i64> = captured_value.and_then(|v| v.as_i64());
         let serialized: Option<String> = captured_value
             .map(keeper_core::json_guard::canonical_json_ascii)
             .transpose()?;

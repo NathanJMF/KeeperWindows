@@ -5,25 +5,25 @@
 use keeper_core::contracts::GuestWorkflowDescriptor;
 use keeper_core::json_guard::canonical_json_ascii;
 use keeper_core::origin::Destination;
-use keeper_core::protocol::{CONSOLE_SECONDS, ErrorCode, MAX_GUEST_REUSE_MINUTES};
+use keeper_core::protocol::{ErrorCode, CONSOLE_SECONDS, MAX_GUEST_REUSE_MINUTES};
 use keeper_core::usage::{CaptureValue, CredentialUse};
 use keeper_policy::{
-    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
-    GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
+    now_unix_secs, Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
+    GuestAutoApprovalKey, ReviewActionKey, ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{HttpsResultRequest, SecretMaterial, TransportError};
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::error::{BrokerResult, protocol_error_to_json};
+use crate::error::{protocol_error_to_json, BrokerResult};
 use crate::scoped::{
-    BrokerRequestContext, CallerIdentity, ScopedBroker, resolve_target_vault,
-    usage_requests_https_body,
+    resolve_target_vault, usage_requests_https_body, BrokerRequestContext, CallerIdentity,
+    ScopedBroker,
 };
 use crate::util::{
     opt_u64_field, opt_uuid_field, proto_err, reject_unknown_keys, req_nonempty_str,
@@ -88,8 +88,10 @@ impl GuestState {
 
     fn prune(&mut self) {
         let now = self.now();
-        self.jobs.retain(|_, job| !job.released && job.expires_at > now);
-        self.permits.retain(|_, p| (p.expires_at + p.clock_offset) > now);
+        self.jobs
+            .retain(|_, job| !job.released && job.expires_at > now);
+        self.permits
+            .retain(|_, p| (p.expires_at + p.clock_offset) > now);
     }
 }
 
@@ -158,9 +160,12 @@ impl GuestAccess {
                         "context",
                     ],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let explicit_vault = opt_uuid_field(env.obj, "vault")?;
                 let vault_id = {
                     let st = self.scoped.lock_state();
@@ -182,7 +187,10 @@ impl GuestAccess {
                     None => None,
                 };
                 let workflow_val = env.obj.get("workflow").cloned().ok_or_else(|| {
-                    proto_err(ErrorCode::InvalidRequest, "workflow descriptor is required.")
+                    proto_err(
+                        ErrorCode::InvalidRequest,
+                        "workflow descriptor is required.",
+                    )
                 })?;
                 self.run_guest(
                     grant,
@@ -209,9 +217,12 @@ impl GuestAccess {
                     env.obj,
                     &["version", "operation", "token", "receipt", "context"],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let receipt_id = req_uuid_field(env.obj, "receipt")?;
                 self.guest_status(&grant, &ctx.caller, receipt_id, secrets_out)
                     .await
@@ -221,9 +232,12 @@ impl GuestAccess {
                     env.obj,
                     &["version", "operation", "token", "receipt", "context"],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, false)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    false,
+                )?;
                 let receipt_id = req_uuid_field(env.obj, "receipt")?;
                 self.guest_release(&grant, &ctx.caller, receipt_id).await
             }
@@ -252,8 +266,8 @@ impl GuestAccess {
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        let parsed: GuestWorkflowDescriptor =
-            serde_json::from_value(workflow_val.clone()).map_err(|e| {
+        let parsed: GuestWorkflowDescriptor = serde_json::from_value(workflow_val.clone())
+            .map_err(|e| {
                 proto_err(
                     ErrorCode::InvalidRequest,
                     format!("Invalid guest workflow descriptor: {e}"),
@@ -269,8 +283,12 @@ impl GuestAccess {
             .build_submit_usage(&command)
             .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
         submit_usage.validate()?;
-        let submit_desc_val = serde_json::to_value(&submit_usage)
-            .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid guest submit descriptor."))?;
+        let submit_desc_val = serde_json::to_value(&submit_usage).map_err(|_| {
+            proto_err(
+                ErrorCode::InvalidRequest,
+                "Invalid guest submit descriptor.",
+            )
+        })?;
         let origin_url = Destination::parse_https_origin(&validated.origin)?.url();
         let requested_pin = validated.certificate_sha256.clone();
 
@@ -279,11 +297,9 @@ impl GuestAccess {
             let mut gs = self.state.lock();
             gs.prune();
             if gs.jobs.len() >= MAX_GUEST_JOBS {
-                return Err(proto_err(
-                    ErrorCode::Busy,
-                    "Maximum active guest jobs reached.",
-                )
-                .into());
+                return Err(
+                    proto_err(ErrorCode::Busy, "Maximum active guest jobs reached.").into(),
+                );
             }
             let per_token = gs
                 .jobs
@@ -364,11 +380,9 @@ impl GuestAccess {
                     fp,
                 );
                 if changed {
-                    return Err(proto_err(
-                        ErrorCode::Revoked,
-                        "Approved TLS certificate changed.",
-                    )
-                    .into());
+                    return Err(
+                        proto_err(ErrorCode::Revoked, "Approved TLS certificate changed.").into(),
+                    );
                 }
                 pins_vec = pins
                     .iter()
@@ -552,14 +566,9 @@ impl GuestAccess {
             if let Err(err) = approval_res {
                 let err_detail = err.to_string();
                 let st = self.scoped.lock_state();
-                let _ = st.activity.advance_write(
-                    &tok_str,
-                    &rec_str,
-                    "pending",
-                    "not_sent",
-                    None,
-                    None,
-                );
+                let _ = st
+                    .activity
+                    .advance_write(&tok_str, &rec_str, "pending", "not_sent", None, None);
                 let _ = st.activity.finish(
                     event_id,
                     FinishActivity {
@@ -594,14 +603,8 @@ impl GuestAccess {
         {
             let st = self.scoped.lock_state();
             st.activity.authorize(event_id, "Approved")?;
-            st.activity.advance_write(
-                &tok_str,
-                &rec_str,
-                "pending",
-                "dispatching",
-                None,
-                None,
-            )?;
+            st.activity
+                .advance_write(&tok_str, &rec_str, "pending", "dispatching", None, None)?;
             st.activity.dispatched(event_id)?;
         }
 
@@ -609,7 +612,8 @@ impl GuestAccess {
             .scoped
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
-        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
+        self.scoped
+            .check_params_against_secrets(raw_req, secrets_out)?;
 
         let resp = self
             .scoped

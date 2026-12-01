@@ -10,12 +10,12 @@ use keeper_core::usage::{
     CaptureValue, CredentialUse, WorkflowManifest, WorkflowStep, WorkflowStepKind,
 };
 use keeper_policy::{
-    Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore, Item,
-    ReviewActionKey, ScopedAutoApprovalKey, now_unix_secs,
+    now_unix_secs, Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
+    Item, ReviewActionKey, ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{HttpsResultRequest, TransportError};
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,14 +23,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::console::ConsoleAccess;
-use crate::error::{BrokerResult, protocol_error_to_json};
+use crate::error::{protocol_error_to_json, BrokerResult};
 use crate::guest::GuestAccess;
 use crate::scoped::{
-    BrokerRequestContext, CallerIdentity, ScopedBroker, value_uses_secret_template,
+    value_uses_secret_template, BrokerRequestContext, CallerIdentity, ScopedBroker,
 };
 use crate::util::{
-    opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field, scrub_detail,
-    sha256_hex, uuid_str,
+    opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field,
+    scrub_detail, sha256_hex, uuid_str,
 };
 
 /// Maximum tracked reviewed workflows per broker (`MAX_WORKFLOWS = 16`).
@@ -139,8 +139,8 @@ impl WorkflowAccess {
                 let manifest_val = env.obj.get("request").ok_or_else(|| {
                     proto_err(ErrorCode::InvalidRequest, "request manifest is required.")
                 })?;
-                let manifest: WorkflowManifest =
-                    serde_json::from_value(manifest_val.clone()).map_err(|e| {
+                let manifest: WorkflowManifest = serde_json::from_value(manifest_val.clone())
+                    .map_err(|e| {
                         proto_err(
                             ErrorCode::InvalidRequest,
                             format!("Invalid workflow manifest: {e}"),
@@ -162,20 +162,33 @@ impl WorkflowAccess {
                     env.obj,
                     &["version", "operation", "token", "workflow", "context"],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, false)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    false,
+                )?;
                 let wf_id = req_uuid_field(env.obj, "workflow")?;
                 self.status_workflow(&grant, &ctx.caller, wf_id)
             }
             "workflow_run" => {
                 reject_unknown_keys(
                     env.obj,
-                    &["version", "operation", "token", "workflow", "step", "context"],
+                    &[
+                        "version",
+                        "operation",
+                        "token",
+                        "workflow",
+                        "step",
+                        "context",
+                    ],
                 )?;
-                let grant =
-                    self.scoped
-                        .require_active_grant(&ctx.caller, env.token.as_deref(), true, true)?;
+                let grant = self.scoped.require_active_grant(
+                    &ctx.caller,
+                    env.token.as_deref(),
+                    true,
+                    true,
+                )?;
                 let wf_id = req_uuid_field(env.obj, "workflow")?;
                 let step_name = req_nonempty_str(env.obj, "step")?.to_owned();
                 self.run_step(
@@ -207,7 +220,8 @@ impl WorkflowAccess {
     ) -> BrokerResult<Value> {
         let origin_url = Destination::parse_https_origin(&manifest.origin)?.url();
         let digest = sha256_hex(
-            canonical_json_ascii(&serde_json::to_value(&manifest).unwrap_or(Value::Null))?.as_bytes(),
+            canonical_json_ascii(&serde_json::to_value(&manifest).unwrap_or(Value::Null))?
+                .as_bytes(),
         );
         let ttl_minutes = manifest.minutes.unwrap_or(DEFAULT_WORKFLOW_MINUTES);
 
@@ -338,7 +352,11 @@ impl WorkflowAccess {
                     .saturating_duration_since(ws.now())
                     .as_secs()
                     .max(1);
-                return Ok(workflow_summary_json(&existing.manifest.id, rem, &existing.receipts));
+                return Ok(workflow_summary_json(
+                    &existing.manifest.id,
+                    rem,
+                    &existing.receipts,
+                ));
             }
         }
 
@@ -382,7 +400,11 @@ impl WorkflowAccess {
                     cert_trust = Some((
                         curr_rev,
                         cert_fp.clone(),
-                        if auto_pins.is_empty() { pins } else { auto_pins },
+                        if auto_pins.is_empty() {
+                            pins
+                        } else {
+                            auto_pins
+                        },
                     ));
                 }
             }
@@ -537,7 +559,11 @@ impl WorkflowAccess {
             .saturating_duration_since(ws.now())
             .as_secs()
             .max(1);
-        Ok(workflow_summary_json(&uuid_str(rec.manifest.id), rem, &rec.receipts))
+        Ok(workflow_summary_json(
+            &uuid_str(rec.manifest.id),
+            rem,
+            &rec.receipts,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -634,7 +660,10 @@ impl WorkflowAccess {
                     proto_err(ErrorCode::WorkflowUnavailable, "Missing step receipt.")
                 })?;
                 let cmd = resolved_cmd.ok_or_else(|| {
-                    proto_err(ErrorCode::InvalidRequest, "Guest workflow step missing command.")
+                    proto_err(
+                        ErrorCode::InvalidRequest,
+                        "Guest workflow step missing command.",
+                    )
                 })?;
                 let mut guest_desc = resolved_request;
                 if let Some(obj) = guest_desc.as_object_mut() {
@@ -671,8 +700,12 @@ impl WorkflowAccess {
             }
             WorkflowStepKind::Write => {
                 let mut step_descriptor = Map::new();
-                step_descriptor.insert("type".to_owned(), Value::String("https_results".to_owned()));
-                step_descriptor.insert("origin".to_owned(), Value::String(rec_snapshot.origin.clone()));
+                step_descriptor
+                    .insert("type".to_owned(), Value::String("https_results".to_owned()));
+                step_descriptor.insert(
+                    "origin".to_owned(),
+                    Value::String(rec_snapshot.origin.clone()),
+                );
                 if let Some(ref cert) = rec_snapshot.manifest.certificate_sha256 {
                     step_descriptor
                         .insert("certificate_sha256".to_owned(), Value::String(cert.clone()));
@@ -779,14 +812,8 @@ impl WorkflowAccess {
                 ..Default::default()
             })?;
             st.activity.authorize(id, "Approved")?;
-            st.activity.advance_write(
-                &tok_str,
-                &rec_str,
-                "pending",
-                "dispatching",
-                None,
-                None,
-            )?;
+            st.activity
+                .advance_write(&tok_str, &rec_str, "pending", "dispatching", None, None)?;
             st.activity.dispatched(id)?;
             id
         };
@@ -795,7 +822,8 @@ impl WorkflowAccess {
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
             .await?;
-        self.scoped.check_params_against_secrets(raw_req, secrets_out)?;
+        self.scoped
+            .check_params_against_secrets(raw_req, secrets_out)?;
         let resp = self
             .scoped
             .transport_backend()
@@ -837,7 +865,9 @@ impl WorkflowAccess {
                                 FinishActivity {
                                     outcome: "Failed",
                                     status: Some(res.status as i64),
-                                    detail: Some("Captured step identifier mismatched expected_id."),
+                                    detail: Some(
+                                        "Captured step identifier mismatched expected_id.",
+                                    ),
                                     ..Default::default()
                                 },
                             );
@@ -855,8 +885,7 @@ impl WorkflowAccess {
                     CaptureValue::Int(n) => Value::Number((*n).into()),
                     CaptureValue::Text(s) => Value::String(s.clone()),
                 });
-                let is_ack =
-                    res.payload.get("acknowledged").and_then(Value::as_bool) == Some(true);
+                let is_ack = res.payload.get("acknowledged").and_then(Value::as_bool) == Some(true);
                 {
                     let st = self.scoped.lock_state();
                     st.activity.advance_write(
@@ -976,12 +1005,7 @@ impl WorkflowAccess {
         }
     }
 
-    fn mark_step_done(
-        &self,
-        wf_id: Uuid,
-        step_name: &str,
-        captured: Option<CaptureValue>,
-    ) {
+    fn mark_step_done(&self, wf_id: Uuid, step_name: &str, captured: Option<CaptureValue>) {
         let mut ws = self.state.lock();
         if let Some(rec) = ws.workflows.get_mut(&wf_id) {
             rec.completed.insert(step_name.to_owned());

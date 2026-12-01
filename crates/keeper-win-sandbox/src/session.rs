@@ -231,7 +231,10 @@ impl<B: ClipboardBackend + 'static> PasswordClipboard<B> {
     pub fn remaining_ttl(&self) -> Option<Duration> {
         let guard = self.state.lock();
         let at = guard.copied_at?;
-        Some(self.ttl.saturating_sub(Instant::now().saturating_duration_since(at)))
+        Some(
+            self.ttl
+                .saturating_sub(Instant::now().saturating_duration_since(at)),
+        )
     }
 
     /// Clears the owned clipboard entry (without clobbering unrelated newer clipboard contents).
@@ -457,8 +460,8 @@ pub mod windows_session {
     use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::System::RemoteDesktop::{
         WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
-        WTSUnRegisterSessionNotification, WTSSessionInfoEx, NOTIFY_FOR_THIS_SESSION,
-        WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTSSessionInfoEx, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION, WTSINFOEXW,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
         WTS_SESSIONSTATE_UNLOCK,
     };
     use windows::Win32::System::StationsAndDesktops::{
@@ -569,7 +572,10 @@ pub mod windows_session {
         if ok.is_err() {
             return SessionLockState::Unknown;
         }
-        let wide_len = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+        let wide_len = name_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(name_buf.len());
         let Ok(name) = String::from_utf16(&name_buf[..wide_len]) else {
             return SessionLockState::Unknown;
         };
@@ -697,7 +703,8 @@ pub mod windows_session {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
             }
 
-            if let Err(err) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
+            if let Err(err) =
+                unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
             {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -846,7 +853,9 @@ pub mod windows_session {
             if let Err(err) = GlobalUnlock(hglobal) {
                 if err.code().is_err() {
                     let _ = GlobalFree(hglobal);
-                    return Err(SandboxError::Clipboard(format!("GlobalUnlock failed: {err}")));
+                    return Err(SandboxError::Clipboard(format!(
+                        "GlobalUnlock failed: {err}"
+                    )));
                 }
             }
         }
@@ -927,7 +936,9 @@ pub mod windows_session {
                     let _ = GlobalFree(hhistory);
                     let _ = GlobalFree(hcloud);
                 }
-                return Err(SandboxError::Clipboard(format!("OpenClipboard failed: {err}")));
+                return Err(SandboxError::Clipboard(format!(
+                    "OpenClipboard failed: {err}"
+                )));
             }
             let clip_guard = ClipboardGuard;
 
@@ -1110,11 +1121,8 @@ mod tests {
     #[tokio::test]
     async fn newer_copy_cancels_older_timer() {
         let backend = Arc::new(MockClipboardBackend::new());
-        let clipboard = PasswordClipboard::with_timeout(
-            Arc::clone(&backend),
-            Duration::from_millis(80),
-            None,
-        );
+        let clipboard =
+            PasswordClipboard::with_timeout(Arc::clone(&backend), Duration::from_millis(80), None);
 
         assert!(clipboard.copy("first-pw", || true).unwrap());
         tokio::time::sleep(Duration::from_millis(40)).await;
