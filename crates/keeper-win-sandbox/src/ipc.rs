@@ -411,10 +411,10 @@ pub mod windows_pipe {
     use tokio::sync::Mutex;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE,
-        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-        WAIT_OBJECT_0, WIN32_ERROR,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+        ERROR_CANNOT_IMPERSONATE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -1130,22 +1130,26 @@ pub mod windows_pipe {
                 match unsafe { GetOverlappedResult(pipe, &overlapped, &mut read, false) } {
                     Ok(()) => Ok(read as usize),
                     Err(err) => {
-                        let io_err = std::io::Error::from(err);
-                        if matches!(io_err.raw_os_error(), Some(109 | 233)) {
+                        if matches!(
+                            WIN32_ERROR::from_error(&err),
+                            Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                        ) {
                             Ok(0)
                         } else {
-                            Err(io_err)
+                            Err(std::io::Error::from(err))
                         }
                     }
                 }
             }
             Err(err) => {
-                let io_err = std::io::Error::from(err);
-                if matches!(io_err.raw_os_error(), Some(109 | 233)) {
+                if matches!(
+                    WIN32_ERROR::from_error(&err),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                ) {
                     // ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233) => clean EOF
                     Ok(0)
                 } else {
-                    Err(io_err)
+                    Err(std::io::Error::from(err))
                 }
             }
         }
@@ -1247,11 +1251,14 @@ pub mod windows_pipe {
                     let _ = CancelIoEx(self.handle.raw(), None);
                 }
             }
-            if self.is_server_end && Arc::strong_count(&self.handle) == 1 {
-                unsafe {
-                    let _ = DisconnectNamedPipe(self.handle.raw());
-                }
-            }
+            // Note: Do NOT call `DisconnectNamedPipe` on normal drop. Each accepted client owns
+            // a dedicated non-reused pipe handle; Microsoft's `DisconnectNamedPipe` forcibly
+            // discards unread bytes buffered in the kernel pipe and returns ERROR_BROKEN_PIPE to
+            // clients (like `keeper-prompt.exe`) that have not finished calling `ReadFile`.
+            // Simply closing the handle via `OwnedHandle::drop` (`CloseHandle`) preserves all
+            // written bytes for the client to drain cleanly before observing EOF. Unauthorized
+            // peers are still forcibly disconnected explicitly via `DisconnectNamedPipe`.
+            let _ = self.is_server_end;
         }
     }
 
@@ -2079,6 +2086,41 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, SandboxError::UnauthorizedClient { .. }));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_server_drop_preserves_buffered_reply_for_delayed_client_read() {
+        let owner_sid = crate::paths::current_user_sid().unwrap();
+        let pipe_path = format!(
+            r"\\.\pipe\keeper-drop-buf-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let sddl = build_pipe_sddl(&owner_sid, &owner_sid).unwrap();
+        let cfg = PipeServerConfig::new(pipe_path.clone(), sddl, vec![owner_sid.clone()]).unwrap();
+        let server = windows_pipe::WindowsNamedPipeServer::bind(cfg).unwrap();
+
+        let ep = pipe_path.clone();
+        let expected_sid = owner_sid.clone();
+        let client_task = tokio::spawn(async move {
+            let client = windows_pipe::WindowsNamedPipeClient {
+                expected_server_sids: vec![expected_sid],
+            };
+            let mut stream = client.connect(&ep).await.unwrap();
+            // Simulate a delayed client read (e.g., keeper-prompt.exe under heavy load) AFTER
+            // the server has already written the reply and dropped its handle.
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let mut conn = server.accept().await.unwrap();
+        conn.write_all(b"buffered-secret-frame").await.unwrap();
+        drop(conn);
+
+        let received = client_task.await.unwrap();
+        assert_eq!(received, b"buffered-secret-frame");
     }
 
     #[cfg(windows)]

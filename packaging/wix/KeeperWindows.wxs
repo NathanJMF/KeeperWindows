@@ -59,6 +59,9 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/NathanJMF/KeeperWindows" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/NathanJMF/KeeperWindows" />
     <Property Id="ARPNOMODIFY" Value="yes" />
+    <!-- Never let Windows Installer Restart Manager shut down external IDE/agent hosts
+         (e.g. T3 Code, Antigravity, Claude Code) holding keeper-connect.exe open during upgrades. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Keeper">
@@ -98,10 +101,32 @@
       Execute="immediate"
       Return="ignore" />
 
+    <!-- Notice keeper-connect.exe is intentionally NOT terminated on upgrade/reinstall so active
+         MCP agent sessions survive upgrades and transparently reconnect when KeeperRunner restarts. -->
     <CustomAction
       Id="StopKeeperDesktopDeferred"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]cmd.exe /d /c "taskkill.exe /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; ping -n 2 127.0.0.1 &gt;nul &amp; taskkill.exe /F /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; taskkill.exe /F /IM keeper-vault-worker.exe /IM keeper-html-worker.exe /IM keeper-runner.exe /IM keeper-connect.exe /IM keeper-prompt.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0"'
+      ExeCommand='[System64Folder]cmd.exe /d /c "taskkill.exe /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; ping -n 2 127.0.0.1 &gt;nul &amp; taskkill.exe /F /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; taskkill.exe /F /IM keeper-vault-worker.exe /IM keeper-html-worker.exe /IM keeper-runner.exe /IM keeper-prompt.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- On full uninstall only (not upgrade), terminate any lingering keeper-connect.exe proxies. -->
+    <CustomAction
+      Id="StopKeeperConnectOnUninstall"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]cmd.exe /d /c "taskkill.exe /F /IM keeper-connect.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- On upgrade/reinstall, if an active agent still holds keeper-connect.exe open, rename it aside
+         (NTFS allows renaming a running .exe) so InstallFiles places the new binary cleanly with zero
+         file-in-use conflicts, zero reboot prompts, and zero killed agents. Also prune stale .prev copies. -->
+    <CustomAction
+      Id="StageInUseConnectExe"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$dir = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($dir -and (Test-Path -LiteralPath $dir)) [\{] Get-ChildItem -LiteralPath $dir -Filter &apos;keeper-connect.exe.prev.*&apos; -File -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] try [\{] [\[]IO.File[\]]::Delete($_.FullName) [\}] catch [\{][\}] [\}] ; $exe = Join-Path $dir &apos;keeper-connect.exe&apos;; if (Test-Path -LiteralPath $exe) [\{] $inUse = $false; try [\{] $fs = [\[]IO.File[\]]::Open($exe, [\[]IO.FileMode[\]]::Open, [\[]IO.FileAccess[\]]::ReadWrite, [\[]IO.FileShare[\]]::None); $fs.Close() [\}] catch [\{] $inUse = $true [\}] ; if ($inUse) [\{] try [\{] [\[]IO.File[\]]::Move($exe, (Join-Path $dir (&apos;keeper-connect.exe.prev.&apos; + [\[]Guid[\]]::NewGuid().ToString(&apos;N&apos;)))) [\}] catch [\{][\}] [\}] [\}] [\}] ; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
@@ -167,6 +192,8 @@
     <InstallExecuteSequence>
       <Custom Action="StopKeeperDesktopImmediate" Before="InstallValidate" />
       <Custom Action="StopKeeperDesktopDeferred" After="StopServices" />
+      <Custom Action="StopKeeperConnectOnUninstall" After="StopKeeperDesktopDeferred" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="StageInUseConnectExe" Before="InstallFiles" Condition='NOT REMOVE="ALL"' />
       <Custom Action="SetProgramDataAcl" Before="InstallFiles" Condition='NOT REMOVE="ALL"' />
       <Custom Action="ConfigureRunnerServiceSid" After="InstallServices" Condition='NOT REMOVE="ALL"' />
       <Custom Action="SetRunnerProfilesAcl" After="ConfigureRunnerServiceSid" Condition='NOT REMOVE="ALL"' />

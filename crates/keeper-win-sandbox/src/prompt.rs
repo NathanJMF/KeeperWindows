@@ -148,6 +148,10 @@ pub async fn serve_one_shot_prompt<S: LocalTransportServer>(
         .map_err(|_| SandboxError::Prompt("timed out sending prompt secret".into()))??;
     conn.flush().await?;
     let _ = conn.shutdown().await;
+    // Wait (bounded) for the client to finish draining the secret and close its end so
+    // the kernel pipe handle stays open until `keeper-prompt.exe` has read the full frame.
+    let mut eof = [0u8; 1];
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut eof)).await;
     Ok(())
 }
 
