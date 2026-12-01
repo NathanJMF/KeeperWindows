@@ -1417,6 +1417,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1460,6 +1461,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1531,6 +1533,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "keeper-broker",
  "keeper-core",
  "keeper-policy",
@@ -1538,13 +1545,20 @@ dependencies = [
  "keeper-vault",
  "keeper-win-sandbox",
  "parking_lot",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
  "uuid",
+ "webpki-roots 0.26.11",
  "zeroize",
 ]
 

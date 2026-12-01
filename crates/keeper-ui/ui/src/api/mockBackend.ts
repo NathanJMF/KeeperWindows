@@ -5,6 +5,8 @@ import type {
   AgentStatusDto,
   ClientIntegrationInstallResult,
   ClipboardCopyReceipt,
+  CreateEntryInput,
+  CreateGroupInput,
   EntryDetail,
   EntryRow,
   GrantRow,
@@ -14,6 +16,9 @@ import type {
   ReviewDecisionInput,
   ReviewDecisionOutcome,
   SettingsUpdateDto,
+  UpdateApplyOutcome,
+  UpdateCheckOutcome,
+  UpdateEntryInput,
   VaultSummary,
 } from "../types";
 
@@ -1246,5 +1251,161 @@ export class BrowserMockBackend {
     if (patch.resume_on_desktop_unlock !== undefined) s.resume_on_desktop_unlock = patch.resume_on_desktop_unlock;
     this.syncOptions(s);
     return structuredClone(s);
+  }
+
+  async createEntry(input: CreateEntryInput): Promise<EntryDetail> {
+    const title = input.title.trim();
+    if (!title) throw new Error("Entry title is required.");
+    const groups = this.groupsByVault[input.vault_id] ?? [];
+    const findNode = (nodes: GroupNode[]): GroupNode | null => {
+      for (const n of nodes) {
+        if (n.id === input.group_id) return n;
+        const nested = findNode(n.children);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const grp = findNode(groups);
+    if (!grp) throw new Error(`Group ${input.group_id} not found.`);
+    const id = `ent-${Math.random().toString(36).slice(2, 10)}`;
+    const now = Math.floor(Date.now() / 1000);
+    const detail: EntryDetail = {
+      id,
+      vault_id: input.vault_id,
+      group_id: grp.id,
+      group_path: [...grp.path],
+      title,
+      username: input.username,
+      url: input.url,
+      notes: input.notes,
+      created_at: now,
+      modified_at: now,
+      has_password: Boolean(input.generate_password || input.password),
+      has_totp: false,
+      totp_remaining_seconds: null,
+      custom_attribute_keys: [],
+      attachments: [],
+      actions: [],
+    };
+    this.entryDetails[id] = detail;
+    grp.entry_count += 1;
+    const vault = this.vaults.find((v) => v.id === input.vault_id);
+    if (vault) vault.entry_count += 1;
+    return structuredClone(detail);
+  }
+
+  async updateEntry(input: UpdateEntryInput): Promise<EntryDetail> {
+    const existing = this.entryDetails[input.entry_id];
+    if (!existing || existing.vault_id !== input.vault_id) {
+      throw new Error(`Entry ${input.entry_id} not found.`);
+    }
+    if (input.title !== undefined && input.title !== null) {
+      const trimmed = input.title.trim();
+      if (!trimmed) throw new Error("Entry title is required.");
+      existing.title = trimmed;
+    }
+    if (input.username !== undefined && input.username !== null) existing.username = input.username;
+    if (input.url !== undefined && input.url !== null) existing.url = input.url;
+    if (input.notes !== undefined && input.notes !== null) existing.notes = input.notes;
+    if (input.group_id) {
+      const findNode = (nodes: GroupNode[]): GroupNode | null => {
+        for (const n of nodes) {
+          if (n.id === input.group_id) return n;
+          const nested = findNode(n.children);
+          if (nested) return nested;
+        }
+        return null;
+      };
+      const grp = findNode(this.groupsByVault[input.vault_id] ?? []);
+      if (grp) {
+        existing.group_id = grp.id;
+        existing.group_path = [...grp.path];
+      }
+    }
+    if (input.generate_password || (input.password && input.password.length > 0)) {
+      existing.has_password = true;
+    }
+    existing.modified_at = Math.floor(Date.now() / 1000);
+    return structuredClone(existing);
+  }
+
+  async deleteEntry(vaultId: string, entryId: string): Promise<void> {
+    const existing = this.entryDetails[entryId];
+    if (!existing || existing.vault_id !== vaultId) {
+      throw new Error(`Entry ${entryId} not found.`);
+    }
+    delete this.entryDetails[entryId];
+    const vault = this.vaults.find((v) => v.id === vaultId);
+    if (vault && vault.entry_count > 0) vault.entry_count -= 1;
+  }
+
+  async createGroup(input: CreateGroupInput): Promise<GroupNode> {
+    const name = input.name.trim();
+    if (!name) throw new Error("Folder name is required.");
+    const list = this.groupsByVault[input.vault_id] ?? [];
+    this.groupsByVault[input.vault_id] = list;
+    const findNode = (nodes: GroupNode[]): GroupNode | null => {
+      for (const n of nodes) {
+        if (n.id === input.parent_id) return n;
+        const nested = findNode(n.children);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const parent = input.parent_id ? findNode(list) : null;
+    const node: GroupNode = {
+      id: `grp-${Math.random().toString(36).slice(2, 10)}`,
+      vault_id: input.vault_id,
+      parent_id: parent ? parent.id : null,
+      name,
+      path: parent ? [...parent.path, name] : [name],
+      entry_count: 0,
+      children: [],
+    };
+    if (parent) parent.children.push(node);
+    else list.push(node);
+    const vault = this.vaults.find((v) => v.id === input.vault_id);
+    if (vault) vault.group_count += 1;
+    return structuredClone(node);
+  }
+
+  async deleteGroup(vaultId: string, groupId: string): Promise<void> {
+    const list = this.groupsByVault[vaultId] ?? [];
+    const removeFrom = (nodes: GroupNode[]): boolean => {
+      const idx = nodes.findIndex((n) => n.id === groupId);
+      if (idx >= 0) {
+        nodes.splice(idx, 1);
+        return true;
+      }
+      return nodes.some((n) => removeFrom(n.children));
+    };
+    if (!removeFrom(list)) throw new Error(`Group ${groupId} not found.`);
+  }
+
+  async checkForUpdates(): Promise<UpdateCheckOutcome> {
+    return {
+      current_version: "0.1.0",
+      latest_version: "0.1.0",
+      status: "up_to_date",
+      repository_url: "https://github.com/NathanJMF/KeeperWindows.git",
+      release_url: "https://github.com/NathanJMF/KeeperWindows/releases/latest",
+      checked_at: Math.floor(Date.now() / 1000),
+      non_destructive: true,
+      notes: "KeeperWindows 0.1.0 is up to date (browser preview mode).",
+      msi_download_url: null,
+      msi_sha256: null,
+    };
+  }
+
+  async applyUpdate(
+    _downloadUrl: string,
+    expectedSha256: string | null,
+  ): Promise<UpdateApplyOutcome> {
+    return {
+      started: false,
+      downloaded_path: "",
+      sha256: expectedSha256 ?? "",
+      message: "Update installation is disabled in browser preview mode.",
+    };
   }
 }

@@ -3348,11 +3348,11 @@ fn initialize_token_file(parent: &Path, target: &Path) -> Result<(), CliError> {
     let temp_name = format!(".token-{}", Uuid::new_v4().simple());
     let temp_path = parent.join(temp_name);
 
-    let mut token_bytes = [0u8; 32];
+    let mut token_bytes = zeroize::Zeroizing::new([0u8; 32]);
     token_bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     token_bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-    let token_hex = hex::encode(token_bytes);
-    let mut payload = token_hex.into_bytes();
+    let token_hex = zeroize::Zeroizing::new(hex::encode(*token_bytes));
+    let mut payload = zeroize::Zeroizing::new(token_hex.as_bytes().to_vec());
     payload.push(b'\n');
 
     let mut opts = OpenOptions::new();
@@ -3385,7 +3385,7 @@ fn initialize_token_file(parent: &Path, target: &Path) -> Result<(), CliError> {
 
 fn read_validated_token(mut file: File) -> Result<String, CliError> {
     let err = || CliError::protocol(ErrorCode::TokenStorage, None);
-    let mut buf = Vec::with_capacity(66);
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(66));
     std::io::Read::by_ref(&mut file)
         .take(66)
         .read_to_end(&mut buf)

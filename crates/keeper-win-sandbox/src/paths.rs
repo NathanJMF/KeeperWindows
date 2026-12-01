@@ -13,6 +13,14 @@ use crate::{Result, SandboxError};
 pub const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
+/// Windows SCM service name for the OS-isolated Keeper MCP runner (`NT SERVICE\KeeperRunner`).
+pub const KEEPER_RUNNER_SERVICE_NAME: &str = "KeeperRunner";
+
+/// Deterministic Windows Virtual Service Account SID (`sc.exe showsid KeeperRunner`) derived from
+/// `SHA-1(UTF-16LE("KEEPERRUNNER"))` under `NT SERVICE` (`S-1-5-80-...`).
+pub const KEEPER_RUNNER_SERVICE_SID: &str =
+    "S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897";
+
 /// `NT AUTHORITY\SYSTEM` SID.
 pub const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 

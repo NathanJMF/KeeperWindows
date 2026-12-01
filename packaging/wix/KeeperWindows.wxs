@@ -69,6 +69,7 @@
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="KeeperProgramDataDir" Name="Keeper">
         <Directory Id="KeeperProgramDataBinDir" Name="bin" />
+        <Directory Id="KeeperRunnerProfilesDir" Name="runner-profiles" />
       </Directory>
     </StandardDirectory>
 
@@ -100,7 +101,7 @@
     <CustomAction
       Id="StopKeeperDesktopDeferred"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]cmd.exe /d /c "taskkill.exe /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; ping -n 2 127.0.0.1 &gt;nul &amp; taskkill.exe /F /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; exit /b 0"'
+      ExeCommand='[System64Folder]cmd.exe /d /c "taskkill.exe /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; ping -n 2 127.0.0.1 &gt;nul &amp; taskkill.exe /F /IM keeper.exe /T &gt;nul 2&gt;&amp;1 &amp; taskkill.exe /F /IM keeper-vault-worker.exe /IM keeper-html-worker.exe /IM keeper-runner.exe /IM keeper-connect.exe /IM keeper-prompt.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0"'
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
@@ -113,13 +114,44 @@
       Impersonate="no"
       Return="check" />
 
+    <!-- Lock C:\ProgramData\Keeper\runner-profiles exclusively to NT SERVICE\KeeperRunner + SYSTEM + Administrators
+         so non-elevated user-session agents cannot read other tasks' bearer tokens off disk. -->
+    <CustomAction
+      Id="SetRunnerProfilesAcl"
+      Directory="KeeperRunnerProfilesDir"
+      ExeCommand='[System64Folder]icacls.exe "." /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897:(OI)(CI)F"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="check" />
+
+    <!-- Enable the deterministic Windows Virtual Service Account SID (S-1-5-80-676917887-...) on KeeperRunner. -->
+    <CustomAction
+      Id="ConfigureRunnerServiceSid"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]sc.exe sidtype KeeperRunner unrestricted'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <!-- When KEEPER_OWNER_SID was not explicitly passed, prefer the interactive desktop explorer.exe user SID
-         (avoiding binding the service to a separate UAC split-admin account), falling back to [KEEPER_OWNER_SID].
+         (avoiding binding services to a separate UAC split-admin account), falling back to [KEEPER_OWNER_SID].
+         Uses Start-Process sc.exe (ChangeServiceConfigW) so SCM updates immediately before StartServices without reboot.
          NOTE: MSI Formatted strings require escaping literal {, }, [, ] as [\{], [\}], [\[] and [\]]. -->
     <CustomAction
       Id="ResolveInteractiveOwnerSid"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$fallback = &apos;[KEEPER_OWNER_SID]&apos;; $sid = $null; try [\{] $expl = Get-CimInstance Win32_Process -Filter &apos;Name=&apos;&apos;explorer.exe&apos;&apos;&apos; -ErrorAction Stop; foreach ($p in $expl) [\{] $r = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; if ($r -and $r.Sid -match &apos;^S-1-5-21-&apos;) [\{] $sid = $r.Sid; break [\}] [\}] [\}] catch [\{][\}] ; if (-not $sid) [\{] try [\{] $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName; if ($u) [\{] $s = ([\[]System.Security.Principal.NTAccount[\]]$u).Translate([\[]System.Security.Principal.SecurityIdentifier[\]]).Value; if ($s -match &apos;^S-1-5-21-&apos;) [\{] $sid = $s [\}] [\}] [\}] catch [\{][\}] [\}] ; if (-not $sid) [\{] $sid = $fallback [\}] ; if ($sid -and ($sid -ne $fallback)) [\{] $q = [\[]char[\]]34; $bin = $q + &apos;[INSTALLFOLDER]keeper-service.exe&apos; + $q + &apos; --service KeeperWfpHelper --owner-sid &apos; + $sid; Set-ItemProperty -Path &apos;HKLM:\SYSTEM\CurrentControlSet\Services\KeeperWfpHelper&apos; -Name ImagePath -Value $bin [\}] ; exit 0"'
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$fallback = &apos;[KEEPER_OWNER_SID]&apos;; $sid = $null; try [\{] $expl = Get-CimInstance Win32_Process -Filter &apos;Name=&apos;&apos;explorer.exe&apos;&apos;&apos; -ErrorAction Stop; foreach ($p in $expl) [\{] $r = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; if ($r -and $r.Sid -match &apos;^S-1-5-21-&apos;) [\{] $sid = $r.Sid; break [\}] [\}] [\}] catch [\{][\}] ; if (-not $sid) [\{] try [\{] $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName; if ($u) [\{] $s = ([\[]System.Security.Principal.NTAccount[\]]$u).Translate([\[]System.Security.Principal.SecurityIdentifier[\]]).Value; if ($s -match &apos;^S-1-5-21-&apos;) [\{] $sid = $s [\}] [\}] [\}] catch [\{][\}] [\}] ; if (-not $sid) [\{] $sid = $fallback [\}] ; if ($sid -and ($sid -ne $fallback)) [\{] $wfpArg = &apos;config KeeperWfpHelper binPath= &quot;\&quot;[INSTALLFOLDER]keeper-service.exe\&quot; --service KeeperWfpHelper --owner-sid &apos; + $sid + &apos;&quot;&apos;; Start-Process -FilePath &apos;[System64Folder]sc.exe&apos; -ArgumentList $wfpArg -Wait -NoNewWindow; $runArg = &apos;config KeeperRunner binPath= &quot;\&quot;[INSTALLFOLDER]keeper-runner.exe\&quot; --service KeeperRunner --owner-sid &apos; + $sid + &apos; --project-profiles \&quot;[KeeperRunnerProfilesDir].\&quot; --connection-profiles&quot;&apos;; Start-Process -FilePath &apos;[System64Folder]sc.exe&apos; -ArgumentList $runArg -Wait -NoNewWindow [\}] ; exit 0"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- On full uninstall (not upgrade), completely remove C:\ProgramData\Keeper (including any
+         NT SERVICE\KeeperRunner-owned token subdirectories with protected DACLs) and C:\Program Files\Keeper
+         using top-down ownership takeover so uninstall leaves zero remnants behind. -->
+    <CustomAction
+      Id="CleanupProgramDataOnUninstall"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($p) [\{] &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-18&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; if (Test-Path -LiteralPath $p -PathType Container) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object [\{] Unlock-Tree $_.FullName [\}] [\}] [\}] ; $pd = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if ($pd -and (Test-Path -LiteralPath $pd)) [\{] Unlock-Tree $pd; Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue [\}] ; $inst = &apos;[INSTALLFOLDER]&apos;.TrimEnd(&apos;\&apos;); if ($inst -and (Test-Path -LiteralPath $inst)) [\{] Remove-Item -LiteralPath $inst -Recurse -Force -ErrorAction SilentlyContinue [\}] ; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="ignore" />
@@ -128,7 +160,10 @@
       <Custom Action="StopKeeperDesktopImmediate" Before="InstallValidate" />
       <Custom Action="StopKeeperDesktopDeferred" After="StopServices" />
       <Custom Action="SetProgramDataAcl" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
-      <Custom Action="ResolveInteractiveOwnerSid" After="InstallServices" Condition='NOT REMOVE="ALL" AND NOT KEEPER_OWNER_SID_EXPLICIT' />
+      <Custom Action="ConfigureRunnerServiceSid" After="InstallServices" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="SetRunnerProfilesAcl" After="ConfigureRunnerServiceSid" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="ResolveInteractiveOwnerSid" After="SetRunnerProfilesAcl" Condition='NOT REMOVE="ALL" AND NOT KEEPER_OWNER_SID_EXPLICIT' />
+      <Custom Action="CleanupProgramDataOnUninstall" After="RemoveFolders" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
     </InstallExecuteSequence>
   </Package>
 
@@ -185,6 +220,24 @@
 
       <Component Id="KeeperRunnerComponent" Guid="A25FC948-6390-457D-B92B-C7047A698299">
         <File Id="KeeperRunnerExe" Name="keeper-runner.exe" Source="$(var.BinDir)\keeper-runner.exe" KeyPath="yes" />
+        <ServiceInstall
+          Id="KeeperRunnerServiceInstall"
+          Name="KeeperRunner"
+          DisplayName="Keeper Isolated MCP Runner"
+          Description="OS-isolated MCP runner service storing per-profile Keeper bearer tokens under NT SERVICE\KeeperRunner."
+          Type="ownProcess"
+          Start="auto"
+          ErrorControl="normal"
+          Account="NT SERVICE\KeeperRunner"
+          Arguments='--service KeeperRunner --owner-sid [KEEPER_OWNER_SID] --project-profiles "[KeeperRunnerProfilesDir]." --connection-profiles'
+          Vital="no" />
+        <ServiceControl
+          Id="KeeperRunnerServiceControl"
+          Name="KeeperRunner"
+          Start="install"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
       </Component>
 
       <Component Id="KeeperConnectComponent" Guid="B360DA59-74A1-468E-AA3C-D8158B7A93AA">
@@ -206,6 +259,8 @@
           Name="keeper-prompt.exe"
           Source="$(var.BinDir)\keeper-prompt.exe"
           KeyPath="yes" />
+        <CreateFolder Directory="KeeperRunnerProfilesDir" />
+        <RemoveFolder Id="RemoveKeeperRunnerProfilesDir" Directory="KeeperRunnerProfilesDir" On="uninstall" />
         <RemoveFolder Id="RemoveKeeperProgramDataBin" On="uninstall" />
         <RemoveFolder Id="RemoveKeeperProgramDataRoot" Directory="KeeperProgramDataDir" On="uninstall" />
       </Component>
@@ -222,6 +277,8 @@
           Icon="KeeperAppIcon"
           Advertise="no" />
         <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveRegistryKey Root="HKLM" Key="Software\Keeper" Action="removeOnUninstall" />
         <RegistryValue
           Root="HKLM"
           Key="Software\Keeper\Installer"

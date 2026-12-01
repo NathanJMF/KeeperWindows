@@ -207,4 +207,55 @@ describe("SettingsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove Vault" }));
     await waitFor(() => expect(onRemoveVault).toHaveBeenCalledWith("vault-1"));
   });
+
+  it("checks for updates and launches verified MSI install from the Updates tab", async () => {
+    const onCheckForUpdates = vi.fn().mockResolvedValue({
+      current_version: "0.1.0",
+      latest_version: "0.2.0",
+      status: "update_available",
+      repository_url: "https://github.com/NathanJMF/KeeperWindows.git",
+      release_url: "https://github.com/NathanJMF/KeeperWindows/releases/tag/v0.2.0",
+      checked_at: 1764346000,
+      non_destructive: true,
+      notes: "KeeperWindows 0.2.0 is available.",
+      msi_download_url:
+        "https://github.com/NathanJMF/KeeperWindows/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
+      msi_sha256: "a".repeat(64),
+    });
+    const onApplyUpdate = vi.fn().mockResolvedValue({
+      started: true,
+      downloaded_path: "C:\\Users\\owner\\AppData\\Local\\Keeper\\updates\\KeeperWindows.msi",
+      sha256: "a".repeat(64),
+      message: "Verified MSI downloaded and Windows Installer started.",
+    });
+
+    render(
+      <SettingsModal
+        settings={makeSettings()}
+        vaults={sampleVaults}
+        onClose={vi.fn()}
+        onUpdateSettings={vi.fn().mockResolvedValue(undefined)}
+        onLockVault={vi.fn().mockResolvedValue(undefined)}
+        onUnlockVault={vi.fn().mockResolvedValue(undefined)}
+        onAddVault={vi.fn()}
+        onRemoveVault={vi.fn().mockResolvedValue(undefined)}
+        onCheckForUpdates={onCheckForUpdates}
+        onApplyUpdate={onApplyUpdate}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Updates$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Check for Updates" }));
+    await waitFor(() => expect(onCheckForUpdates).toHaveBeenCalled());
+    expect(screen.getByText(/Update Available \(0\.2\.0\)/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Download & Install Update" }));
+    await waitFor(() =>
+      expect(onApplyUpdate).toHaveBeenCalledWith(
+        "https://github.com/NathanJMF/KeeperWindows/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
+        "a".repeat(64),
+      ),
+    );
+    expect(screen.getByText(/Verified MSI downloaded and Windows Installer started/i)).toBeTruthy();
+  });
 });

@@ -15,7 +15,11 @@ use zeroize::Zeroizing;
 
 use crate::security::{
     require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind, ReviewModalGuard,
-    ReviewSecurityError, ValidatedReviewDecision,
+    ReviewSecurityError, SecretInput, ValidatedReviewDecision,
+};
+use crate::updates::{
+    UpdateApplyOutcome, UpdateCheckOutcome, UpdateStatus, DEFAULT_RELEASE_FEED_URL,
+    DEFAULT_UPSTREAM_REPO,
 };
 
 /// Default token lifespan in days matching Linux `DEFAULT_TOKEN_LIFESPAN_DAYS`.
@@ -451,6 +455,54 @@ pub struct ClipboardCopyReceipt {
     pub message: String,
 }
 
+/// Owner request to create a new KeePass entry inside an unlocked vault.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateEntryInput {
+    pub vault_id: String,
+    pub group_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub password: Option<SecretInput>,
+    #[serde(default)]
+    pub generate_password: bool,
+}
+
+/// Owner request to update an existing KeePass entry inside an unlocked vault.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateEntryInput {
+    pub vault_id: String,
+    pub entry_id: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub password: Option<SecretInput>,
+    #[serde(default)]
+    pub generate_password: bool,
+}
+
+/// Owner request to create a new KeePass group (folder) inside an unlocked vault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupInput {
+    pub vault_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub name: String,
+}
+
 /// Result returned after [`WorkspaceService::submit_review_decision`] succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecisionOutcome {
@@ -503,6 +555,17 @@ pub trait WorkspaceService: Send + Sync {
         key_file_path: Option<String>,
     ) -> Result<VaultSummary, ServiceError>;
     async fn remove_vault(&self, vault_id: &str) -> Result<(), ServiceError>;
+    async fn create_entry(&self, input: CreateEntryInput) -> Result<EntryDetail, ServiceError>;
+    async fn update_entry(&self, input: UpdateEntryInput) -> Result<EntryDetail, ServiceError>;
+    async fn delete_entry(&self, vault_id: &str, entry_id: &str) -> Result<(), ServiceError>;
+    async fn create_group(&self, input: CreateGroupInput) -> Result<GroupNode, ServiceError>;
+    async fn delete_group(&self, vault_id: &str, group_id: &str) -> Result<(), ServiceError>;
+    async fn check_for_updates(&self) -> Result<UpdateCheckOutcome, ServiceError>;
+    async fn apply_update(
+        &self,
+        download_url: String,
+        expected_sha256: Option<String>,
+    ) -> Result<UpdateApplyOutcome, ServiceError>;
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError>;
     async fn list_grants(&self, query: Option<&str>) -> Result<Vec<GrantRow>, ServiceError>;
     async fn extend_grant(
@@ -2044,6 +2107,252 @@ impl WorkspaceService for MockWorkspaceService {
             }
         }
         Ok(compute_status(&mut guard, current_epoch_secs()))
+    }
+
+    async fn create_entry(&self, input: CreateEntryInput) -> Result<EntryDetail, ServiceError> {
+        let title = input.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(ServiceError::Validation("Entry title is required.".into()));
+        }
+        let now_secs = current_epoch_secs();
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let vault = guard
+            .vaults
+            .get_mut(&input.vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.vault_id)))?;
+        if vault.summary.locked {
+            return Err(ServiceError::Locked(vault.summary.name.clone()));
+        }
+        let group = vault
+            .groups
+            .iter()
+            .find(|g| g.id == input.group_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::NotFound(format!("Group {}", input.group_id)))?;
+        let new_id = format!("ent-{}", uuid::Uuid::new_v4().simple());
+        let password_val = if input.generate_password {
+            Zeroizing::new(format!("Gen!{}", uuid::Uuid::new_v4().simple()))
+        } else {
+            Zeroizing::new(
+                input
+                    .password
+                    .as_ref()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default(),
+            )
+        };
+        let detail = EntryDetail {
+            id: new_id,
+            vault_id: input.vault_id.clone(),
+            group_id: group.id,
+            group_path: group.path,
+            title,
+            username: input.username,
+            url: input.url,
+            notes: input.notes,
+            created_at: Some(now_secs),
+            modified_at: Some(now_secs),
+            has_password: !password_val.is_empty(),
+            has_totp: false,
+            totp_remaining_seconds: None,
+            custom_attribute_keys: Vec::new(),
+            attachments: Vec::new(),
+            actions: Vec::new(),
+        };
+        vault.entries.push(MockEntrySecret {
+            detail: detail.clone(),
+            password: password_val,
+            totp_code: None,
+        });
+        vault.summary.entry_count = vault.entries.len();
+        Ok(detail)
+    }
+
+    async fn update_entry(&self, input: UpdateEntryInput) -> Result<EntryDetail, ServiceError> {
+        let now_secs = current_epoch_secs();
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let vault = guard
+            .vaults
+            .get_mut(&input.vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.vault_id)))?;
+        if vault.summary.locked {
+            return Err(ServiceError::Locked(vault.summary.name.clone()));
+        }
+        let target_group = if let Some(ref gid) = input.group_id {
+            Some(
+                vault
+                    .groups
+                    .iter()
+                    .find(|g| g.id == *gid)
+                    .cloned()
+                    .ok_or_else(|| ServiceError::NotFound(format!("Group {gid}")))?,
+            )
+        } else {
+            None
+        };
+        let entry = vault
+            .entries
+            .iter_mut()
+            .find(|e| e.detail.id == input.entry_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Entry {}", input.entry_id)))?;
+        if let Some(title) = input.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ServiceError::Validation("Entry title is required.".into()));
+            }
+            entry.detail.title = trimmed.to_owned();
+        }
+        if let Some(username) = input.username {
+            entry.detail.username = username;
+        }
+        if let Some(url) = input.url {
+            entry.detail.url = url;
+        }
+        if let Some(notes) = input.notes {
+            entry.detail.notes = notes;
+        }
+        if let Some(grp) = target_group {
+            entry.detail.group_id = grp.id;
+            entry.detail.group_path = grp.path;
+        }
+        if input.generate_password {
+            entry.password = Zeroizing::new(format!("Gen!{}", uuid::Uuid::new_v4().simple()));
+            entry.detail.has_password = true;
+        } else if let Some(pw) = input.password {
+            entry.password = Zeroizing::new(pw.as_str().to_owned());
+            entry.detail.has_password = !entry.password.is_empty();
+        }
+        entry.detail.modified_at = Some(now_secs);
+        Ok(entry.detail.clone())
+    }
+
+    async fn delete_entry(&self, vault_id: &str, entry_id: &str) -> Result<(), ServiceError> {
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let vault = guard
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
+        if vault.summary.locked {
+            return Err(ServiceError::Locked(vault.summary.name.clone()));
+        }
+        let before = vault.entries.len();
+        vault.entries.retain(|e| e.detail.id != entry_id);
+        if vault.entries.len() == before {
+            return Err(ServiceError::NotFound(format!("Entry {entry_id}")));
+        }
+        vault.summary.entry_count = vault.entries.len();
+        Ok(())
+    }
+
+    async fn create_group(&self, input: CreateGroupInput) -> Result<GroupNode, ServiceError> {
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(ServiceError::Validation("Folder name is required.".into()));
+        }
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let vault = guard
+            .vaults
+            .get_mut(&input.vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.vault_id)))?;
+        if vault.summary.locked {
+            return Err(ServiceError::Locked(vault.summary.name.clone()));
+        }
+        let mut path = if let Some(ref pid) = input.parent_id {
+            vault
+                .groups
+                .iter()
+                .find(|g| g.id == *pid)
+                .ok_or_else(|| ServiceError::NotFound(format!("Group {pid}")))?
+                .path
+                .clone()
+        } else {
+            Vec::new()
+        };
+        path.push(name.clone());
+        let id = format!("grp-{}", uuid::Uuid::new_v4().simple());
+        vault.groups.push(RawMockGroup {
+            id: id.clone(),
+            parent_id: input.parent_id.clone(),
+            name: name.clone(),
+            path: path.clone(),
+        });
+        vault.summary.group_count = vault.groups.len();
+        Ok(GroupNode {
+            id,
+            vault_id: input.vault_id,
+            parent_id: input.parent_id,
+            name,
+            path,
+            entry_count: 0,
+            children: Vec::new(),
+        })
+    }
+
+    async fn delete_group(&self, vault_id: &str, group_id: &str) -> Result<(), ServiceError> {
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let vault = guard
+            .vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Vault {vault_id}")))?;
+        if vault.summary.locked {
+            return Err(ServiceError::Locked(vault.summary.name.clone()));
+        }
+        let before = vault.groups.len();
+        vault.groups.retain(|g| g.id != group_id);
+        if vault.groups.len() == before {
+            return Err(ServiceError::NotFound(format!("Group {group_id}")));
+        }
+        vault.entries.retain(|e| e.detail.group_id != group_id);
+        vault.summary.group_count = vault.groups.len();
+        vault.summary.entry_count = vault.entries.len();
+        Ok(())
+    }
+
+    async fn check_for_updates(&self) -> Result<UpdateCheckOutcome, ServiceError> {
+        let now_secs = current_epoch_secs();
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        Ok(UpdateCheckOutcome {
+            current_version: current.clone(),
+            latest_version: Some(current.clone()),
+            status: UpdateStatus::UpToDate,
+            repository_url: DEFAULT_UPSTREAM_REPO.to_owned(),
+            release_url: DEFAULT_RELEASE_FEED_URL.to_owned(),
+            checked_at: now_secs,
+            non_destructive: true,
+            notes: format!("KeeperWindows {current} is up to date (demo preview mode)."),
+            msi_download_url: None,
+            msi_sha256: None,
+        })
+    }
+
+    async fn apply_update(
+        &self,
+        download_url: String,
+        expected_sha256: Option<String>,
+    ) -> Result<UpdateApplyOutcome, ServiceError> {
+        crate::updates::validate_trusted_update_url(&download_url)
+            .map_err(|e| ServiceError::Validation(e.to_string()))?;
+        Ok(UpdateApplyOutcome {
+            started: false,
+            downloaded_path: String::new(),
+            sha256: expected_sha256.unwrap_or_default(),
+            message: "Update installation is disabled in demo preview mode.".to_owned(),
+        })
     }
 
     fn has_active_review_modal(&self) -> bool {

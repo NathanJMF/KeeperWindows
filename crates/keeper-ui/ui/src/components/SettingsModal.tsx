@@ -4,6 +4,8 @@ import type {
   AgentClientSnippetDto,
   ClientIntegrationInstallResult,
   SettingsUpdateDto,
+  UpdateApplyOutcome,
+  UpdateCheckOutcome,
   VaultSummary,
 } from "../types";
 import { CloseIcon, CopyIcon, NetworkIcon, ShieldIcon, TrashIcon, VaultIcon } from "./Icons";
@@ -19,9 +21,11 @@ interface SettingsModalProps {
   onAddVault: () => void;
   onRemoveVault: (vaultId: string) => Promise<void>;
   onInstallClientIntegration?: (clientId: string) => Promise<ClientIntegrationInstallResult>;
+  onCheckForUpdates?: () => Promise<UpdateCheckOutcome>;
+  onApplyUpdate?: (downloadUrl: string, expectedSha256?: string | null) => Promise<UpdateApplyOutcome>;
 }
 
-type SettingsTab = "auto-approve" | "vaults" | "connect-agent";
+type SettingsTab = "auto-approve" | "vaults" | "connect-agent" | "updates";
 
 interface SwitchRowProps {
   label: string;
@@ -93,6 +97,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAddVault,
   onRemoveVault,
   onInstallClientIntegration,
+  onCheckForUpdates,
+  onApplyUpdate,
 }) => {
   const [tab, setTab] = useState<SettingsTab>("auto-approve");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -102,6 +108,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [clientStatusById, setClientStatusById] = useState<
     Record<string, { ok: boolean; message: string }>
   >({});
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckOutcome | null>(null);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateApplyResult, setUpdateApplyResult] = useState<UpdateApplyOutcome | null>(null);
+
+  const allAutoApproveEnabled =
+    !settings.review_usage &&
+    settings.action_options.every((o) => o.enabled) &&
+    settings.guest_options.every((o) => o.enabled) &&
+    settings.scoped_options.every((o) => o.enabled && o.available) &&
+    settings.token_auto_approval_acknowledged &&
+    settings.token_danger_options.every((o) => o.enabled);
 
   const applyPatch = async (patch: SettingsUpdateDto) => {
     setErrorMsg(null);
@@ -185,6 +203,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <NetworkIcon size={15} />
               Connect an Agent
             </button>
+            <button
+              type="button"
+              className={`keeper-settings-nav-btn ${tab === "updates" ? "active" : ""}`}
+              onClick={() => setTab("updates")}
+            >
+              <ShieldIcon size={15} />
+              Updates
+            </button>
           </nav>
 
           <div className="keeper-settings-content">
@@ -206,10 +232,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="keeper-settings-card">
                   <SwitchRow
                     label="Request Pop-Ups"
-                    description="Show a review dialog when an agent request needs your decision."
+                    description="Show a review dialog when an agent request needs your decision. Turn off to queue any manual reviews silently in Access without pop-up windows."
                     checked={settings.request_popups}
                     onChange={(next) => void applyPatch({ request_popups: next })}
                   />
+                  {allAutoApproveEnabled && (
+                    <div className="keeper-muted" style={{ fontSize: 12.5, paddingTop: 4 }}>
+                      All auto-approve switches are active: unambiguous requests on unlocked vaults approve automatically without pop-ups.
+                    </div>
+                  )}
                 </div>
 
                 <div className="keeper-settings-card">
@@ -614,6 +645,126 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {copiedKey === "toml" ? "Copied TOML" : "Copy TOML"}
                     </button>
                   </div>
+                </div>
+              </>
+            )}
+
+            {tab === "updates" && (
+              <>
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <div className="keeper-section-icon">
+                    <ShieldIcon size={20} />
+                  </div>
+                  <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Updates</h2>
+                </div>
+
+                <div className="keeper-settings-card">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                    <div>
+                      <strong>KeeperWindows Releases</strong>
+                      <div className="keeper-muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                        Checks GitHub Releases (NathanJMF/KeeperWindows) and verifies the MSI SHA-256 checksum before launching Windows Installer.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="keeper-btn keeper-btn-primary"
+                      disabled={checkingUpdates || !onCheckForUpdates}
+                      onClick={async () => {
+                        if (!onCheckForUpdates) return;
+                        setCheckingUpdates(true);
+                        setErrorMsg(null);
+                        setUpdateApplyResult(null);
+                        try {
+                          const res = await onCheckForUpdates();
+                          setUpdateCheckResult(res);
+                        } catch (err) {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setCheckingUpdates(false);
+                        }
+                      }}
+                    >
+                      {checkingUpdates ? "Checking..." : "Check for Updates"}
+                    </button>
+                  </div>
+
+                  {updateCheckResult && (
+                    <div
+                      style={{
+                        borderTop: "1px solid var(--keeper-line)",
+                        paddingTop: 10,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span
+                          className={`keeper-badge ${
+                            updateCheckResult.status === "update_available"
+                              ? "accent"
+                              : updateCheckResult.status === "up_to_date"
+                                ? "success"
+                                : "muted"
+                          }`}
+                        >
+                          {updateCheckResult.status === "update_available"
+                            ? `Update Available (${updateCheckResult.latest_version ?? "new"})`
+                            : updateCheckResult.status === "up_to_date"
+                              ? "Up to Date"
+                              : updateCheckResult.status === "ahead_of_release"
+                                ? "Ahead of Release"
+                                : "Check Skipped"}
+                        </span>
+                        <span className="keeper-muted" style={{ fontSize: 12.5 }}>
+                          Installed: v{updateCheckResult.current_version}
+                          {updateCheckResult.latest_version ? ` · Latest: v${updateCheckResult.latest_version}` : ""}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 13 }}>{updateCheckResult.notes}</div>
+                      {updateCheckResult.msi_sha256 && (
+                        <div className="keeper-muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                          SHA-256: <code>{updateCheckResult.msi_sha256}</code>
+                        </div>
+                      )}
+                      {updateCheckResult.status === "update_available" &&
+                        updateCheckResult.msi_download_url &&
+                        onApplyUpdate && (
+                          <div>
+                            <button
+                              type="button"
+                              className="keeper-btn keeper-btn-primary"
+                              disabled={applyingUpdate}
+                              onClick={async () => {
+                                if (!updateCheckResult.msi_download_url) return;
+                                setApplyingUpdate(true);
+                                setErrorMsg(null);
+                                try {
+                                  const applied = await onApplyUpdate(
+                                    updateCheckResult.msi_download_url,
+                                    updateCheckResult.msi_sha256 ?? null,
+                                  );
+                                  setUpdateApplyResult(applied);
+                                } catch (err) {
+                                  setErrorMsg(err instanceof Error ? err.message : String(err));
+                                } finally {
+                                  setApplyingUpdate(false);
+                                }
+                              }}
+                            >
+                              {applyingUpdate ? "Downloading & Verifying..." : "Download & Install Update"}
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  )}
+
+                  {updateApplyResult && (
+                    <div className="keeper-notice" style={{ marginTop: 4 }}>
+                      <span>{updateApplyResult.message}</span>
+                    </div>
+                  )}
                 </div>
               </>
             )}

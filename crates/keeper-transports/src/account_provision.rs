@@ -260,6 +260,10 @@ pub async fn provision_account(
         descriptor: request.descriptor.clone(),
         upload: None,
         session_cache_key: None,
+        vault_id: None,
+        entry_id: None,
+        use_revision: None,
+        allow_username: request.allow_username,
         secret: request.secret.clone(),
     };
     let desc = parse_and_validate_descriptor(&result_req_preview)?;
@@ -342,6 +346,10 @@ pub async fn provision_account(
         descriptor: request.descriptor.clone(),
         upload: None,
         session_cache_key: None,
+        vault_id: None,
+        entry_id: None,
+        use_revision: None,
+        allow_username: request.allow_username,
         secret: request.secret.clone(),
     };
 

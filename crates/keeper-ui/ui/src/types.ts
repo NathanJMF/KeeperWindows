@@ -367,3 +367,58 @@ export interface ReviewDecisionOutcome {
   status: AgentStatusDto;
   message: string;
 }
+
+export interface CreateEntryInput {
+  vault_id: string;
+  group_id: string;
+  title: string;
+  username: string;
+  url: string;
+  notes: string;
+  password?: string | null;
+  generate_password: boolean;
+}
+
+export interface UpdateEntryInput {
+  vault_id: string;
+  entry_id: string;
+  group_id?: string | null;
+  title?: string | null;
+  username?: string | null;
+  url?: string | null;
+  notes?: string | null;
+  password?: string | null;
+  generate_password: boolean;
+}
+
+export interface CreateGroupInput {
+  vault_id: string;
+  parent_id?: string | null;
+  name: string;
+}
+
+export type UpdateStatus =
+  | "up_to_date"
+  | "update_available"
+  | "ahead_of_release"
+  | { check_skipped: { reason: string } };
+
+export interface UpdateCheckOutcome {
+  current_version: string;
+  latest_version: string | null;
+  status: UpdateStatus;
+  repository_url: string;
+  release_url: string;
+  checked_at: number;
+  non_destructive: boolean;
+  notes: string;
+  msi_download_url?: string | null;
+  msi_sha256?: string | null;
+}
+
+export interface UpdateApplyOutcome {
+  started: boolean;
+  downloaded_path: string;
+  sha256: string;
+  message: string;
+}

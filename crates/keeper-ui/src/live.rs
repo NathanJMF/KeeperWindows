@@ -29,8 +29,8 @@ use keeper_policy::{
 };
 use keeper_transports::DefaultTransportBackend;
 use keeper_vault::{
-    GroupTreeNode, KdbxVault, OwnerSnapshot, SecretPayload, SecretPurpose, TotpSettings,
-    VaultError, VaultWorkerClient, VaultWorkerConfig,
+    GroupTreeNode, KdbxVault, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText,
+    TotpSettings, VaultEditSpec, VaultError, VaultWorkerClient, VaultWorkerConfig,
 };
 #[cfg(not(windows))]
 use keeper_win_sandbox::ipc::mock_pipe::UnixLocalTransportServer;
@@ -38,7 +38,9 @@ use keeper_win_sandbox::ipc::mock_pipe::UnixLocalTransportServer;
 use keeper_win_sandbox::ipc::windows_pipe::WindowsNamedPipeServer;
 use keeper_win_sandbox::ipc::LocalTransportServer;
 #[cfg(windows)]
-use keeper_win_sandbox::ipc::{build_connect_pipe_sddl, validate_pipe_path, PipeServerConfig};
+use keeper_win_sandbox::ipc::{
+    build_broker_pipe_sddl_for_runner, validate_pipe_path, PipeServerConfig,
+};
 #[cfg(windows)]
 use keeper_win_sandbox::keyring::windows_keyring::WinCredDpapiKeyring;
 use keeper_win_sandbox::keyring::{InMemoryKeyring, KeyringBackend};
@@ -61,16 +63,18 @@ use crate::security::{
 use crate::service::{
     current_epoch_ms, current_epoch_secs, format_lifespan, sync_option_metadata, AccessSettingsDto,
     ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
-    ClipboardCopyReceipt, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail,
-    EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, PendingReviewItem,
-    PermissionDiffDto, ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto,
-    ReviewResourceDto, ScopeRow, ServiceError, SettingsUpdateDto, UsageSummaryDto, VaultSummary,
-    WorkspaceService, MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
+    ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, CredentialActionSummary,
+    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
+    GrantStatus, GroupNode, PendingReviewItem, PermissionDiffDto, ReviewCandidateDto,
+    ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto, ScopeRow, ServiceError,
+    SettingsUpdateDto, UpdateEntryInput, UsageSummaryDto, VaultSummary, WorkspaceService,
+    MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
 };
 use crate::setup::{build_windows_client_setup, install_client_integration};
 use crate::updates::{
-    evaluate_update_non_destructive, load_or_init_installation, save_installation,
-    InstallationMetadata, ReleaseAdvisory, UpdateCheckOutcome,
+    download_and_launch_msi_update, evaluate_update_non_destructive, fetch_latest_release_advisory,
+    load_or_init_installation, save_installation, InstallationMetadata, ReleaseAdvisory,
+    UpdateApplyOutcome, UpdateCheckOutcome, DEFAULT_RELEASES_API_URL,
 };
 
 /// Default Windows Named Pipe IPC endpoint for the Keeper broker.
@@ -1720,6 +1724,237 @@ impl WorkspaceService for LiveWorkspaceService {
         Ok(())
     }
 
+    async fn create_entry(&self, input: CreateEntryInput) -> Result<EntryDetail, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let title = input.title.trim().to_owned();
+        if title.is_empty() {
+            return Err(ServiceError::Validation("Entry title is required.".into()));
+        }
+        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
+        let group_uuid = parse_uuid(&input.group_id, "Group")?;
+
+        let password = input
+            .password
+            .as_ref()
+            .filter(|p| !p.as_str().is_empty())
+            .map(|p| SecretText::new(p.as_str().to_owned()));
+        let forbidden: Vec<String> = input
+            .password
+            .as_ref()
+            .map(|p| vec![p.as_str().to_owned()])
+            .unwrap_or_default();
+        let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+
+        let spec = VaultEditSpec::CreateEntry {
+            parent_id: group_uuid,
+            title,
+            username: input.username,
+            url: input.url,
+            notes: if input.notes.is_empty() {
+                None
+            } else {
+                Some(input.notes)
+            },
+            password,
+            generate_password: input.generate_password,
+        };
+        let outcome = self
+            .vault_driver
+            .as_provider()
+            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .await
+            .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
+
+        let new_entry_id = outcome.id.to_string();
+        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.get_entry_detail(&input.vault_id, &new_entry_id).await
+    }
+
+    async fn update_entry(&self, input: UpdateEntryInput) -> Result<EntryDetail, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let (vault_uuid, snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
+        let entry_uuid = parse_uuid(&input.entry_id, "Entry")?;
+        let existing = snap
+            .entries
+            .iter()
+            .find(|e| e.id == entry_uuid)
+            .cloned()
+            .ok_or_else(|| ServiceError::NotFound(format!("Entry {}", input.entry_id)))?;
+
+        if let Some(ref title) = input.title {
+            if title.trim().is_empty() {
+                return Err(ServiceError::Validation("Entry title is required.".into()));
+            }
+        }
+
+        let password = input
+            .password
+            .as_ref()
+            .filter(|p| !p.as_str().is_empty())
+            .map(|p| SecretText::new(p.as_str().to_owned()));
+        let forbidden: Vec<String> = input
+            .password
+            .as_ref()
+            .map(|p| vec![p.as_str().to_owned()])
+            .unwrap_or_default();
+        let forbidden_refs: Vec<&str> = forbidden.iter().map(String::as_str).collect();
+
+        let password_changed = input.generate_password || password.is_some();
+        let username_changed = input
+            .username
+            .as_deref()
+            .is_some_and(|u| u != existing.username);
+
+        let update_spec = VaultEditSpec::UpdateEntry {
+            entry_id: entry_uuid,
+            title: input.title.map(|t| t.trim().to_owned()),
+            username: input.username.clone(),
+            url: input.url,
+            notes: input.notes,
+            password,
+            generate_password: input.generate_password,
+        };
+        let mut outcome = self
+            .vault_driver
+            .as_provider()
+            .apply_edit(vault_uuid, Uuid::new_v4(), &update_spec)
+            .await
+            .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
+
+        if let Some(ref target_gid) = input.group_id {
+            let target_group_uuid = parse_uuid(target_gid, "Group")?;
+            if target_group_uuid != existing.group_id {
+                let move_spec = VaultEditSpec::MoveEntry {
+                    entry_id: entry_uuid,
+                    parent_id: target_group_uuid,
+                };
+                outcome = self
+                    .vault_driver
+                    .as_provider()
+                    .apply_edit(vault_uuid, Uuid::new_v4(), &move_spec)
+                    .await
+                    .map_err(|e| map_vault_err(&e, &forbidden_refs))?;
+            }
+        }
+
+        if password_changed || username_changed {
+            let new_username = input.username.as_deref().unwrap_or(&existing.username);
+            let mut state = self.broker.scoped().lock_state();
+            let _ = state.workspace.registry.invalidate_entry_credentials(
+                vault_uuid,
+                entry_uuid,
+                &existing.username,
+                new_username,
+                password_changed,
+                input.generate_password,
+            );
+        }
+
+        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        self.get_entry_detail(&input.vault_id, &input.entry_id)
+            .await
+    }
+
+    async fn delete_entry(&self, vault_id: &str, entry_id: &str) -> Result<(), ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(vault_id).await?;
+        let entry_uuid = parse_uuid(entry_id, "Entry")?;
+        let spec = VaultEditSpec::RecycleEntry {
+            entry_id: entry_uuid,
+        };
+        let outcome = self
+            .vault_driver
+            .as_provider()
+            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .await
+            .map_err(|e| map_vault_err(&e, &[]))?;
+        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        Ok(())
+    }
+
+    async fn create_group(&self, input: CreateGroupInput) -> Result<GroupNode, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(ServiceError::Validation("Folder name is required.".into()));
+        }
+        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
+        let parent_uuid = match input.parent_id.as_deref() {
+            Some(pid) if !pid.trim().is_empty() => Some(parse_uuid(pid, "Group")?),
+            _ => None,
+        };
+        let spec = VaultEditSpec::CreateGroup {
+            parent_id: parent_uuid,
+            name,
+        };
+        let outcome = self
+            .vault_driver
+            .as_provider()
+            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .await
+            .map_err(|e| map_vault_err(&e, &[]))?;
+        let created_id = outcome.id.to_string();
+        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+
+        let groups = self.list_groups(&input.vault_id).await?;
+        find_group_node_by_id(&groups, &created_id)
+            .ok_or_else(|| ServiceError::NotFound(format!("Group {created_id}")))
+    }
+
+    async fn delete_group(&self, vault_id: &str, group_id: &str) -> Result<(), ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let (vault_uuid, _snap) = self.ensure_unlocked_snapshot(vault_id).await?;
+        let group_uuid = parse_uuid(group_id, "Group")?;
+        let spec = VaultEditSpec::RecycleGroup {
+            group_id: group_uuid,
+        };
+        let outcome = self
+            .vault_driver
+            .as_provider()
+            .apply_edit(vault_uuid, Uuid::new_v4(), &spec)
+            .await
+            .map_err(|e| map_vault_err(&e, &[]))?;
+        self.persist_unlocked_vault(vault_uuid, &outcome.fingerprint, outcome.snapshot, None)?;
+        Ok(())
+    }
+
+    async fn check_for_updates(&self) -> Result<UpdateCheckOutcome, ServiceError> {
+        let advisory = fetch_latest_release_advisory(DEFAULT_RELEASES_API_URL)
+            .await
+            .map_err(|e| ServiceError::Conflict(e.to_string()))?;
+        self.check_updates_non_destructive(Some(&advisory))
+    }
+
+    async fn apply_update(
+        &self,
+        download_url: String,
+        expected_sha256: Option<String>,
+    ) -> Result<UpdateApplyOutcome, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        download_and_launch_msi_update(
+            &self.config.data_dir,
+            &download_url,
+            expected_sha256.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::updates::UpdateError::Validation(msg) => ServiceError::Validation(msg),
+            other => ServiceError::Conflict(other.to_string()),
+        })
+    }
+
     async fn set_agent_paused(&self, paused: bool) -> Result<AgentStatusDto, ServiceError> {
         if self.desktop_locked.load(Ordering::SeqCst) && !paused {
             return Err(ServiceError::Locked(
@@ -2307,10 +2542,15 @@ pub fn bind_default_transport_server(
             .map_err(|e| ServiceError::Validation(format!("Invalid Windows pipe path: {e}")))?;
         let owner_sid = keeper_win_sandbox::current_user_sid()
             .map_err(|e| ServiceError::Conflict(format!("Failed to resolve user SID: {e}")))?;
-        let sddl = build_connect_pipe_sddl(&owner_sid)
+        let runner_sid = keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_SID;
+        let sddl = build_broker_pipe_sddl_for_runner(&owner_sid, runner_sid)
             .map_err(|e| ServiceError::Conflict(format!("Failed to build pipe SDDL: {e}")))?;
-        let cfg = PipeServerConfig::new(endpoint.to_owned(), sddl, vec![owner_sid])
-            .map_err(|e| ServiceError::Conflict(format!("Invalid pipe server config: {e}")))?;
+        let cfg = PipeServerConfig::new(
+            endpoint.to_owned(),
+            sddl,
+            vec![owner_sid, runner_sid.to_owned()],
+        )
+        .map_err(|e| ServiceError::Conflict(format!("Invalid pipe server config: {e}")))?;
         let server = WindowsNamedPipeServer::bind(cfg)
             .map_err(|e| ServiceError::Conflict(format!("Failed to bind Named Pipe: {e}")))?;
         Ok(Arc::new(server))
@@ -2463,6 +2703,25 @@ pub fn start_mcp_connect_bridge(
     let project_profiles_dir = service.config().data_dir.join("project-profiles");
     let connect_endpoint =
         LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
+
+    // When installed via MSI, the OS-isolated `NT SERVICE\KeeperRunner` Windows service already
+    // owns `\\.\pipe\keeper-connect-<OwnerSID>` and stores per-profile bearer tokens inside a
+    // directory inaccessible to standard user-session agents. Do not spawn a duplicate user-session
+    // runner if the isolated service pipe is already active.
+    #[cfg(windows)]
+    if keeper_win_sandbox::ipc::windows_pipe::named_pipe_exists(&connect_endpoint) {
+        tracing::info!(
+            endpoint = %connect_endpoint,
+            "Using OS-isolated KeeperRunner Windows service for MCP connect pipe"
+        );
+        return Ok(RunningMcpRunner {
+            connect_endpoint,
+            shutdown_signal: Arc::new((StdMutex::new(false), Condvar::new())),
+            child: Arc::new(StdMutex::new(None)),
+            supervisor: None,
+        });
+    }
+
     start_mcp_connect_bridge_with_paths(
         runner_exe,
         broker_endpoint,
@@ -2665,6 +2924,18 @@ pub fn spawn_session_lock_watcher(service: Arc<LiveWorkspaceService>) -> Session
 
 fn parse_uuid(raw: &str, kind: &str) -> Result<Uuid, ServiceError> {
     Uuid::parse_str(raw.trim()).map_err(|_| ServiceError::NotFound(format!("{kind} {raw}")))
+}
+
+fn find_group_node_by_id(nodes: &[GroupNode], id: &str) -> Option<GroupNode> {
+    for node in nodes {
+        if node.id == id {
+            return Some(node.clone());
+        }
+        if let Some(child) = find_group_node_by_id(&node.children, id) {
+            return Some(child);
+        }
+    }
+    None
 }
 
 fn clamp_u32_to_u16(val: u32) -> u16 {

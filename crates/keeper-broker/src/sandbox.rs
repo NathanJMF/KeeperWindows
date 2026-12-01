@@ -647,6 +647,54 @@ pub(crate) fn unavailable_sandbox_error(
     BrokerError::Protocol(proto_err(ErrorCode::Unavailable, msg))
 }
 
+/// Aborts its wrapped Tokio background task immediately when dropped, preventing leaked pipes,
+/// listener loops, or plaintext secrets in RAM on client disconnect or future cancellation.
+#[cfg(any(windows, test))]
+pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(any(windows, test))]
+impl AbortOnDrop {
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    pub(crate) fn abort_now(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
+/// Spawns a live watcher task holding `monitor` open for the duration of a sandboxed child.
+///
+/// If `KeeperWfpHelper` crashes, stops, or drops the lease pipe, the watcher immediately marks
+/// `wfp_failed` and `cancel_flag` and runs `on_helper_exit` (which synchronously terminates the
+/// child Job Object) so WFP isolation can never fail open.
+#[cfg(any(windows, test))]
+pub(crate) fn spawn_wfp_lease_watcher<F>(
+    mut monitor: keeper_win_sandbox::wfp::WfpLeaseMonitor,
+    wfp_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_helper_exit: F,
+) -> AbortOnDrop
+where
+    F: FnOnce() + Send + 'static,
+{
+    AbortOnDrop::new(tokio::spawn(async move {
+        monitor.wait_for_helper_exit().await;
+        wfp_failed.store(true, std::sync::atomic::Ordering::Release);
+        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        on_helper_exit();
+    }))
+}
+
 /// Executes `request` inside Windows AppContainer + Job Object isolation on Windows hosts, and
 /// fails closed with [`ErrorCode::Unavailable`] on non-Windows hosts.
 pub(crate) async fn run_sandboxed_command(request: CommandRequest) -> BrokerResult<CommandOutcome> {
@@ -692,14 +740,15 @@ mod windows_exec {
         WfpHelperClient, WfpHelperRequest, WfpPolicyCheck,
     };
     use keeper_win_sandbox::SandboxError;
+    use parking_lot::Mutex;
     use tokio::net::TcpStream;
     use tokio::sync::oneshot;
     use zeroize::Zeroizing;
 
     use super::{
         build_isolated_environment, compute_wfp_lease_and_child_timeout, encode_utf16_env_block,
-        map_command_exit_outcome, unavailable_sandbox_error, SandboxLaunchPlan, SandboxNetworkPlan,
-        StagedInputFile,
+        map_command_exit_outcome, spawn_wfp_lease_watcher, unavailable_sandbox_error, AbortOnDrop,
+        SandboxLaunchPlan, SandboxNetworkPlan, StagedInputFile,
     };
     use crate::error::BrokerResult;
     use crate::scoped::{CommandOutcome, CommandRequest};
@@ -802,11 +851,29 @@ mod windows_exec {
         }
     }
 
-    struct CancelOnDrop(Arc<AtomicBool>);
+    /// Wrapper allowing a Win32 Job Object handle to be synchronized across threads under a
+    /// [`Mutex`] so cancellation and WFP crash-monitoring can call `TerminateJobObject` immediately.
+    struct SendJobObject(WinJobObject);
+    unsafe impl Send for SendJobObject {}
 
-    impl Drop for CancelOnDrop {
+    fn terminate_active_job(active_job: &Mutex<Option<SendJobObject>>) {
+        let guard = active_job.lock();
+        if let Some(ref job) = *guard {
+            let _ = job.0.terminate(1);
+        }
+    }
+
+    struct JobCancelOnDrop {
+        cancel_flag: Arc<AtomicBool>,
+        active_job: Arc<Mutex<Option<SendJobObject>>>,
+    }
+
+    impl Drop for JobCancelOnDrop {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+            self.cancel_flag.store(true, Ordering::Release);
+            // Synchronously terminate the Job Object BEFORE any WFP guard or lease monitor
+            // declared earlier in `run_windows_sandbox` can drop.
+            terminate_active_job(&self.active_job);
         }
     }
 
@@ -1023,13 +1090,34 @@ mod windows_exec {
         };
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+        let wfp_failed_flag = Arc::new(AtomicBool::new(false));
+        let active_job: Arc<Mutex<Option<SendJobObject>>> = Arc::new(Mutex::new(None));
+
+        // IMPORTANT DROP ORDER (Rust drops locals in reverse declaration order):
+        // Declare WFP guards (`wfp_direct_mgr`, `wfp_watcher_task` owning `WfpLeaseMonitor`)
+        // BEFORE `_job_cancel_guard`, so if this future is cancelled mid-flight:
+        //   1. `_job_cancel_guard` drops FIRST -> sets `cancel_flag` AND synchronously terminates
+        //      the child Job Object via `TerminateJobObject`.
+        //   2. `proxy_pipe_task` and `prompt_task` drop next -> `AbortOnDrop` aborts both tasks
+        //      immediately (zero leaked pipes or plaintext secrets in RAM).
+        //   3. `wfp_watcher_task` and `wfp_direct_mgr` drop LAST -> WFP filters/leases are NEVER
+        //      released while the AppContainer child is still alive!
+        let mut wfp_direct_mgr: Option<WindowsWfpManager> = None;
+        let mut wfp_watcher_task: Option<AbortOnDrop> = None;
+        let mut wfp_pipe_lease: Option<ActiveWfpPipeLease> = None;
+        let mut prompt_task: Option<AbortOnDrop> = None;
+        let mut proxy_pipe_task: Option<AbortOnDrop> = None;
+        let _job_cancel_guard = JobCancelOnDrop {
+            cancel_flag: Arc::clone(&cancel_flag),
+            active_job: Arc::clone(&active_job),
+        };
 
         let (prep_tx, prep_rx) = oneshot::channel::<BrokerResult<WinPrepInfo>>();
         let (launch_tx, launch_rx) = oneshot::channel::<Option<WinLaunchConfig>>();
 
         let blocking_plan = plan.clone();
         let blocking_cancel = Arc::clone(&cancel_flag);
+        let blocking_job = Arc::clone(&active_job);
         let blocking_handle = tokio::task::spawn_blocking(move || {
             let prep_res = (|| -> BrokerResult<(
                 WinAppContainerProfile,
@@ -1157,21 +1245,36 @@ mod windows_exec {
             let mut exec_cmd = blocking_plan.command.clone();
             exec_cmd[0] = info;
 
-            // Delegate AppContainer spawn + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + Job assignment
-            // directly to `keeper_win_sandbox::WinAppContainerProfile::spawn_suspended_in_job`.
-            #[allow(clippy::missing_transmute_annotations)]
-            let (proc_guard, _thread_guard, _child_pid) = unsafe {
-                profile.spawn_suspended_in_job(
-                    &exec_cmd,
-                    iso_dir.path(),
-                    &launch_cfg.env_block,
-                    std::mem::transmute(stdin_raw),
-                    std::mem::transmute(nul_guard.raw()),
-                    std::mem::transmute(nul_guard.raw()),
-                    &job,
-                )
-            }
-            .map_err(|e| unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets))?;
+            // Hold `blocking_job` mutex across cancel check + AppContainer spawn + job storage
+            // so concurrent cancellation or WFP helper crash can never race past process start.
+            let proc_guard = {
+                let mut job_slot = blocking_job.lock();
+                if blocking_cancel.load(Ordering::Acquire) {
+                    return Err(unavailable_sandbox_error(
+                        "Sandbox execution cancelled before process launch.",
+                        &blocking_plan.scrub_secrets,
+                    ));
+                }
+                // Delegate AppContainer spawn + PROC_THREAD_ATTRIBUTE_HANDLE_LIST + Job assignment
+                // directly to `keeper_win_sandbox::WinAppContainerProfile::spawn_suspended_in_job`.
+                #[allow(clippy::missing_transmute_annotations)]
+                let (proc_guard, _thread_guard, _child_pid) = unsafe {
+                    profile.spawn_suspended_in_job(
+                        &exec_cmd,
+                        iso_dir.path(),
+                        &launch_cfg.env_block,
+                        std::mem::transmute(stdin_raw),
+                        std::mem::transmute(nul_guard.raw()),
+                        std::mem::transmute(nul_guard.raw()),
+                        &job,
+                    )
+                }
+                .map_err(|e| {
+                    unavailable_sandbox_error(&e.to_string(), &blocking_plan.scrub_secrets)
+                })?;
+                *job_slot = Some(SendJobObject(job));
+                proc_guard
+            };
 
             // Close parent copies of inheritable stdio handles so child sees EOF cleanly.
             drop(stdin_pipe_read);
@@ -1189,13 +1292,13 @@ mod windows_exec {
             let mut timed_out = false;
             loop {
                 if blocking_cancel.load(Ordering::Acquire) {
-                    let _ = job.terminate(1);
+                    terminate_active_job(&blocking_job);
                     timed_out = true;
                     break;
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = job.terminate(1);
+                    terminate_active_job(&blocking_job);
                     timed_out = true;
                     break;
                 }
@@ -1223,9 +1326,11 @@ mod windows_exec {
 
             // Terminate the job tree before dropping handles and joining the stdin writer so no
             // grandchild keeps the pipe open after the primary process exits.
-            let _ = job.terminate(exit_code.unwrap_or(1));
+            if let Some(job) = blocking_job.lock().take() {
+                let _ = job.0.terminate(exit_code.unwrap_or(1));
+                drop(job);
+            }
             drop(proc_guard);
-            drop(job);
 
             if let Some(join) = writer_join {
                 let _ = join.join();
@@ -1260,11 +1365,6 @@ mod windows_exec {
                 ));
             }
         };
-
-        let mut wfp_pipe_lease: Option<ActiveWfpPipeLease> = None;
-        let mut wfp_direct_mgr: Option<WindowsWfpManager> = None;
-        let mut prompt_task: Option<tokio::task::JoinHandle<()>> = None;
-        let mut proxy_pipe_task: Option<tokio::task::JoinHandle<()>> = None;
 
         let setup_res: BrokerResult<WinLaunchConfig> = async {
             match &plan.network {
@@ -1317,8 +1417,8 @@ mod windows_exec {
                                 std::process::id(),
                                 &prep.owner_sid,
                             );
-                            match helper.send_request(&wfp_req).await {
-                                Ok(resp) => {
+                            match helper.install_lease_monitored(&wfp_req).await {
+                                Ok((resp, monitor)) => {
                                     let lease_id = resp
                                         .lease_id
                                         .filter(|id| {
@@ -1336,6 +1436,13 @@ mod windows_exec {
                                         ac_sid: prep.ac_sid.clone(),
                                         lease_id,
                                     });
+                                    let watch_job = Arc::clone(&active_job);
+                                    wfp_watcher_task = Some(spawn_wfp_lease_watcher(
+                                        monitor,
+                                        Arc::clone(&wfp_failed_flag),
+                                        Arc::clone(&cancel_flag),
+                                        move || terminate_active_job(&watch_job),
+                                    ));
                                 }
                                 Err(SandboxError::Ipc(_)) => {
                                     // Elevated process fallback if WFP helper service pipe is absent.
@@ -1406,7 +1513,7 @@ mod windows_exec {
                                     unavailable_sandbox_error(&e.to_string(), &scrub_secrets)
                                 })?;
                             let relay_addr = relay_ref.listen_addr();
-                            proxy_pipe_task = Some(tokio::spawn(async move {
+                            proxy_pipe_task = Some(AbortOnDrop::new(tokio::spawn(async move {
                                 loop {
                                     let Ok(mut pipe_conn) = proxy_server.accept().await else {
                                         break;
@@ -1421,7 +1528,7 @@ mod windows_exec {
                                         }
                                     });
                                 }
-                            }));
+                            })));
                         }
                     }
 
@@ -1437,9 +1544,9 @@ mod windows_exec {
                     let prompt_server = WindowsNamedPipeServer::bind(prompt_cfg)
                         .map_err(|e| unavailable_sandbox_error(&e.to_string(), &scrub_secrets))?;
                     let prompt_secret = prompt.secret.clone();
-                    prompt_task = Some(tokio::spawn(async move {
+                    prompt_task = Some(AbortOnDrop::new(tokio::spawn(async move {
                         let _ = serve_one_shot_prompt(&prompt_server, prompt_secret).await;
-                    }));
+                    })));
 
                     let mut extra = BTreeMap::new();
                     extra.insert(
@@ -1482,7 +1589,7 @@ mod windows_exec {
         }
         .await;
 
-        let result = match setup_res {
+        let blocking_res = match setup_res {
             Ok(launch_cfg) => {
                 if launch_tx.send(Some(launch_cfg)).is_err() {
                     Err(unavailable_sandbox_error(
@@ -1506,36 +1613,51 @@ mod windows_exec {
             }
         };
 
-        if let Some(handle) = prompt_task {
-            handle.abort();
+        // `blocking_handle` has exited and terminated/dropped the child Job Object.
+        // Now it is safe to abort background pipe tasks and release WFP leases/filters.
+        if let Some(ref mut guard) = prompt_task {
+            guard.abort_now();
         }
-        if let Some(handle) = proxy_pipe_task {
-            handle.abort();
+        if let Some(ref mut guard) = proxy_pipe_task {
+            guard.abort_now();
         }
-        if let Some(lease) = wfp_pipe_lease {
-            let client = WindowsNamedPipeClient {
-                expected_server_sids: vec![
-                    lease.owner_sid.clone(),
-                    LOCAL_SYSTEM_SID.to_owned(),
-                    LOCAL_SERVICE_SID.to_owned(),
-                ],
-            };
-            let helper = WfpHelperClient::new(client, &lease.endpoint);
-            let revoke = WfpHelperRequest::new_revoke(
-                &lease.ac_sid,
-                &lease.lease_id,
-                std::process::id(),
-                &lease.owner_sid,
-            );
-            let _ =
-                tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke)).await;
+        if let Some(ref mut guard) = wfp_watcher_task {
+            guard.abort_now();
         }
-        drop(wfp_direct_mgr);
+        let wfp_helper_crashed = wfp_failed_flag.load(Ordering::Acquire);
+        if let Some(lease) = wfp_pipe_lease.take() {
+            if !wfp_helper_crashed {
+                let client = WindowsNamedPipeClient {
+                    expected_server_sids: vec![
+                        lease.owner_sid.clone(),
+                        LOCAL_SYSTEM_SID.to_owned(),
+                        LOCAL_SERVICE_SID.to_owned(),
+                    ],
+                };
+                let helper = WfpHelperClient::new(client, &lease.endpoint);
+                let revoke = WfpHelperRequest::new_revoke(
+                    &lease.ac_sid,
+                    &lease.lease_id,
+                    std::process::id(),
+                    &lease.owner_sid,
+                );
+                let _ = tokio::time::timeout(Duration::from_secs(2), helper.send_request(&revoke))
+                    .await;
+            }
+        }
+        drop(wfp_direct_mgr.take());
         if let Some(r) = relay {
             r.shutdown().await;
         }
 
-        result
+        if wfp_helper_crashed {
+            return Err(unavailable_sandbox_error(
+                "WFP network isolation helper exited while command was running.",
+                &scrub_secrets,
+            ));
+        }
+
+        blocking_res
     }
 }
 
@@ -2085,6 +2207,198 @@ mod tests {
         assert_eq!(
             egress_out.outcome, "failed",
             "direct egress via curl --noproxy * MUST be blocked by WFP!"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_background_task_immediately() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dropped_in_task = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&dropped_in_task);
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop::new(tokio::spawn(async move {
+            let _marker = SetOnDrop(flag_clone);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        started_rx.await.unwrap();
+        assert!(!dropped_in_task.load(Ordering::SeqCst));
+
+        drop(guard);
+        // Yield to let Tokio drop the aborted task future.
+        for _ in 0..20 {
+            if dropped_in_task.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped_in_task.load(Ordering::SeqCst),
+            "AbortOnDrop must abort and drop the spawned task immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn wfp_lease_watcher_detects_helper_crash_and_triggers_termination() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use keeper_win_sandbox::ipc::{AsyncTransportStream, LocalTransportClient};
+        use keeper_win_sandbox::wfp::{WfpHelperClient, WfpHelperRequest, WfpHelperResponse};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct DuplexClient {
+            stream: parking_lot::Mutex<Option<tokio::io::DuplexStream>>,
+        }
+
+        #[async_trait]
+        impl LocalTransportClient for DuplexClient {
+            async fn connect(
+                &self,
+                _endpoint: &str,
+            ) -> keeper_win_sandbox::Result<Box<dyn AsyncTransportStream>> {
+                let s = self
+                    .stream
+                    .lock()
+                    .take()
+                    .ok_or_else(|| keeper_win_sandbox::SandboxError::Ipc("consumed".into()))?;
+                Ok(Box::new(s))
+            }
+        }
+
+        let (client_end, server_end) = tokio::io::duplex(4096);
+        let (crash_tx, crash_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Simulated KeeperWfpHelper server: reads keepalive install request, replies OK,
+        // keeps pipe open until `crash_tx` fires, then drops pipe to simulate helper crash.
+        let helper_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_end);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req = WfpHelperRequest::from_wire_line(line.as_bytes()).unwrap();
+            assert!(
+                req.keepalive,
+                "install_lease_monitored must set keepalive=true"
+            );
+            let resp =
+                WfpHelperResponse::success("lease-monitored-1".to_owned(), vec![1, 2, 3, 4], 30);
+            let wire = resp.to_wire_line().unwrap();
+            let mut server_stream = reader.into_inner();
+            server_stream.write_all(&wire).await.unwrap();
+            server_stream.flush().await.unwrap();
+            let _ = crash_rx.await;
+            drop(server_stream);
+        });
+
+        let client = WfpHelperClient::new(
+            DuplexClient {
+                stream: parking_lot::Mutex::new(Some(client_end)),
+            },
+            r"\\.\pipe\mock-wfp",
+        );
+        let wfp_req = WfpHelperRequest::new_install(
+            "S-1-15-2-1-2-3-4-5-6-7",
+            49200,
+            30,
+            std::process::id(),
+            "S-1-5-21-1-2-3-1001",
+        );
+        let (resp, monitor) = client.install_lease_monitored(&wfp_req).await.unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.lease_id.as_deref(), Some("lease-monitored-1"));
+
+        let wfp_failed = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let job_terminated = Arc::new(AtomicBool::new(false));
+        let terminated_notify = Arc::new(tokio::sync::Notify::new());
+
+        let term_flag = Arc::clone(&job_terminated);
+        let term_notify = Arc::clone(&terminated_notify);
+        let watcher = spawn_wfp_lease_watcher(
+            monitor,
+            Arc::clone(&wfp_failed),
+            Arc::clone(&cancel_flag),
+            move || {
+                term_flag.store(true, Ordering::SeqCst);
+                term_notify.notify_one();
+            },
+        );
+
+        // While helper stays alive, flags remain false.
+        tokio::task::yield_now().await;
+        assert!(!wfp_failed.load(Ordering::Acquire));
+        assert!(!cancel_flag.load(Ordering::Acquire));
+        assert!(!job_terminated.load(Ordering::Acquire));
+
+        // Simulate KeeperWfpHelper crash / stop -> watcher immediately fails closed and kills job.
+        let _ = crash_tx.send(());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            terminated_notify.notified(),
+        )
+        .await
+        .expect("watcher must detect helper exit promptly");
+        assert!(wfp_failed.load(Ordering::Acquire));
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(job_terminated.load(Ordering::Acquire));
+
+        drop(watcher);
+        helper_task.await.unwrap();
+    }
+
+    #[test]
+    fn drop_order_terminates_job_before_wfp_teardown() {
+        use std::sync::Arc;
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<&'static str>::new()));
+        struct OrderedDrop {
+            label: &'static str,
+            log: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for OrderedDrop {
+            fn drop(&mut self) {
+                self.log.lock().push(self.label);
+            }
+        }
+
+        {
+            // Mirrors `run_windows_sandbox` declaration order: WFP first, job-cancel last.
+            let _wfp_direct_mgr = OrderedDrop {
+                label: "wfp_direct_mgr",
+                log: Arc::clone(&events),
+            };
+            let _wfp_watcher = OrderedDrop {
+                label: "wfp_watcher",
+                log: Arc::clone(&events),
+            };
+            let _prompt_task = OrderedDrop {
+                label: "prompt_task",
+                log: Arc::clone(&events),
+            };
+            let _job_cancel_guard = OrderedDrop {
+                label: "job_cancel_guard",
+                log: Arc::clone(&events),
+            };
+        }
+
+        assert_eq!(
+            *events.lock(),
+            vec![
+                "job_cancel_guard",
+                "prompt_task",
+                "wfp_watcher",
+                "wfp_direct_mgr"
+            ]
         );
     }
 }

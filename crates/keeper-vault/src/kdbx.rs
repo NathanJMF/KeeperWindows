@@ -582,6 +582,7 @@ pub struct EditCommitOutcome {
 /// Staged KDBX4 edit holding the encrypted candidate temp file ready for two-phase publish.
 pub struct StagedEdit {
     candidate_db: Database,
+    candidate_binary_refs: crate::kdbx_attachments::VaultBinaryRefs,
     staged_file: Option<NamedTempFile>,
     target_path: PathBuf,
     expected_stamp: FileStamp,
@@ -632,6 +633,7 @@ impl StagedEdit {
             &mut self.candidate_db,
             Database::new(DatabaseConfig::default()),
         );
+        vault.entry_binary_refs = std::mem::take(&mut self.candidate_binary_refs);
         vault.fingerprint = self.new_fingerprint.clone();
         vault.stamp = Some(new_stamp);
 
@@ -1177,7 +1179,13 @@ impl KdbxVault {
     /// Update fields/password on an active entry, saving pre-edit state to entry history if modified.
     pub fn update_entry(&mut self, entry_id: Uuid, input: UpdateEntryInput) -> VaultResult<()> {
         self.ensure_writable()?;
-        update_entry_in_db(&mut self.database, entry_id, input).map(|_| ())
+        update_entry_in_db(
+            &mut self.database,
+            entry_id,
+            input,
+            Some(&mut self.entry_binary_refs),
+        )
+        .map(|_| ())
     }
 
     /// Move an active entry into `new_parent_id` (`allow_root = true` for owner; `false` enforces `ChooseEntryGroup`).
@@ -1206,6 +1214,7 @@ impl KdbxVault {
                 password: Some(new_password),
                 ..Default::default()
             },
+            Some(&mut self.entry_binary_refs),
         )
         .map(|_| ())
     }
@@ -1225,7 +1234,12 @@ impl KdbxVault {
         is_agent: bool,
     ) -> VaultResult<(Uuid, bool)> {
         self.ensure_writable()?;
-        apply_edit_to_db(&mut self.database, spec, is_agent)
+        apply_edit_to_db(
+            &mut self.database,
+            spec,
+            is_agent,
+            Some(&mut self.entry_binary_refs),
+        )
     }
 
     /// Stage an edit on a cloned candidate database, serialize encrypted KDBX4 to a temp file
@@ -1254,7 +1268,14 @@ impl KdbxVault {
         }
 
         let mut candidate_db = self.database.clone();
-        let (edited_id, credential_rotated) = apply_edit_to_db(&mut candidate_db, spec, is_agent)?;
+        let mut candidate_binary_refs = self.entry_binary_refs.clone();
+        let (edited_id, credential_rotated) = apply_edit_to_db(
+            &mut candidate_db,
+            spec,
+            is_agent,
+            Some(&mut candidate_binary_refs),
+        )?;
+        prune_binary_refs_for_db(&candidate_db, &mut candidate_binary_refs);
         let snapshot = build_owner_snapshot(&candidate_db, &self.attachments);
         let snap_bytes = serde_json::to_vec(&snapshot)
             .map_err(|err| VaultError::FormatOrCrypto(err.to_string()))?;
@@ -1266,7 +1287,7 @@ impl KdbxVault {
         let encrypted = serialize_kdbx4_with_attachments(
             &candidate_db,
             key_material,
-            &self.entry_binary_refs,
+            &candidate_binary_refs,
             &self.attachments,
         )?;
 
@@ -1285,6 +1306,7 @@ impl KdbxVault {
 
         Ok(StagedEdit {
             candidate_db,
+            candidate_binary_refs,
             staged_file: Some(staged),
             target_path,
             expected_stamp,
@@ -1301,10 +1323,12 @@ impl KdbxVault {
     pub fn save_to_vec(&self) -> VaultResult<Vec<u8>> {
         self.ensure_writable()?;
         let key_material = self.key.as_ref().ok_or(VaultError::ReadOnly)?;
+        let mut pruned_refs = self.entry_binary_refs.clone();
+        prune_binary_refs_for_db(&self.database, &mut pruned_refs);
         let encrypted = serialize_kdbx4_with_attachments(
             &self.database,
             key_material,
-            &self.entry_binary_refs,
+            &pruned_refs,
             &self.attachments,
         )?;
         Ok(encrypted.to_vec())
@@ -1334,7 +1358,15 @@ impl KdbxVault {
             return Err(VaultError::ReadOnly);
         }
 
-        let encrypted = Zeroizing::new(self.save_to_vec()?);
+        let mut pruned_refs = self.entry_binary_refs.clone();
+        prune_binary_refs_for_db(&self.database, &mut pruned_refs);
+        let key_material = self.key.as_ref().ok_or(VaultError::ReadOnly)?;
+        let encrypted = serialize_kdbx4_with_attachments(
+            &self.database,
+            key_material,
+            &pruned_refs,
+            &self.attachments,
+        )?;
         let new_fingerprint = bytes_fingerprint(&encrypted);
 
         let parent_dir = target_path
@@ -1354,6 +1386,7 @@ impl KdbxVault {
         }
 
         let _ = publish_temp_file(staged, &target_path, Some(disk_meta.permissions()))?;
+        self.entry_binary_refs = pruned_refs;
         self.stamp = Some(FileStamp::from_path(&target_path)?);
         self.fingerprint = new_fingerprint.clone();
         Ok(new_fingerprint)
@@ -1378,7 +1411,15 @@ impl KdbxVault {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        let encrypted = Zeroizing::new(self.save_to_vec()?);
+        let mut pruned_refs = self.entry_binary_refs.clone();
+        prune_binary_refs_for_db(&self.database, &mut pruned_refs);
+        let key_material = self.key.as_ref().ok_or(VaultError::ReadOnly)?;
+        let encrypted = serialize_kdbx4_with_attachments(
+            &self.database,
+            key_material,
+            &pruned_refs,
+            &self.attachments,
+        )?;
         let new_fingerprint = bytes_fingerprint(&encrypted);
 
         let mut staged = TempFileBuilder::new()
@@ -1390,6 +1431,9 @@ impl KdbxVault {
         staged.as_file_mut().sync_all()?;
 
         let _ = publish_temp_file(staged, &target_path, None)?;
+        #[cfg(windows)]
+        windows_restrict_file_to_owner(&target_path)?;
+        self.entry_binary_refs = pruned_refs;
         self.stamp = Some(FileStamp::from_path(&target_path)?);
         self.path = Some(target_path);
         self.fingerprint = new_fingerprint.clone();
@@ -1859,6 +1903,25 @@ fn resolve_entry_attachments(
     map
 }
 
+/// Formats a `NaiveDateTime` identically to `keepass` 0.8.21's KDBX4 XML `<LastModificationTime>`
+/// encoding (base64 of little-endian `i64` seconds since `0001-01-01T00:00:00Z`).
+fn format_kdbx4_timestamp(timestamp: &chrono::NaiveDateTime) -> String {
+    // 0001-01-01T00:00:00Z expressed as Unix seconds.
+    const KDBX_EPOCH_UNIX_SECS: i64 = -62_135_596_800;
+    let secs = timestamp.and_utc().timestamp() - KDBX_EPOCH_UNIX_SECS;
+    base64::engine::general_purpose::STANDARD.encode(secs.to_le_bytes())
+}
+
+/// Returns the KDBX4 XML `<LastModificationTime>` key for an entry snapshot, matching
+/// `parse_all_binary_refs` and `inject_entry_binary_refs_xml`.
+fn entry_last_mod_key(entry: &Entry) -> String {
+    entry
+        .times
+        .get_last_modification()
+        .map(format_kdbx4_timestamp)
+        .unwrap_or_default()
+}
+
 fn collect_all_entry_uuids(group: &Group, out: &mut HashSet<Uuid>) {
     for entry in &group.entries {
         out.insert(entry.uuid);
@@ -1866,6 +1929,30 @@ fn collect_all_entry_uuids(group: &Group, out: &mut HashSet<Uuid>) {
     for child in &group.groups {
         collect_all_entry_uuids(child, out);
     }
+}
+
+fn collect_all_history_snapshots(group: &Group, out: &mut HashSet<(Uuid, String)>) {
+    for entry in &group.entries {
+        if let Some(ref history) = entry.history {
+            for hist_entry in history.get_entries() {
+                out.insert((hist_entry.uuid, entry_last_mod_key(hist_entry)));
+            }
+        }
+    }
+    for child in &group.groups {
+        collect_all_history_snapshots(child, out);
+    }
+}
+
+fn prune_binary_refs_for_db(db: &Database, refs: &mut crate::kdbx_attachments::VaultBinaryRefs) {
+    let mut present_entries = HashSet::new();
+    collect_all_entry_uuids(&db.root, &mut present_entries);
+    refs.active
+        .retain(|entry_id, _| present_entries.contains(entry_id));
+
+    let mut present_history = HashSet::new();
+    collect_all_history_snapshots(&db.root, &mut present_history);
+    refs.history.retain(|key, _| present_history.contains(key));
 }
 
 /// Serializes `db` to KDBX4, re-injecting both active and `<History>` `<Entry><Binary>`
@@ -1961,6 +2048,8 @@ fn verify_saved_attachments(
 
     let mut present_entries = HashSet::new();
     collect_all_entry_uuids(&expected_db.root, &mut present_entries);
+    let mut present_history = HashSet::new();
+    collect_all_history_snapshots(&expected_db.root, &mut present_history);
 
     for (entry_id, expected_list) in expected_attachments {
         if !present_entries.contains(entry_id) {
@@ -1990,7 +2079,9 @@ fn verify_saved_attachments(
     }
 
     for ((entry_id, mod_time), expected_hist_refs) in &expected_binary_refs.history {
-        if !present_entries.contains(entry_id) {
+        if !present_entries.contains(entry_id)
+            || !present_history.contains(&(*entry_id, mod_time.clone()))
+        {
             continue;
         }
         let actual_hist_refs = reparsed_all_refs
@@ -2445,7 +2536,14 @@ pub fn validate_xml_text(value: &str, required: bool, max_chars: usize) -> Vault
     Ok(())
 }
 
-fn save_entry_history(entry: &mut Entry, max_items: Option<usize>) {
+fn save_entry_history(
+    entry: &mut Entry,
+    max_items: Option<usize>,
+    binary_refs: Option<&mut crate::kdbx_attachments::VaultBinaryRefs>,
+) {
+    let entry_id = entry.uuid;
+    let pre_edit_key = entry_last_mod_key(entry);
+
     let mut snapshot = entry.clone();
     snapshot.history = None;
     let history = entry.history.get_or_insert_with(History::default);
@@ -2459,6 +2557,25 @@ fn save_entry_history(entry: &mut Entry, max_items: Option<usize>) {
             }
             entry.history = Some(trimmed);
         }
+    }
+
+    if let Some(refs) = binary_refs {
+        let kept_mod_times: HashSet<String> = entry
+            .history
+            .as_ref()
+            .map(|h| h.get_entries().iter().map(entry_last_mod_key).collect())
+            .unwrap_or_default();
+
+        if kept_mod_times.contains(&pre_edit_key) {
+            if let Some(active_refs) = refs.active.get(&entry_id).cloned() {
+                refs.history
+                    .entry((entry_id, pre_edit_key))
+                    .or_insert(active_refs);
+            }
+        }
+
+        refs.history
+            .retain(|(eid, mod_time), _| *eid != entry_id || kept_mod_times.contains(mod_time));
     }
 }
 
@@ -2626,6 +2743,7 @@ fn update_entry_in_db(
     db: &mut Database,
     entry_id: Uuid,
     input: UpdateEntryInput,
+    binary_refs: Option<&mut crate::kdbx_attachments::VaultBinaryRefs>,
 ) -> VaultResult<bool> {
     if let Some(ref title) = input.title {
         validate_xml_text(title, true, MAX_FIELD_CHARS)?;
@@ -2681,7 +2799,20 @@ fn update_entry_in_db(
         .is_some_and(|p| p != entry.get_password().unwrap_or(""));
 
     if title_changed || username_changed || url_changed || notes_changed || password_changed {
-        save_entry_history(entry, max_history);
+        let max_existing_mod = entry
+            .times
+            .get_last_modification()
+            .copied()
+            .into_iter()
+            .chain(
+                entry
+                    .history
+                    .iter()
+                    .flat_map(|h| h.get_entries())
+                    .filter_map(|snap| snap.times.get_last_modification().copied()),
+            )
+            .max();
+        save_entry_history(entry, max_history, binary_refs);
         if let Some(ref title) = input.title {
             set_entry_field(entry, "Title", title, prot.protect_title);
         }
@@ -2697,7 +2828,12 @@ fn update_entry_in_db(
         if let Some(ref pw) = resolved_password {
             set_entry_field(entry, "Password", pw, true);
         }
-        entry.times.set_last_modification(Times::now());
+        let now = Times::now();
+        let next_mod = match max_existing_mod {
+            Some(prev) if now <= prev => prev + chrono::Duration::seconds(1),
+            _ => now,
+        };
+        entry.times.set_last_modification(next_mod);
     }
 
     Ok(username_changed || password_changed)
@@ -2758,6 +2894,7 @@ fn apply_edit_to_db(
     db: &mut Database,
     spec: &VaultEditSpec,
     is_agent: bool,
+    binary_refs: Option<&mut crate::kdbx_attachments::VaultBinaryRefs>,
 ) -> VaultResult<(Uuid, bool)> {
     match spec {
         VaultEditSpec::CreateGroup { parent_id, name } => {
@@ -2827,6 +2964,7 @@ fn apply_edit_to_db(
                         .map(|p| Zeroizing::new(p.as_str().to_owned())),
                     generate_password: *generate_password,
                 },
+                binary_refs,
             )?;
             Ok((*entry_id, rotated))
         }
@@ -2862,6 +3000,7 @@ fn apply_edit_to_db(
                     generate_password: *generate_password,
                     ..Default::default()
                 },
+                binary_refs,
             )?;
             Ok((*entry_id, rotated))
         }
@@ -2902,7 +3041,9 @@ fn publish_temp_file(
         if target_path.exists() {
             windows_replace_file(target_path, temp_path.as_ref())?;
         } else {
+            windows_restrict_file_to_owner(temp_path.as_ref())?;
             windows_move_file_replace(temp_path.as_ref(), target_path)?;
+            windows_restrict_file_to_owner(target_path)?;
         }
         // The replacement consumed/moved the temp file; do not let TempPath unlink it.
         let _ = temp_path.keep();
@@ -2920,9 +3061,15 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn str_to_wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
 fn windows_replace_file(target_path: &Path, replacement_path: &Path) -> VaultResult<()> {
-    const REPLACEFILE_WRITE_THROUGH: u32 = 1;
-    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 2;
+    // Use REPLACEFILE_WRITE_THROUGH only (never REPLACEFILE_IGNORE_MERGE_ERRORS) so
+    // ReplaceFileW fails closed if preserving the target vault's NTFS ACL fails.
+    const REPLACEFILE_WRITE_THROUGH: u32 = 0x0000_0001;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -2943,7 +3090,7 @@ fn windows_replace_file(target_path: &Path, replacement_path: &Path) -> VaultRes
             replaced_w.as_ptr(),
             replacement_w.as_ptr(),
             std::ptr::null(),
-            REPLACEFILE_WRITE_THROUGH | REPLACEFILE_IGNORE_MERGE_ERRORS,
+            REPLACEFILE_WRITE_THROUGH,
             std::ptr::null(),
             std::ptr::null(),
         )
@@ -2953,9 +3100,256 @@ fn windows_replace_file(target_path: &Path, replacement_path: &Path) -> VaultRes
     }
     let err = std::io::Error::last_os_error();
     if err.kind() == std::io::ErrorKind::NotFound {
-        return windows_move_file_replace(replacement_path, target_path);
+        windows_restrict_file_to_owner(replacement_path)?;
+        windows_move_file_replace(replacement_path, target_path)?;
+        windows_restrict_file_to_owner(target_path)?;
+        return Ok(());
     }
     Err(VaultError::SaveFailed(err.to_string()))
+}
+
+#[cfg(windows)]
+fn windows_restrict_file_to_owner(path: &Path) -> VaultResult<()> {
+    use core::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            security_descriptor: *mut c_void,
+            owner: *mut *mut c_void,
+            owner_defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            security_descriptor: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        VaultError::SaveFailed(format!("Failed to inspect vault file metadata: {err}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::SaveFailed(
+            "Refusing to apply owner-only NTFS ACL to a symlink or non-regular file.".to_string(),
+        ));
+    }
+
+    let mut token_raw: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+    if ok == 0 || token_raw.is_null() {
+        return Err(VaultError::SaveFailed(format!(
+            "OpenProcessToken failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let token = HandleGuard(token_raw);
+
+    let mut needed: u32 = 0;
+    let first = unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if first == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return Err(VaultError::SaveFailed(format!(
+                "GetTokenInformation probe failed: {err}"
+            )));
+        }
+    }
+    if needed < std::mem::size_of::<TokenUser>() as u32 {
+        return Err(VaultError::SaveFailed(
+            "GetTokenInformation returned invalid buffer length.".to_string(),
+        ));
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(VaultError::SaveFailed(format!(
+            "GetTokenInformation failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TokenUser) };
+    if token_user.user.sid.is_null() {
+        return Err(VaultError::SaveFailed(
+            "Current process token has a null user SID.".to_string(),
+        ));
+    }
+
+    let mut sid_w_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut sid_w_ptr) };
+    if ok == 0 || sid_w_ptr.is_null() {
+        return Err(VaultError::SaveFailed(format!(
+            "ConvertSidToStringSidW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _sid_guard = LocalMemGuard(sid_w_ptr.cast::<c_void>());
+    let mut sid_len = 0usize;
+    while unsafe { *sid_w_ptr.add(sid_len) } != 0 {
+        sid_len += 1;
+    }
+    let owner_sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_w_ptr, sid_len) })
+        .map_err(|err| {
+        VaultError::SaveFailed(format!("Owner SID UTF-16 decode failed: {err}"))
+    })?;
+
+    // Protected owner-only DACL matching keeper_win_sandbox::restrict_path_to_owner.
+    let sddl = format!("O:{owner_sid}D:P(A;;FA;;;{owner_sid})");
+    let sddl_w = str_to_wide_null(&sddl);
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(VaultError::SaveFailed(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let mut powner: *mut c_void = std::ptr::null_mut();
+    let mut owner_defaulted: i32 = 0;
+    let ok = unsafe { GetSecurityDescriptorOwner(sd, &mut powner, &mut owner_defaulted) };
+    if ok == 0 || powner.is_null() {
+        return Err(VaultError::SaveFailed(
+            "Owner-only SDDL produced an empty owner SID.".to_string(),
+        ));
+    }
+
+    let mut dacl_present: i32 = 0;
+    let mut pdacl: *mut c_void = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut pdacl, &mut dacl_defaulted)
+    };
+    if ok == 0 || dacl_present == 0 || pdacl.is_null() {
+        return Err(VaultError::SaveFailed(
+            "Owner-only SDDL produced an empty DACL.".to_string(),
+        ));
+    }
+
+    let mut path_w = to_wide_null(path);
+    let win32_err = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            powner,
+            std::ptr::null_mut(),
+            pdacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if win32_err != 0 {
+        return Err(VaultError::SaveFailed(format!(
+            "SetNamedSecurityInfoW failed with Win32 error {win32_err}."
+        )));
+    }
+
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -3094,6 +3488,7 @@ mod internal_tests {
                     password: Some(Zeroizing::new(p.to_string())),
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
         }
@@ -3166,6 +3561,7 @@ mod internal_tests {
                 notes: Some("primary bastion v2".to_string()),
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
 
@@ -3288,13 +3684,29 @@ mod internal_tests {
         let ssh_snap = snap.entries.iter().find(|e| e.id == ssh_entry_id).unwrap();
         assert_eq!(ssh_snap.notes, "updated bastion notes");
         assert_eq!(reopened.entry_history_count(ssh_entry_id).unwrap(), 2);
-        // Verify historical <History><Entry><Binary> reference ALSO survived unrelated + same-entry edits!
+        // Verify BOTH the pre-existing AND newly-created <History><Entry><Binary> references
+        // survived unrelated + same-entry edits!
         assert_eq!(
             reopened
                 .entry_binary_refs
                 .history
                 .get(&(ssh_entry_id, hist_mod_time.clone())),
             Some(&vec![("id_ed25519".to_string(), "0".to_string())])
+        );
+        assert_eq!(reopened.entry_binary_refs.history.len(), 2);
+        let new_hist_refs = reopened
+            .entry_binary_refs
+            .history
+            .iter()
+            .find(|((eid, mod_time), _)| *eid == ssh_entry_id && mod_time != &hist_mod_time)
+            .map(|(_, refs)| refs.clone())
+            .expect("newly created history snapshot must inherit active <Binary> refs");
+        assert_eq!(
+            new_hist_refs,
+            vec![
+                ("id_ed25519".to_string(), "0".to_string()),
+                ("ca & cert <1>.der".to_string(), "1".to_string()),
+            ]
         );
         assert_eq!(
             ssh_snap.attachments,
@@ -3343,6 +3755,479 @@ mod internal_tests {
         assert!(
             matches!(guard_err, Err(VaultError::SaveFailed(_))),
             "expected fail-closed SaveFailed when attachments are missing, got {guard_err:?}"
+        );
+    }
+
+    #[test]
+    fn format_kdbx4_timestamp_matches_keepass_xml_serialization() {
+        let mut db = Database::new(KdbxVault::fast_test_config());
+        let gid = create_group_in_db(&mut db, None, "Grp").unwrap();
+        let eid = create_entry_in_db(
+            &mut db,
+            gid,
+            CreateEntryInput {
+                title: "StampCheck".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected_dt =
+            chrono::NaiveDateTime::parse_from_str("2026-05-17T14:23:45", "%Y-%m-%dT%H:%M:%S")
+                .unwrap();
+        {
+            let (entry, _) = find_active_entry_mut(&mut db.root, None, eid).unwrap();
+            entry.times.set_last_modification(expected_dt);
+        }
+
+        let key = DatabaseKey::new().with_password("pw");
+        let mut raw = Vec::new();
+        db.save(&mut raw, key).unwrap();
+        let xml_bytes = Database::get_xml(
+            &mut Cursor::new(&raw),
+            DatabaseKey::new().with_password("pw"),
+        )
+        .unwrap();
+        let xml = std::str::from_utf8(&xml_bytes).unwrap();
+        let entry_section = xml.split("<Entry>").nth(1).unwrap();
+        let xml_mod_time = entry_section
+            .split("<LastModificationTime>")
+            .nth(1)
+            .and_then(|s| s.split("</LastModificationTime>").next())
+            .unwrap()
+            .trim();
+
+        assert_eq!(format_kdbx4_timestamp(&expected_dt), xml_mod_time);
+    }
+
+    #[test]
+    fn history_max_items_pruning_preserves_remaining_history_and_active_binary_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pruned_history_attachments.kdbx");
+        let password = "prune-history-password";
+
+        let mut db = Database::new(KdbxVault::fast_test_config());
+        db.root.name = "PruneVault".to_string();
+        db.meta.recyclebin_enabled = Some(true);
+        db.meta.history_max_items = Some(2);
+
+        let group_id = create_group_in_db(&mut db, None, "Servers").unwrap();
+        let entry_id = create_entry_in_db(
+            &mut db,
+            group_id,
+            CreateEntryInput {
+                title: "Prod Host".to_string(),
+                username: "deploy".to_string(),
+                url: "ssh://prod.example.test:22".to_string(),
+                notes: Some("v0".to_string()),
+                password: Some(Zeroizing::new("pass-0".to_string())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+
+        let key_bytes =
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nprod-key\n-----END OPENSSH PRIVATE KEY-----\n"
+                .to_vec();
+        let cert_bytes = b"ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5".to_vec();
+        db.header_attachments.push(HeaderAttachment {
+            flags: 1,
+            content: key_bytes.clone(),
+        });
+        db.header_attachments.push(HeaderAttachment {
+            flags: 0,
+            content: cert_bytes.clone(),
+        });
+
+        // Create one pre-existing history snapshot before initial save.
+        update_entry_in_db(
+            &mut db,
+            entry_id,
+            UpdateEntryInput {
+                notes: Some("v1".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let key_material = VaultKeyMaterial {
+            password: Some(Zeroizing::new(password.to_string())),
+            keyfile_bytes: None,
+        };
+        let mut raw = Vec::new();
+        db.save(&mut raw, key_material.to_database_key().unwrap())
+            .unwrap();
+
+        let (entry_ref, _, _) = find_active_entry(&db.root, None, entry_id).unwrap();
+        let oldest_hist_key =
+            entry_last_mod_key(&entry_ref.history.as_ref().unwrap().get_entries()[0]);
+        let expected_active_refs = vec![
+            ("id_ed25519".to_string(), "0".to_string()),
+            ("id_ed25519-cert.pub".to_string(), "1".to_string()),
+        ];
+
+        let mut initial_refs = crate::kdbx_attachments::VaultBinaryRefs::default();
+        initial_refs
+            .active
+            .insert(entry_id, expected_active_refs.clone());
+        initial_refs.history.insert(
+            (entry_id, oldest_hist_key.clone()),
+            vec![("id_ed25519".to_string(), "0".to_string())],
+        );
+
+        let initial_bytes = crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
+            &raw,
+            Some(password),
+            None,
+            &initial_refs,
+        )
+        .unwrap();
+        fs::write(&path, &*initial_bytes).unwrap();
+
+        let mut vault =
+            KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, true).unwrap();
+
+        // Perform 5 edits across stage_edit+commit, update_entry+save, and replace_password+save
+        // so history_max_items=2 prunes oldest snapshots multiple times.
+        let staged1 = vault
+            .stage_edit(
+                &VaultEditSpec::UpdateEntry {
+                    entry_id,
+                    title: None,
+                    username: None,
+                    url: None,
+                    notes: Some("v2".to_string()),
+                    password: None,
+                    generate_password: false,
+                },
+                true,
+            )
+            .unwrap();
+        staged1.commit(&mut vault).unwrap();
+
+        let staged2 = vault
+            .stage_edit(
+                &VaultEditSpec::ReplacePassword {
+                    entry_id,
+                    password: Some(SecretText::new("pass-3")),
+                    generate_password: false,
+                },
+                true,
+            )
+            .unwrap();
+        staged2.commit(&mut vault).unwrap();
+
+        vault
+            .update_entry(
+                entry_id,
+                UpdateEntryInput {
+                    notes: Some("v4".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault.save().unwrap();
+
+        vault
+            .replace_password(entry_id, Zeroizing::new("pass-5".to_string()))
+            .unwrap();
+        vault.save().unwrap();
+
+        let staged5 = vault
+            .stage_edit(
+                &VaultEditSpec::UpdateEntry {
+                    entry_id,
+                    title: Some("Prod Host Final".to_string()),
+                    username: None,
+                    url: None,
+                    notes: Some("v6".to_string()),
+                    password: None,
+                    generate_password: false,
+                },
+                false,
+            )
+            .unwrap();
+        staged5.commit(&mut vault).unwrap();
+
+        // Live vault should have pruned stale history keys to exactly the 2 retained snapshots.
+        assert_eq!(vault.entry_history_count(entry_id).unwrap(), 2);
+        assert_eq!(vault.entry_binary_refs.history.len(), 2);
+        assert!(
+            !vault
+                .entry_binary_refs
+                .history
+                .contains_key(&(entry_id, oldest_hist_key.clone())),
+            "pruned oldest snapshot key should be removed from live entry_binary_refs"
+        );
+
+        // Reload fresh from disk and verify active + ALL remaining history snapshots kept exact refs!
+        let reopened =
+            KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, false).unwrap();
+        assert_eq!(reopened.entry_history_count(entry_id).unwrap(), 2);
+        assert_eq!(reopened.entry_notes(entry_id).unwrap(), "v6");
+        assert_eq!(
+            reopened.entry_password(entry_id).unwrap().as_str(),
+            "pass-5"
+        );
+        assert_eq!(
+            reopened
+                .entry_attachment(entry_id, "id_ed25519")
+                .unwrap()
+                .as_slice(),
+            key_bytes.as_slice()
+        );
+        assert_eq!(
+            reopened
+                .entry_attachment(entry_id, "id_ed25519-cert.pub")
+                .unwrap()
+                .as_slice(),
+            cert_bytes.as_slice()
+        );
+        assert_eq!(
+            reopened.entry_binary_refs.active.get(&entry_id),
+            Some(&expected_active_refs)
+        );
+
+        let (reopened_entry, _, _) =
+            find_active_entry(&reopened.database.root, None, entry_id).unwrap();
+        let remaining_keys: HashSet<String> = reopened_entry
+            .history
+            .as_ref()
+            .unwrap()
+            .get_entries()
+            .iter()
+            .map(entry_last_mod_key)
+            .collect();
+        assert_eq!(remaining_keys.len(), 2);
+        assert_eq!(reopened.entry_binary_refs.history.len(), 2);
+        for mod_key in &remaining_keys {
+            assert_eq!(
+                reopened
+                    .entry_binary_refs
+                    .history
+                    .get(&(entry_id, mod_key.clone())),
+                Some(&expected_active_refs),
+                "remaining history snapshot {mod_key} lost its <Binary> references"
+            );
+        }
+
+        // Verify `verify_saved_attachments` ignores legitimately pruned history keys in
+        // `expected_binary_refs`, while STILL failing closed if any STILL-PRESENT snapshot loses a ref.
+        let saved_bytes = fs::read(&path).unwrap();
+        let mut refs_with_pruned_key = reopened.entry_binary_refs.clone();
+        refs_with_pruned_key.history.insert(
+            (entry_id, oldest_hist_key),
+            vec![("id_ed25519".to_string(), "0".to_string())],
+        );
+        verify_saved_attachments(
+            &saved_bytes,
+            &reopened.database,
+            &key_material,
+            &refs_with_pruned_key,
+            &reopened.attachments,
+        )
+        .expect("legitimately pruned history key should be skipped by verify_saved_attachments");
+
+        // Build saved bytes that keep active <Binary> refs but omit ONE still-present history snapshot's refs.
+        let mut raw_current = Vec::new();
+        reopened
+            .database
+            .save(&mut raw_current, key_material.to_database_key().unwrap())
+            .unwrap();
+        let mut missing_one_hist = reopened.entry_binary_refs.clone();
+        let dropped_key = missing_one_hist.history.keys().next().unwrap().clone();
+        missing_one_hist.history.remove(&dropped_key);
+        let corrupted_bytes = crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
+            &raw_current,
+            Some(password),
+            None,
+            &missing_one_hist,
+        )
+        .unwrap();
+        let err = verify_saved_attachments(
+            &corrupted_bytes,
+            &reopened.database,
+            &key_material,
+            &reopened.entry_binary_refs,
+            &reopened.attachments,
+        );
+        assert!(
+            matches!(err, Err(VaultError::SaveFailed(_))),
+            "still-present history snapshot losing a <Binary> ref must fail closed, got {err:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_kdbx_file_has_owner_only_ntfs_acl_and_replace_preserves_it() {
+        use core::ffi::c_void;
+
+        const SE_FILE_OBJECT: u32 = 1;
+        const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const SDDL_REVISION_1: u32 = 1;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetNamedSecurityInfoW(
+                object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                owner: *mut *mut c_void,
+                group: *mut *mut c_void,
+                dacl: *mut *mut c_void,
+                sacl: *mut *mut c_void,
+                security_descriptor: *mut *mut c_void,
+            ) -> u32;
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                security_descriptor: *mut c_void,
+                requested_string_sd_revision: u32,
+                security_information: u32,
+                string_security_descriptor: *mut *mut u16,
+                string_sd_len: *mut u32,
+            ) -> i32;
+        }
+
+        fn read_sddl(path: &Path) -> String {
+            let path_w = to_wide_null(path);
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            let err = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            assert_eq!(err, 0, "GetNamedSecurityInfoW failed: {err}");
+            assert!(!sd.is_null());
+
+            let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+            let mut sddl_len: u32 = 0;
+            let ok = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd,
+                    SDDL_REVISION_1,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut sddl_ptr,
+                    &mut sddl_len,
+                )
+            };
+            unsafe {
+                LocalFree(sd);
+            }
+            assert_ne!(
+                ok, 0,
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW failed"
+            );
+            assert!(!sddl_ptr.is_null());
+            let sddl = String::from_utf16(unsafe {
+                std::slice::from_raw_parts(sddl_ptr, sddl_len as usize)
+            })
+            .unwrap()
+            .trim_end_matches('\0')
+            .to_string();
+            unsafe {
+                LocalFree(sddl_ptr.cast::<c_void>());
+            }
+            sddl
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner_only_vault.kdbx");
+        let mut vault = KdbxVault::create_new(
+            "ACL Vault",
+            KdbxVault::fast_test_config(),
+            Zeroizing::new("acl-pass".to_string()),
+            None,
+            true,
+        )
+        .unwrap();
+        let gid = vault.create_group(None, "Secrets").unwrap();
+        let eid = vault
+            .create_entry(
+                gid,
+                CreateEntryInput {
+                    title: "Entry".to_string(),
+                    password: Some(Zeroizing::new("pw1".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault.save_to_new_file(&path).unwrap();
+
+        let initial_sddl = read_sddl(&path);
+        // Extract owner SID from `O:<SID>D:...`
+        let owner_sid = initial_sddl
+            .strip_prefix("O:")
+            .and_then(|rest| rest.split("D:").next())
+            .expect("expected O:<SID>D:... in SDDL");
+        let dacl_part = initial_sddl
+            .split("D:")
+            .nth(1)
+            .expect("expected D: section in SDDL");
+        assert!(
+            dacl_part.starts_with('P'),
+            "expected protected DACL (no inherited ACEs), got SDDL: {initial_sddl}"
+        );
+        // Must have exactly one ACE granting FA to owner_sid only.
+        let aces: Vec<&str> = dacl_part
+            .split('(')
+            .skip(1)
+            .map(|s| s.trim_end_matches(')'))
+            .collect();
+        assert_eq!(
+            aces,
+            vec![format!("A;;FA;;;{owner_sid}").as_str()],
+            "expected single owner-only FA ACE, got SDDL: {initial_sddl}"
+        );
+
+        // Save via `save()` (ReplaceFileW with REPLACEFILE_WRITE_THROUGH only) and verify ACL preserved.
+        vault
+            .update_entry(
+                eid,
+                UpdateEntryInput {
+                    notes: Some("edited-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault.save().unwrap();
+        assert_eq!(
+            read_sddl(&path),
+            initial_sddl,
+            "save() must preserve owner-only NTFS ACL via ReplaceFileW"
+        );
+
+        // Save via `stage_edit` + `commit` and verify ACL preserved.
+        let staged = vault
+            .stage_edit(
+                &VaultEditSpec::UpdateEntry {
+                    entry_id: eid,
+                    title: None,
+                    username: None,
+                    url: None,
+                    notes: Some("edited-2".to_string()),
+                    password: None,
+                    generate_password: false,
+                },
+                true,
+            )
+            .unwrap();
+        staged.commit(&mut vault).unwrap();
+        assert_eq!(
+            read_sddl(&path),
+            initial_sddl,
+            "stage_edit + commit must preserve owner-only NTFS ACL via ReplaceFileW"
         );
     }
 }

@@ -173,6 +173,15 @@ pub struct HttpsResultRequest {
     pub descriptor: Value,
     pub upload: Option<Vec<u8>>,
     pub session_cache_key: Option<String>,
+    /// Optional vault UUID string included in `SessionLoginCache` keying.
+    pub vault_id: Option<String>,
+    /// Optional entry UUID string included in `SessionLoginCache` keying.
+    pub entry_id: Option<String>,
+    /// Optional credential `use_revision` included in `SessionLoginCache` keying.
+    pub use_revision: Option<String>,
+    /// Whether the caller's token scope explicitly permits disclosing the entry username.
+    /// Defaults to `false` (fail-closed username redaction).
+    pub allow_username: bool,
     pub secret: SecretMaterial,
 }
 
@@ -192,6 +201,8 @@ pub struct AccountProvisionRequest {
     pub pinned_certificates: Vec<(String, String)>,
     pub descriptor: Value,
     pub provision: Value,
+    /// Whether the caller's token scope explicitly permits disclosing the primary entry username.
+    pub allow_username: bool,
     /// Primary API/admin entry credentials used to authenticate the provisioning endpoint.
     pub secret: SecretMaterial,
     /// Existing account entry credentials whose username/password are sent in the request body.

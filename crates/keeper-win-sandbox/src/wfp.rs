@@ -143,6 +143,11 @@ pub struct WfpHelperRequest {
     pub caller_sid: String,
     /// Optional lease ID to revoke instead of installing new filters.
     pub revoke_lease_id: Option<String>,
+    /// When `true`, the helper keeps the Named Pipe open for the lifetime of the lease so:
+    /// - If the helper crashes or closes its dynamic WFP session, the broker immediately sees
+    ///   pipe EOF and terminates the sandboxed AppContainer Job Object (preventing fail-open).
+    /// - If the broker closes the pipe or crashes, the helper immediately revokes the lease.
+    pub keepalive: bool,
 }
 
 impl WfpHelperRequest {
@@ -161,6 +166,7 @@ impl WfpHelperRequest {
             caller_pid,
             caller_sid: caller_sid.into(),
             revoke_lease_id: None,
+            keepalive: false,
         }
     }
 
@@ -178,6 +184,7 @@ impl WfpHelperRequest {
             caller_pid,
             caller_sid: caller_sid.into(),
             revoke_lease_id: Some(lease_id.into()),
+            keepalive: false,
         }
     }
 
@@ -239,6 +246,9 @@ impl WfpHelperRequest {
             s.push_str(",\"revoke_lease_id\":");
             s.push_str(&encode_json_string(lease_id));
         }
+        if self.keepalive {
+            s.push_str(",\"keepalive\":true");
+        }
         s.push_str("}\n");
         if s.len() > MAX_WFP_WIRE_BYTES {
             return Err(SandboxError::Wfp("WFP request exceeds wire limit".into()));
@@ -265,6 +275,7 @@ impl WfpHelperRequest {
                     | "caller_pid"
                     | "caller_sid"
                     | "revoke_lease_id"
+                    | "keepalive"
             ) {
                 return Err(SandboxError::Wfp(format!(
                     "unexpected WFP request key: {key}"
@@ -300,6 +311,11 @@ impl WfpHelperRequest {
             Some(JsonValue::Null) | None => None,
             Some(_) => return Err(SandboxError::Wfp("invalid revoke_lease_id".into())),
         };
+        let keepalive = match map.get("keepalive") {
+            Some(JsonValue::Bool(v)) => *v,
+            None => false,
+            Some(_) => return Err(SandboxError::Wfp("invalid keepalive boolean".into())),
+        };
 
         Ok(Self {
             app_container_sid,
@@ -308,6 +324,7 @@ impl WfpHelperRequest {
             caller_pid,
             caller_sid,
             revoke_lease_id,
+            keepalive,
         })
     }
 }
@@ -638,6 +655,73 @@ impl<C: LocalTransportClient> WfpHelperClient<C> {
             ));
         }
         Ok(resp)
+    }
+
+    /// Sends an install [`WfpHelperRequest`] with `keepalive = true` and returns both the
+    /// validated [`WfpHelperResponse`] and a live [`WfpLeaseMonitor`] holding the helper pipe open.
+    ///
+    /// If `KeeperWfpHelper` crashes, stops, or drops the lease, [`WfpLeaseMonitor::wait_for_helper_exit`]
+    /// returns immediately so the broker can terminate the sandboxed Job Object before WFP fails open.
+    pub async fn install_lease_monitored(
+        &self,
+        req: &WfpHelperRequest,
+    ) -> Result<(WfpHelperResponse, WfpLeaseMonitor)> {
+        let mut ka_req = req.clone();
+        ka_req.keepalive = true;
+        let wire = ka_req.to_wire_line()?;
+        let mut stream = self.client.connect(&self.endpoint).await?;
+        stream.write_all(&wire).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        let read_fut = async {
+            loop {
+                let mut byte = [0u8; 1];
+                let n = tokio::io::AsyncReadExt::read(&mut reader, &mut byte).await?;
+                if n == 0 {
+                    break;
+                }
+                if line.len() + 1 > MAX_WFP_WIRE_BYTES {
+                    return Err(SandboxError::Wfp("WFP response exceeds wire limit".into()));
+                }
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Ok(line)
+        };
+
+        let raw = tokio::time::timeout(Duration::from_secs(5), read_fut)
+            .await
+            .map_err(|_| SandboxError::Wfp("WFP helper response timed out".into()))??;
+        let resp = WfpHelperResponse::from_wire_line(&raw)?;
+        if !resp.ok {
+            return Err(SandboxError::Wfp(
+                resp.error
+                    .unwrap_or_else(|| "WFP helper denied request".to_owned()),
+            ));
+        }
+        Ok((resp, WfpLeaseMonitor { reader }))
+    }
+}
+
+/// Live pipe monitor tied to a `keepalive = true` WFP helper lease.
+pub struct WfpLeaseMonitor {
+    reader: BufReader<Box<dyn crate::ipc::AsyncTransportStream>>,
+}
+
+impl WfpLeaseMonitor {
+    /// Resolves as soon as the WFP helper service disconnects, crashes, or closes the lease pipe.
+    pub async fn wait_for_helper_exit(&mut self) {
+        let mut buf = [0u8; 16];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut self.reader, &mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => continue,
+            }
+        }
     }
 }
 

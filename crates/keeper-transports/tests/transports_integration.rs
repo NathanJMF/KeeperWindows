@@ -614,6 +614,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
             descriptor: base_desc.clone(),
             upload: None,
             session_cache_key: Some("token-a".to_string()),
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -638,6 +642,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
             descriptor: base_desc.clone(),
             upload: None,
             session_cache_key: Some("token-a".to_string()),
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -653,6 +661,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
             descriptor: base_desc.clone(),
             upload: None,
             session_cache_key: Some("token-b".to_string()),
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -672,6 +684,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
                 descriptor: leak_desc,
                 upload: None,
                 session_cache_key: Some("token-a".to_string()),
+                vault_id: None,
+                entry_id: None,
+                use_revision: None,
+                allow_username: false,
                 secret: secret.clone(),
             })
             .await
@@ -691,6 +707,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
                 descriptor: leak_tok_desc,
                 upload: None,
                 session_cache_key: Some("token-a".to_string()),
+                vault_id: None,
+                entry_id: None,
+                use_revision: None,
+                allow_username: false,
                 secret: secret.clone(),
             })
             .await
@@ -710,6 +730,10 @@ async fn https_results_login_cache_gzip_projection_cap_and_forbidden_scrub() {
                 descriptor: huge_desc,
                 upload: None,
                 session_cache_key: Some("token-a".to_string()),
+                vault_id: None,
+                entry_id: None,
+                use_revision: None,
+                allow_username: false,
                 secret,
             })
             .await
@@ -807,6 +831,7 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
                     "password": "pass"
                 }
             }),
+            allow_username: false,
             secret: secret.clone(),
             account_secret: Some(account_secret.clone()),
         })
@@ -837,6 +862,7 @@ async fn account_provision_generates_compliant_password_and_delivers_json() {
                 "body_type": "json",
                 "fields": { "username": "login", "password": "pass" }
             }),
+            allow_username: false,
             secret,
             account_secret: Some(account_secret),
         })
@@ -2084,6 +2110,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2104,6 +2134,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2127,6 +2161,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2149,6 +2187,10 @@ async fn https_results_scalar_single_object_204_and_non_2xx_scrubbed_body() {
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret,
         })
         .await
@@ -2230,6 +2272,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2253,6 +2299,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2283,6 +2333,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
                 }),
                 upload: None,
                 session_cache_key: None,
+                vault_id: None,
+                entry_id: None,
+                use_revision: None,
+                allow_username: false,
                 secret: secret.clone(),
             })
             .await
@@ -2308,6 +2362,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
                 }),
                 upload: None,
                 session_cache_key: None,
+                vault_id: None,
+                entry_id: None,
+                use_revision: None,
+                allow_username: false,
                 secret: secret.clone(),
             })
             .await
@@ -2332,6 +2390,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret: secret.clone(),
         })
         .await
@@ -2352,6 +2414,10 @@ async fn https_results_enforces_scalar_only_projection_private_columns_headers_a
             }),
             upload: None,
             session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
             secret,
         })
         .await
@@ -2381,4 +2447,621 @@ fn ssh_contains_forbidden_bytes_catches_multiline_pem_key_lines() {
         &secret,
         None,
     ));
+}
+
+#[tokio::test]
+async fn https_results_username_redaction_and_allow_username_exemption() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, |req| async move {
+        match req.uri().path() {
+            "/login" => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "token": "login-tok-secret-999",
+                        "user": "unapproved-svc-user"
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+            "/whoami" => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "data": [{ "id": 1, "owner": "unapproved-svc-user" }]
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+            "/echo-basic-b64" => {
+                // Base64("unapproved-svc-user:SuperPass#88") = "dW5hcHByb3ZlZC1zdmMtdXNlcjpTdXBlclBhc3MjODg="
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(
+                        json!({
+                            "data": [{ "msg": "dW5hcHByb3ZlZC1zdmMtdXNlcjpTdXBlclBhc3MjODg=" }]
+                        })
+                        .to_string(),
+                    )))
+                    .unwrap()
+            }
+            "/err-user" => Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header("content-type", "text/plain")
+                .body(Full::new(Bytes::from(
+                    "rejected login for unapproved-svc-user",
+                )))
+                .unwrap(),
+            _ => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    let origin = format!("https://127.0.0.1:{port}/");
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "unapproved-svc-user".to_string(),
+        password: Zeroizing::new("SuperPass#88".to_string()),
+        ..Default::default()
+    };
+
+    let session_desc = json!({
+        "type": "https_results",
+        "origin": origin,
+        "certificate_sha256": cert_fp,
+        "login": {
+            "path": "/login",
+            "json": { "username": "{{username}}", "password": "{{password}}" },
+            "capture": { "tok": "/token" }
+        },
+        "request": {
+            "path": "/whoami",
+            "auth": "session",
+            "method": "GET",
+            "headers": { "Authorization": "Bearer {{session.tok}}" }
+        },
+        "result": { "path": "/data", "columns": ["id", "owner"] }
+    });
+
+    // 1. When allow_username == false, echoing secret.username in data is rejected with ForbiddenOutput.
+    let err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: session_desc.clone(),
+            upload: None,
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, TransportError::ForbiddenOutput);
+
+    // 2. When allow_username == true, exact username in login JSON is exempted from private
+    //    harvesting, so projected response returning the username succeeds!
+    let ok = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: session_desc,
+            upload: None,
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: true,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.payload["data"],
+        json!([{ "id": 1, "owner": "unapproved-svc-user" }])
+    );
+
+    // 3. Rendered Basic auth header base64(username:password) is ALWAYS forbidden even if allow_username == true.
+    let b64_err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "certificate_sha256": cert_fp,
+                "request": { "path": "/echo-basic-b64", "auth": "basic", "method": "GET" },
+                "result": { "path": "/data", "columns": ["msg"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: true,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(b64_err, TransportError::ForbiddenOutput);
+
+    // 4. When allow_username == false, HTTP error bodies scrub the unapproved username.
+    let err_body = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": origin,
+                "certificate_sha256": cert_fp,
+                "request": { "path": "/err-user", "auth": "bearer", "method": "GET" },
+                "result": { "path": "/data", "columns": ["id"] }
+            }),
+            upload: None,
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
+            secret,
+        })
+        .await
+        .unwrap_err();
+    match err_body {
+        TransportError::HttpStatus { status, body } => {
+            assert_eq!(status, 400);
+            let b = body.unwrap();
+            assert!(
+                !b.contains("unapproved-svc-user"),
+                "unapproved username leaked in error body: {b}"
+            );
+            assert!(b.contains("[REDACTED]"));
+        }
+        other => panic!("expected HttpStatus(400), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn https_results_session_cache_keying_and_get_only_no_write_replay() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let login_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let fail_next_get_401 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let l_hits = Arc::clone(&login_hits);
+    let p_hits = Arc::clone(&post_hits);
+    let g_hits = Arc::clone(&get_hits);
+    let f_get = Arc::clone(&fail_next_get_401);
+
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, move |req| {
+        let l_hits = Arc::clone(&l_hits);
+        let p_hits = Arc::clone(&p_hits);
+        let g_hits = Arc::clone(&g_hits);
+        let f_get = Arc::clone(&f_get);
+        async move {
+            match (req.method().as_str(), req.uri().path()) {
+                ("POST", "/login") => {
+                    let n = l_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(
+                            json!({ "tok": format!("sess-tok-{n}") }).to_string(),
+                        )))
+                        .unwrap()
+                }
+                ("GET", "/read") => {
+                    g_hits.fetch_add(1, Ordering::SeqCst);
+                    if f_get.swap(false, Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Full::new(Bytes::from("expired")))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(
+                            json!({ "data": [{ "id": 1 }] }).to_string(),
+                        )))
+                        .unwrap()
+                }
+                ("POST", "/write-401") => {
+                    p_hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .body(Full::new(Bytes::from("write denied")))
+                        .unwrap()
+                }
+                ("POST", "/write-ok") => {
+                    p_hits.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::CREATED)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(
+                            json!({ "data": [{ "id": 2 }] }).to_string(),
+                        )))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let origin = format!("https://127.0.0.1:{port}/");
+    let backend = DefaultTransportBackend::new()
+        .with_login_cache(SessionLoginCache::new(Duration::from_secs(60), 16));
+    let secret = SecretMaterial {
+        username: "shared-username".to_string(),
+        password: Zeroizing::new("PassOne!23".to_string()),
+        ..Default::default()
+    };
+
+    let get_desc = json!({
+        "type": "https_results",
+        "origin": origin,
+        "certificate_sha256": cert_fp,
+        "login": {
+            "path": "/login",
+            "json": { "u": "{{username}}", "p": "{{password}}" },
+            "capture": { "tok": "/tok" }
+        },
+        "request": {
+            "path": "/read",
+            "auth": "session",
+            "method": "GET",
+            "headers": { "Authorization": "Bearer {{session.tok}}" }
+        },
+        "result": { "path": "/data", "columns": ["id"] }
+    });
+
+    // 1. Entry A, rev 1 -> login_hits = 1
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc.clone(),
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-A".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Entry A, rev 1 again -> cache hit (login_hits still 1)
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc.clone(),
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-A".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Entry B with SAME username + SAME token -> must NOT collide (login_hits = 2)!
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc.clone(),
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-B".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Entry A with rotated use_revision "rev-2" -> invalidates cached session (login_hits = 3)!
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc.clone(),
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-A".to_string()),
+            use_revision: Some("rev-2".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 3);
+
+    // 5. Mutating POST with SAME cache key MUST NOT reuse cached GET login, MUST NOT store,
+    //    and on 401 MUST NOT replay the POST!
+    let post_401_desc = json!({
+        "type": "https_results",
+        "origin": origin,
+        "certificate_sha256": cert_fp,
+        "approve_write_once": true,
+        "login": {
+            "path": "/login",
+            "json": { "u": "{{username}}", "p": "{{password}}" },
+            "capture": { "tok": "/tok" }
+        },
+        "request": {
+            "path": "/write-401",
+            "auth": "session",
+            "method": "POST",
+            "headers": { "Authorization": "Bearer {{session.tok}}" }
+        },
+        "result": { "path": "/data", "columns": ["id"] }
+    });
+    let err = backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: post_401_desc,
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-A".to_string()),
+            use_revision: Some("rev-2".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TransportError::HttpStatus { status: 401, .. }
+    ));
+    assert_eq!(
+        login_hits.load(Ordering::SeqCst),
+        4,
+        "POST must perform fresh login, never use GET cache"
+    );
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "POST 401 must NEVER be replayed!"
+    );
+
+    // 6. Successful POST also never populates the login cache for a fresh entry C.
+    let post_ok_desc = json!({
+        "type": "https_results",
+        "origin": origin,
+        "certificate_sha256": cert_fp,
+        "approve_write_once": true,
+        "login": {
+            "path": "/login",
+            "json": { "u": "{{username}}", "p": "{{password}}" },
+            "capture": { "tok": "/tok" }
+        },
+        "request": {
+            "path": "/write-ok",
+            "auth": "session",
+            "method": "POST",
+            "headers": { "Authorization": "Bearer {{session.tok}}" }
+        },
+        "result": { "path": "/data", "columns": ["id"] }
+    });
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: post_ok_desc,
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-C".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 5);
+    // Subsequent GET for entry C still performs a fresh login because POST did not store in cache.
+    backend
+        .https_results(HttpsResultRequest {
+            origin: origin.clone(),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc.clone(),
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-C".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 6);
+
+    // 7. GET with cached session that receives 401 DOES refresh and retry once!
+    let before_get_hits = get_hits.load(Ordering::SeqCst);
+    fail_next_get_401.store(true, Ordering::SeqCst);
+    backend
+        .https_results(HttpsResultRequest {
+            origin,
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            descriptor: get_desc,
+            upload: None,
+            session_cache_key: Some("tok-1".to_string()),
+            vault_id: Some("vault-1".to_string()),
+            entry_id: Some("entry-C".to_string()),
+            use_revision: Some("rev-1".to_string()),
+            allow_username: false,
+            secret,
+        })
+        .await
+        .unwrap();
+    assert_eq!(login_hits.load(Ordering::SeqCst), 7);
+    assert_eq!(get_hits.load(Ordering::SeqCst), before_get_hits + 2);
+}
+
+#[tokio::test]
+async fn browser_sign_in_error_returns_status_only_never_leaks_html_cookies_or_csrf() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, |req| async move {
+        match (req.method().as_str(), req.uri().path()) {
+            ("GET", "/login") => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body(Full::new(Bytes::from(
+                    r#"<!doctype html><html><body>
+                    <form id="signin" method="post" action="/auth/fail-post">
+                      <input type="hidden" name="_csrf" value="csrf-secret-99" />
+                      <input type="text" name="user" />
+                      <input type="password" name="pass" />
+                    </form></body></html>"#,
+                )))
+                .unwrap(),
+            ("POST", "/auth/fail-post") => Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header("content-type", "text/html")
+                .body(Full::new(Bytes::from(
+                    "<html>error: Set-Cookie: sid=LEAKED_COOKIE_VAL csrf=LEAKED_CSRF_TOKEN</html>",
+                )))
+                .unwrap(),
+            ("GET", "/login-redir") => Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body(Full::new(Bytes::from(
+                    r#"<!doctype html><html><body>
+                    <form id="signin" method="post" action="/auth/redir">
+                      <input type="text" name="user" />
+                      <input type="password" name="pass" />
+                    </form></body></html>"#,
+                )))
+                .unwrap(),
+            ("POST", "/auth/redir") => Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", "/dashboard-500")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+            ("GET", "/dashboard-500") => Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header("content-type", "text/html")
+                .body(Full::new(Bytes::from(
+                    "<html>stack trace with LEAKED_SESSION_COOKIE</html>",
+                )))
+                .unwrap(),
+            _ => Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        }
+    })
+    .await;
+
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "alice".to_string(),
+        password: Zeroizing::new("BrowserPass!77".to_string()),
+        ..Default::default()
+    };
+
+    // 1. Failed POST returns HttpStatus with body: None (never leaks CSRF/cookie HTML).
+    let post_err = backend
+        .https_action(HttpsActionRequest {
+            usage_type: "browser".to_string(),
+            url: format!("https://127.0.0.1:{port}/login"),
+            method: "GET".to_string(),
+            headers: BTreeMap::new(),
+            query: BTreeMap::new(),
+            json_body: None,
+            form_body: None,
+            browser: Some(keeper_transports::contract::BrowserSignInSpec {
+                submit_url: format!("https://127.0.0.1:{port}/auth/fail-post"),
+                form_id: "signin".to_string(),
+                username_field: "user".to_string(),
+                password_field: "pass".to_string(),
+                success_id: "welcome".to_string(),
+                success_url: None,
+            }),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            timeout_secs: 5,
+            secret: secret.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        post_err,
+        TransportError::HttpStatus {
+            status: 401,
+            body: None
+        }
+    );
+
+    // 2. Failed confirmation GET returns HttpStatus with body: None.
+    let confirm_err = backend
+        .https_action(HttpsActionRequest {
+            usage_type: "browser".to_string(),
+            url: format!("https://127.0.0.1:{port}/login-redir"),
+            method: "GET".to_string(),
+            headers: BTreeMap::new(),
+            query: BTreeMap::new(),
+            json_body: None,
+            form_body: None,
+            browser: Some(keeper_transports::contract::BrowserSignInSpec {
+                submit_url: format!("https://127.0.0.1:{port}/auth/redir"),
+                form_id: "signin".to_string(),
+                username_field: "user".to_string(),
+                password_field: "pass".to_string(),
+                success_id: "welcome".to_string(),
+                success_url: Some(format!("https://127.0.0.1:{port}/dashboard-500")),
+            }),
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            timeout_secs: 5,
+            secret,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        confirm_err,
+        TransportError::HttpStatus {
+            status: 500,
+            body: None
+        }
+    );
 }

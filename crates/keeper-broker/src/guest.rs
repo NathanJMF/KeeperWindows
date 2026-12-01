@@ -602,12 +602,20 @@ impl GuestAccess {
             st.activity.dispatched(event_id)?;
         }
 
+        let allow_username = grant
+            .scope
+            .iter()
+            .any(|s| s.vault == vault_id && s.entry == Some(entry_id) && s.username);
+
         let secret: SecretMaterial = self
             .scoped
             .load_secret_material(vault_id, entry_id, false, secrets_out)
             .await?;
         self.scoped
             .check_params_against_secrets(raw_req, secrets_out)?;
+        if !allow_username && !secret.username.is_empty() {
+            secrets_out.push(Zeroizing::new(secret.username.clone()));
+        }
 
         let resp = self
             .scoped
@@ -619,6 +627,10 @@ impl GuestAccess {
                 descriptor: submit_desc_val,
                 upload: None,
                 session_cache_key: Some(tok_str.clone()),
+                vault_id: Some(vid_str.clone()),
+                entry_id: Some(eid_str.clone()),
+                use_revision: current_rev.clone(),
+                allow_username,
                 secret,
             })
             .await;
@@ -818,12 +830,13 @@ impl GuestAccess {
         {
             return Err(proto_err(ErrorCode::Revoked, "Guest job access was revoked.").into());
         }
-        {
+        let poll_rev = {
             let st = self.scoped.lock_state();
             if st.workspace.session(job.vault_id).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
             }
-        }
+            st.workspace.credential_revision(job.vault_id, job.entry_id)
+        };
 
         // Always execute live poll.request with job_query bound to the captured remote_job_id.
         let poll_usage = job
@@ -833,10 +846,17 @@ impl GuestAccess {
         let poll_desc_val = serde_json::to_value(&poll_usage)
             .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid guest poll descriptor."))?;
 
+        let allow_username = grant
+            .scope
+            .iter()
+            .any(|s| s.vault == job.vault_id && s.entry == Some(job.entry_id) && s.username);
         let secret = self
             .scoped
             .load_secret_material(job.vault_id, job.entry_id, false, secrets_out)
             .await?;
+        if !allow_username && !secret.username.is_empty() {
+            secrets_out.push(Zeroizing::new(secret.username.clone()));
+        }
         let resp = self
             .scoped
             .transport_backend()
@@ -847,6 +867,10 @@ impl GuestAccess {
                 descriptor: poll_desc_val,
                 upload: None,
                 session_cache_key: Some(uuid_str(grant.id)),
+                vault_id: Some(uuid_str(job.vault_id)),
+                entry_id: Some(uuid_str(job.entry_id)),
+                use_revision: poll_rev,
+                allow_username,
                 secret,
             })
             .await;

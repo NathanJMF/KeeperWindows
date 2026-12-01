@@ -162,6 +162,28 @@ pub fn build_connect_pipe_sddl(owner_sid: &str) -> Result<String> {
     Ok(format!("O:{owner}D:P(A;;GA;;;{owner})(A;;GA;;;SY)"))
 }
 
+/// Builds the protected broker Named Pipe SDDL when the OS-isolated `NT SERVICE\KeeperRunner`
+/// virtual service account connects alongside the desktop owner:
+/// `O:<OwnerSID>D:P(A;;GA;;;<OwnerSID>)(A;;GA;;;SY)(A;;GRGW;;;<RunnerSID>)`.
+pub fn build_broker_pipe_sddl_for_runner(owner_sid: &str, runner_sid: &str) -> Result<String> {
+    let owner = validate_windows_sid(owner_sid)?;
+    let runner = validate_windows_sid(runner_sid)?;
+    Ok(format!(
+        "O:{owner}D:P(A;;GA;;;{owner})(A;;GA;;;SY)(A;;GRGW;;;{runner})"
+    ))
+}
+
+/// Builds the protected connect Named Pipe SDDL owned by the OS-isolated `NT SERVICE\KeeperRunner`
+/// virtual service account and accessible to the desktop user's `keeper-connect.exe`:
+/// `O:<RunnerSID>D:P(A;;GA;;;<RunnerSID>)(A;;GA;;;SY)(A;;GRGW;;;<OwnerSID>)`.
+pub fn build_runner_connect_pipe_sddl(runner_sid: &str, owner_sid: &str) -> Result<String> {
+    let runner = validate_windows_sid(runner_sid)?;
+    let owner = validate_windows_sid(owner_sid)?;
+    Ok(format!(
+        "O:{runner}D:P(A;;GA;;;{runner})(A;;GA;;;SY)(A;;GRGW;;;{owner})"
+    ))
+}
+
 /// Builds `\\.\pipe\keeper-connect-<SID>` after strictly validating `owner_sid`.
 pub fn connect_pipe_path(owner_sid: &str) -> Result<String> {
     let owner = validate_windows_sid(owner_sid)?;
@@ -389,10 +411,10 @@ pub mod windows_pipe {
     use tokio::sync::Mutex;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE,
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE,
         ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-        WIN32_ERROR,
+        ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -1533,6 +1555,22 @@ pub mod windows_pipe {
 
             Ok(Box::new(WinNamedPipeStream::new_client(handle)))
         }
+    }
+
+    /// Probes whether a local Windows Named Pipe endpoint is currently hosted without consuming
+    /// a pipe instance.
+    pub fn named_pipe_exists(pipe_path: &str) -> bool {
+        if validate_pipe_path(pipe_path).is_err() {
+            return false;
+        }
+        let wide = to_wide_null(pipe_path);
+        if unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 50) }.as_bool() {
+            return true;
+        }
+        matches!(
+            unsafe { GetLastError() },
+            ERROR_SEM_TIMEOUT | ERROR_PIPE_BUSY
+        )
     }
 }
 

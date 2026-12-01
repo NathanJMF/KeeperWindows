@@ -39,7 +39,10 @@ fn default_endpoint_and_client() -> anyhow::Result<(String, Box<dyn LocalTranspo
         let sid = keeper_mcp::current_windows_user_sid()?;
         let endpoint = connect_pipe_path(&sid)?;
         let client = WindowsNamedPipeClient {
-            expected_server_sids: vec![sid, "S-1-5-18".to_owned()],
+            expected_server_sids: vec![
+                sid,
+                keeper_win_sandbox::paths::KEEPER_RUNNER_SERVICE_SID.to_owned(),
+            ],
         };
         Ok((endpoint, Box::new(client)))
     }

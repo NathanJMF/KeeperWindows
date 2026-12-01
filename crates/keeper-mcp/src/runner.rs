@@ -2237,8 +2237,8 @@ fn load_or_create_token(profile_dir: &Path, create: bool) -> Result<String, Toke
 fn write_new_token_file(profile_dir: &Path, token_path: &Path) -> std::io::Result<()> {
     let tmp_name = format!(".token-{}", Uuid::new_v4().simple());
     let tmp_path = profile_dir.join(tmp_name);
-    let secret = generate_hex_token_64();
-    let payload = format!("{secret}\n");
+    let secret = zeroize::Zeroizing::new(generate_hex_token_64());
+    let payload = zeroize::Zeroizing::new(format!("{}\n", secret.as_str()));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -2331,7 +2331,7 @@ fn read_validated_token_file(token_path: &Path) -> std::io::Result<String> {
         ));
     }
 
-    let mut buf = Vec::with_capacity(66);
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(66));
     file.take(66).read_to_end(&mut buf)?;
     if buf.len() != 65 || buf[64] != b'\n' {
         return Err(std::io::Error::new(

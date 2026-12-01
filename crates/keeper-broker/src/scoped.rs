@@ -2089,9 +2089,17 @@ impl ScopedBroker {
                     .as_ref()
                     .map(|p| vec![(origin.clone(), p.clone())])
                     .unwrap_or_default();
-                {
+                let allow_username = grant
+                    .scope
+                    .iter()
+                    .any(|s| s.vault == vault_id && s.entry == Some(entry_id) && s.username);
+                let bound_rev = {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
+                    state.workspace.credential_revision(vault_id, entry_id)
+                };
+                if !allow_username && !secret.username.is_empty() {
+                    secrets_out.push(Zeroizing::new(secret.username.clone()));
                 }
                 let resp = self
                     .inner
@@ -2103,6 +2111,10 @@ impl ScopedBroker {
                         descriptor: desc,
                         upload: None,
                         session_cache_key: None,
+                        vault_id: Some(uuid_str(vault_id)),
+                        entry_id: Some(uuid_str(entry_id)),
+                        use_revision: bound_rev,
+                        allow_username,
                         secret,
                     })
                     .await;
@@ -2268,45 +2280,46 @@ impl ScopedBroker {
                 }
             }
 
-            // Verify account entry scope, origin, released_entries, https_body permission, and
-            // credential_revision on the SAME scope row for account provisioning.
+            // For account provisioning, verify the target account entry exists in the unlocked
+            // vault session and is not in `released_entries`. Do NOT reject with `Ineligible` just
+            // because a newly generated account entry isn't yet in `grant.scope` — `account_permitted`
+            // gates auto-approval only so one-time owner-reviewed provisioning works (matching Linux
+            // `scoped_broker.py:333-339, 400-429`).
+            let mut account_permitted = false;
             if let Some(ref prov) = parsed_provision {
                 let acct_id = prov.account;
                 let origin = usage_origin.as_deref().unwrap_or("");
-                if grant.released_entries.contains(&(vault_id, acct_id)) {
+                let acct_exists = state
+                    .workspace
+                    .session(vault_id)
+                    .is_some_and(|sess| sess.entries.iter().any(|e| e.id == acct_id));
+                if !acct_exists || grant.released_entries.contains(&(vault_id, acct_id)) {
                     return Err(proto_err(
                         ErrorCode::Ineligible,
-                        "Account entry has been released from this grant.",
-                    )
-                    .into());
-                }
-                let acct_row_matches = |s: &Scope| -> bool {
-                    s.vault == vault_id
-                        && s.entry == Some(acct_id)
-                        && s.uses.contains(&CredentialUse::HttpsBody)
-                        && s.origins.iter().any(|o| o == origin)
-                };
-                if !grant.scope.iter().any(acct_row_matches) {
-                    return Err(proto_err(
-                        ErrorCode::Ineligible,
-                        "Grant does not permit https_body for the target account entry at this origin.",
+                        "The target account entry is unavailable or released.",
                     )
                     .into());
                 }
                 let acct_rev = state.workspace.credential_revision(vault_id, acct_id);
-                if let Some(ref rev) = acct_rev {
-                    let acct_rev_matches = |g: &Grant| -> bool {
-                        g.scope.iter().any(|s| {
-                            acct_row_matches(s) && s.use_revision.as_deref() == Some(rev.as_str())
-                        })
-                    };
-                    if !acct_rev_matches(&grant) {
+                let acct_row_matches_rev = |g: &Grant| -> bool {
+                    g.scope.iter().any(|s| {
+                        s.vault == vault_id
+                            && s.entry == Some(acct_id)
+                            && s.uses.contains(&CredentialUse::HttpsBody)
+                            && s.origins.iter().any(|o| o == origin)
+                            && acct_rev
+                                .as_deref()
+                                .is_some_and(|rev| s.use_revision.as_deref() == Some(rev))
+                    })
+                };
+                if !acct_row_matches_rev(&grant) {
+                    if let Some(ref rev) = acct_rev {
                         let BrokerState {
                             workspace,
                             grants,
                             activity,
                         } = &mut *state;
-                        let refreshed = grants.refresh_rotated_credential(
+                        if let Some(updated) = grants.refresh_rotated_credential(
                             workspace,
                             activity,
                             grant.id,
@@ -2314,26 +2327,20 @@ impl ScopedBroker {
                             acct_id,
                             rev,
                             now_unix_secs(),
-                        )?;
-                        match refreshed {
-                            Some(updated) if acct_rev_matches(&updated) => {
-                                grant = updated;
-                            }
-                            _ => {
-                                return Err(proto_err(
-                                    ErrorCode::CredentialChanged,
-                                    "Account entry credentials changed since approval.",
-                                )
-                                .into());
-                            }
+                        )? {
+                            grant = updated;
                         }
                     }
                 }
+                let expanded_for_acct = state
+                    .workspace
+                    .token_auto_approval_enabled("auto_approve_expanded_scoped_actions");
+                account_permitted = expanded_for_acct || acct_row_matches_rev(&grant);
             }
 
             // For non-provision https_results writes without standing `https` write permission on
-            // the same matching scope row (or expanded scoped auto-approval), require
-            // `approve_write_once: true` so read-only result tokens cannot write silently.
+            // the same matching scope row, require `approve_write_once: true` even when
+            // `auto_approve_expanded_scoped_actions` is enabled (matching Linux `scoped_broker.py:384`).
             let has_standing_https_write = grant.scope.iter().any(|s| {
                 row_matches_use_and_origin(s)
                     && s.uses.contains(&CredentialUse::Https)
@@ -2347,7 +2354,6 @@ impl ScopedBroker {
             if is_write_results
                 && parsed_provision.is_none()
                 && !has_standing_https_write
-                && !expanded_scoped
                 && !approve_write_once
             {
                 return Err(proto_err(
@@ -2434,7 +2440,9 @@ impl ScopedBroker {
             };
             let cert_auto_ok = prompt_cert.is_none();
             let auto_approved_write = if parsed_provision.is_some() {
-                cert_auto_ok
+                (has_standing_https_write || expanded_scoped)
+                    && account_permitted
+                    && cert_auto_ok
                     && !base_review
                     && state
                         .workspace
@@ -2632,6 +2640,11 @@ impl ScopedBroker {
             .await?;
         self.check_params_against_secrets(raw_req, secrets_out)?;
 
+        let allow_username = grant
+            .scope
+            .iter()
+            .any(|s| s.vault == vault_id && s.entry == Some(entry_id) && s.username);
+
         if let Some(prov) = parsed_provision {
             let rec_str = claimed_receipt.expect("checked above");
             return self
@@ -2645,6 +2658,7 @@ impl ScopedBroker {
                     raw_req,
                     provision_val.expect("checked above"),
                     prov,
+                    allow_username,
                     secret,
                     event_id,
                     &tok_str,
@@ -2819,6 +2833,9 @@ impl ScopedBroker {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
                 }
+                if !allow_username && !secret.username.is_empty() {
+                    secrets_out.push(Zeroizing::new(secret.username.clone()));
+                }
                 let resp = self
                     .inner
                     .transport
@@ -2829,6 +2846,10 @@ impl ScopedBroker {
                         descriptor: raw_usage.clone(),
                         upload: upload_bytes,
                         session_cache_key: Some(tok_str.clone()),
+                        vault_id: Some(vid_str.clone()),
+                        entry_id: Some(eid_str.clone()),
+                        use_revision: current_revision.clone(),
+                        allow_username,
                         secret,
                     })
                     .await;
@@ -2906,6 +2927,7 @@ impl ScopedBroker {
         raw_req: &Value,
         provision_val: &Value,
         parsed: ProvisionAccountPayload,
+        allow_username: bool,
         secret: SecretMaterial,
         event_id: i64,
         tok_str: &str,
@@ -2919,6 +2941,9 @@ impl ScopedBroker {
             .load_secret_material(vault_id, acct_entry_id, false, secrets_out)
             .await?;
         self.check_params_against_secrets(raw_req, secrets_out)?;
+        if !allow_username && !secret.username.is_empty() {
+            secrets_out.push(Zeroizing::new(secret.username.clone()));
+        }
 
         {
             let state = self.inner.state.lock();
@@ -2937,6 +2962,7 @@ impl ScopedBroker {
                 pinned_certificates,
                 descriptor: raw_usage.clone(),
                 provision: provision_val.clone(),
+                allow_username,
                 secret,
                 account_secret: Some(account_secret),
             })
@@ -3180,6 +3206,7 @@ impl ScopedBroker {
         configure(&mut ticket);
 
         let is_workflow_enrollment = ticket.workflow_enrollment;
+        let allow_paused = ticket.resume_access;
         let live = Arc::clone(&ctx.live);
         let inner = Arc::clone(&self.inner);
         let grant_id = grant.id;
@@ -3193,7 +3220,7 @@ impl ScopedBroker {
                     return false;
                 }
                 let state = inner.state.lock();
-                if state.workspace.paused {
+                if state.workspace.paused && !allow_paused {
                     return false;
                 }
                 if is_workflow_enrollment {

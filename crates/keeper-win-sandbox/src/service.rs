@@ -184,9 +184,16 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
                 accepted = self.transport.accept() => {
                     match accepted {
                         Ok(conn) => {
-                            if let Err(err) = self.handle_connection(conn).await {
-                                tracing::warn!(error = %err, "WFP helper request rejected");
-                            }
+                            let owner_sid = self.owner_sid.clone();
+                            let backend = Arc::clone(&self.backend);
+                            let conn_shutdown = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) =
+                                    handle_wfp_connection(&owner_sid, &backend, conn, Some(conn_shutdown)).await
+                                {
+                                    tracing::warn!(error = %err, "WFP helper request rejected");
+                                }
+                            });
                         }
                         Err(SandboxError::UnauthorizedClient { pid, sid }) => {
                             tracing::warn!(pid, %sid, "rejected unauthorized WFP pipe client");
@@ -202,72 +209,107 @@ impl<T: LocalTransportServer, B: WfpBackend + 'static> WfpPipeServer<T, B> {
         Ok(())
     }
 
-    async fn handle_connection(&self, mut conn: LocalConnection) -> Result<()> {
-        // Defense-in-depth: re-verify OS-authenticated peer SID equals `OwnerSID`.
-        if !is_sid_allowed(&conn.peer.sid, std::slice::from_ref(&self.owner_sid))? {
-            return Err(SandboxError::UnauthorizedClient {
-                pid: conn.peer.pid,
-                sid: conn.peer.sid,
-            });
-        }
+    async fn handle_connection(&self, conn: LocalConnection) -> Result<()> {
+        handle_wfp_connection(&self.owner_sid, &self.backend, conn, None).await
+    }
+}
 
-        let req = match read_wfp_request_line(&mut conn).await {
-            Ok(req) => req,
-            Err(err) => {
-                let _ =
-                    write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
-                return Err(err);
-            }
-        };
+async fn handle_wfp_connection<B: WfpBackend + 'static>(
+    owner_sid: &str,
+    backend: &Arc<B>,
+    mut conn: LocalConnection,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) -> Result<()> {
+    // Defense-in-depth: re-verify OS-authenticated peer SID equals `OwnerSID`.
+    if !is_sid_allowed(&conn.peer.sid, &[owner_sid.to_owned()])? {
+        return Err(SandboxError::UnauthorizedClient {
+            pid: conn.peer.pid,
+            sid: conn.peer.sid,
+        });
+    }
 
-        if let Err(err) = req.validate(&conn.peer, &self.owner_sid) {
+    let req = match read_wfp_request_line(&mut conn).await {
+        Ok(req) => req,
+        Err(err) => {
             let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
             return Err(err);
         }
+    };
 
-        if let Some(lease_id) = req.revoke_lease_id.as_deref() {
-            let resp = match self.backend.revoke_lease(lease_id) {
-                Ok(()) => WfpHelperResponse::success(lease_id.to_owned(), Vec::new(), 0),
-                Err(err) => WfpHelperResponse::failure(err.to_string()),
-            };
-            write_response(&mut conn, &resp).await?;
-            return Ok(());
+    if let Err(err) = req.validate(&conn.peer, owner_sid) {
+        let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
+        return Err(err);
+    }
+
+    if let Some(lease_id) = req.revoke_lease_id.as_deref() {
+        let resp = match backend.revoke_lease(lease_id) {
+            Ok(()) => WfpHelperResponse::success(lease_id.to_owned(), Vec::new(), 0),
+            Err(err) => WfpHelperResponse::failure(err.to_string()),
+        };
+        write_response(&mut conn, &resp).await?;
+        return Ok(());
+    }
+
+    let plan = match WfpFilterPlan::new(&req.app_container_sid, req.relay_port, req.lifetime_sec) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
+            return Err(err);
         }
+    };
 
-        let plan =
-            match WfpFilterPlan::new(&req.app_container_sid, req.relay_port, req.lifetime_sec) {
-                Ok(plan) => plan,
-                Err(err) => {
-                    let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string()))
-                        .await;
-                    return Err(err);
+    match backend.install_filters(&plan) {
+        Ok(lease) => {
+            let lease_id = lease.lease_id.clone();
+            let ttl = Duration::from_secs(lease.lifetime_sec as u64);
+            let resp =
+                WfpHelperResponse::success(lease.lease_id, lease.filter_ids, lease.lifetime_sec);
+
+            if req.keepalive {
+                // Write response WITHOUT closing the pipe; hold the pipe open until the broker
+                // disconnects (normal completion or broker crash), TTL expires, or service stops.
+                let wire = resp.to_wire_line()?;
+                conn.write_all(&wire).await?;
+                conn.flush().await?;
+
+                let mut probe = [0u8; 16];
+                let wait_eof = async {
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut conn, &mut probe).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => continue,
+                        }
+                    }
+                };
+                if let Some(ref mut rx) = shutdown_rx {
+                    tokio::select! {
+                        _ = wait_eof => {}
+                        _ = tokio::time::sleep(ttl) => {}
+                        _ = rx.changed() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = wait_eof => {}
+                        _ = tokio::time::sleep(ttl) => {}
+                    }
                 }
-            };
-
-        match self.backend.install_filters(&plan) {
-            Ok(lease) => {
-                // Schedule automatic lease revocation after bounded `<= 30s` lifetime.
-                let backend_bg = Arc::clone(&self.backend);
-                let lease_id_bg = lease.lease_id.clone();
-                let ttl = Duration::from_secs(lease.lifetime_sec as u64);
+                let _ = backend.revoke_lease(&lease_id);
+                let _ = conn.shutdown().await;
+                Ok(())
+            } else {
+                // Schedule automatic lease revocation after bounded lifetime.
+                let backend_bg = Arc::clone(backend);
                 tokio::spawn(async move {
                     tokio::time::sleep(ttl).await;
-                    let _ = backend_bg.revoke_lease(&lease_id_bg);
+                    let _ = backend_bg.revoke_lease(&lease_id);
                 });
-
-                let resp = WfpHelperResponse::success(
-                    lease.lease_id,
-                    lease.filter_ids,
-                    lease.lifetime_sec,
-                );
                 write_response(&mut conn, &resp).await?;
                 Ok(())
             }
-            Err(err) => {
-                let _ =
-                    write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
-                Err(err)
-            }
+        }
+        Err(err) => {
+            let _ = write_response(&mut conn, &WfpHelperResponse::failure(err.to_string())).await;
+            Err(err)
         }
     }
 }
@@ -482,6 +524,100 @@ pub mod windows_scm {
             SERVICE_TABLE_ENTRYW::default(),
         ];
 
+        unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+            .map_err(|e| SandboxError::Service(format!("StartServiceCtrlDispatcherW failed: {e}")))
+    }
+
+    type GenericServiceFn = Box<dyn FnOnce(tokio::sync::watch::Receiver<bool>) -> u32 + Send>;
+
+    struct GenericScmContext {
+        service_name: String,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        status_handle: parking_lot::Mutex<Option<usize>>,
+        runner: parking_lot::Mutex<Option<GenericServiceFn>>,
+    }
+
+    static ACTIVE_GENERIC_SCM: OnceLock<Arc<GenericScmContext>> = OnceLock::new();
+
+    unsafe extern "system" fn generic_service_ctrl_handler(
+        dwcontrol: u32,
+        _dweventtype: u32,
+        _lpeventdata: *mut c_void,
+        lpcontext: *mut c_void,
+    ) -> u32 {
+        if lpcontext.is_null() {
+            return NO_ERROR.0;
+        }
+        let ctx = &*(lpcontext as *const GenericScmContext);
+        if matches!(dwcontrol, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
+            let _ = ctx.shutdown_tx.send(true);
+            if let Some(raw_handle) = *ctx.status_handle.lock() {
+                report_status(
+                    SERVICE_STATUS_HANDLE(raw_handle as *mut c_void),
+                    SERVICE_STOP_PENDING,
+                    0,
+                    3_000,
+                );
+            }
+        }
+        NO_ERROR.0
+    }
+
+    unsafe extern "system" fn generic_service_main(
+        _dwnumservicesargs: u32,
+        _lpserviceargvectors: *mut PWSTR,
+    ) {
+        let Some(ctx) = ACTIVE_GENERIC_SCM.get().cloned() else {
+            return;
+        };
+        let name_w = to_wide_null(&ctx.service_name);
+        let Ok(status_handle) = RegisterServiceCtrlHandlerExW(
+            PCWSTR(name_w.as_ptr()),
+            Some(generic_service_ctrl_handler),
+            Some(Arc::as_ptr(&ctx).cast()),
+        ) else {
+            return;
+        };
+        *ctx.status_handle.lock() = Some(status_handle.0 as usize);
+        report_status(status_handle, SERVICE_START_PENDING, 0, 3_000);
+        report_status(status_handle, SERVICE_RUNNING, 0, 0);
+
+        let rx = ctx.shutdown_tx.subscribe();
+        let exit_code = match ctx.runner.lock().take() {
+            Some(f) => f(rx),
+            None => 1,
+        };
+        report_status(status_handle, SERVICE_STOPPED, exit_code, 0);
+    }
+
+    /// Runs an arbitrary blocking/Tokio service callback under Windows Service Control Manager
+    /// (used by `keeper-runner.exe --service KeeperRunner` under `NT SERVICE\KeeperRunner`).
+    pub fn run_windows_service_callback<F>(service_name: String, run_fn: F) -> Result<()>
+    where
+        F: FnOnce(tokio::sync::watch::Receiver<bool>) -> u32 + Send + 'static,
+    {
+        if service_name.trim().is_empty() || service_name.contains('\0') {
+            return Err(SandboxError::Service("invalid Windows service name".into()));
+        }
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let ctx = Arc::new(GenericScmContext {
+            service_name: service_name.clone(),
+            shutdown_tx,
+            status_handle: parking_lot::Mutex::new(None),
+            runner: parking_lot::Mutex::new(Some(Box::new(run_fn))),
+        });
+        ACTIVE_GENERIC_SCM.set(ctx).map_err(|_| {
+            SandboxError::Service("generic SCM dispatcher already initialized".into())
+        })?;
+
+        let mut name_w = to_wide_null(&service_name);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: PWSTR(name_w.as_mut_ptr()),
+                lpServiceProc: Some(generic_service_main),
+            },
+            SERVICE_TABLE_ENTRYW::default(),
+        ];
         unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
             .map_err(|e| SandboxError::Service(format!("StartServiceCtrlDispatcherW failed: {e}")))
     }

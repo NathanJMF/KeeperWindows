@@ -87,7 +87,7 @@ Every object inside `request.items` MUST specify **at most one** resource select
 
 ### Incremental scope update (`mode: "add"`)
 
-To expand an active token's scope without dropping unchanged grants or invalidating active `revocation_generation`-tracked permits (such as SSH reuse windows, workflows, and consoles), keep the same `profile`, supply a fresh `change_id` UUID, set `"mode": "add"`, and list only the new or expanded items (`identity` and `project` are optional on updates). Omit `mode` or use `"mode": "replace"` only when replacing the entire scope list. Resubmit the same `change_id` and payload to check a pending change.
+To expand an active token's scope without dropping unchanged grants or invalidating active `revocation_generation`-tracked permits (such as SSH reuse windows and consoles), keep the same `profile`, supply a fresh `change_id` UUID, set `"mode": "add"`, and list only the new or expanded items (`identity` and `project` are optional on updates). Omit `mode` or use `"mode": "replace"` only when replacing the entire scope list. Resubmit the same `change_id` and payload to check a pending change.
 
 ```json
 {
@@ -404,11 +404,14 @@ Each event is one of `{"key": "..."}` (named keys like `Enter`, `Tab`, `Escape`,
 
 Use `guest_run` for a guest command API with a separate job status endpoint (such as Proxmox QEMU Guest Agent `agent/exec` and `agent/exec-status`). Request `https` and `https_results` (plus `https_body` for private `login`) on the exact origin up front, and pass a fresh `receipt` UUID per command.
 
-### `guest_run` payload (`command` + `workflow`)
+### `guest_run` MCP arguments
 
 ```json
 {
-  "command": "uname -a",
+  "vault": "11111111-1111-4111-8111-111111111111",
+  "entry": "22222222-2222-4222-8222-222222222222",
+  "receipt": "77777777-7777-4777-8777-777777777777",
+  "guest_command": "uname -a",
   "workflow": {
     "origin": "https://guest.example.invalid/",
     "certificate_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

@@ -7,6 +7,8 @@ import type {
   AgentStatusDto,
   ClientIntegrationInstallResult,
   ClipboardCopyReceipt,
+  CreateEntryInput,
+  CreateGroupInput,
   EntryDetail,
   EntryRow,
   GrantRow,
@@ -16,6 +18,9 @@ import type {
   ReviewDecisionInput,
   ReviewDecisionOutcome,
   SettingsUpdateDto,
+  UpdateApplyOutcome,
+  UpdateCheckOutcome,
+  UpdateEntryInput,
   VaultSummary,
 } from "../types";
 import type { BrowserMockBackend } from "./mockBackend";
@@ -121,6 +126,48 @@ export const workspaceApi = {
     callBackend(
       () => invoke("remove_vault", { vaultId }),
       (mock) => mock.removeVault(vaultId),
+    ),
+  createEntry: (input: CreateEntryInput): Promise<EntryDetail> =>
+    callBackend(
+      () => invoke("create_entry", { input }),
+      (mock) => mock.createEntry(input),
+    ),
+  updateEntry: (input: UpdateEntryInput): Promise<EntryDetail> =>
+    callBackend(
+      () => invoke("update_entry", { input }),
+      (mock) => mock.updateEntry(input),
+    ),
+  deleteEntry: (vaultId: string, entryId: string): Promise<void> =>
+    callBackend(
+      () => invoke("delete_entry", { vaultId, entryId }),
+      (mock) => mock.deleteEntry(vaultId, entryId),
+    ),
+  createGroup: (input: CreateGroupInput): Promise<GroupNode> =>
+    callBackend(
+      () => invoke("create_group", { input }),
+      (mock) => mock.createGroup(input),
+    ),
+  deleteGroup: (vaultId: string, groupId: string): Promise<void> =>
+    callBackend(
+      () => invoke("delete_group", { vaultId, groupId }),
+      (mock) => mock.deleteGroup(vaultId, groupId),
+    ),
+  checkForUpdates: (): Promise<UpdateCheckOutcome> =>
+    callBackend(
+      () => invoke("check_for_updates"),
+      (mock) => mock.checkForUpdates(),
+    ),
+  applyUpdate: (
+    downloadUrl: string,
+    expectedSha256?: string | null,
+  ): Promise<UpdateApplyOutcome> =>
+    callBackend(
+      () =>
+        invoke("apply_update", {
+          downloadUrl,
+          expectedSha256: expectedSha256 ?? null,
+        }),
+      (mock) => mock.applyUpdate(downloadUrl, expectedSha256 ?? null),
     ),
   pickFile: (
     title?: string,

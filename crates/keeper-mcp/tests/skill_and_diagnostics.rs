@@ -547,8 +547,16 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                     }
                 })
             }
-            // 15. guest_run payload (command + workflow)
+            // 15. guest_run MCP arguments (vault + entry + receipt + guest_command + workflow)
             15 => {
+                assert!(
+                    val.get("guest_command").and_then(Value::as_str).is_some(),
+                    "SKILL.md block #{block_num} (line {line}) must use MCP argument 'guest_command'"
+                );
+                assert!(
+                    val.get("command").is_none(),
+                    "SKILL.md block #{block_num} (line {line}) must not use legacy CLI key 'command'"
+                );
                 let wf: GuestWorkflowDescriptor =
                     serde_json::from_value(val["workflow"].clone()).unwrap_or_else(|e| {
                         panic!("SKILL.md block #{block_num} (line {line}) failed GuestWorkflowDescriptor parse: {e}")
@@ -556,19 +564,13 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                 let norm = wf.validate().unwrap_or_else(|e| {
                     panic!("SKILL.md block #{block_num} (line {line}) failed GuestWorkflowDescriptor::validate: {e}")
                 });
-                let cmd = val["command"].as_str().unwrap();
+                let cmd = val["guest_command"].as_str().unwrap();
                 norm.validate_command(cmd).unwrap_or_else(|e| {
                     panic!("SKILL.md block #{block_num} (line {line}) failed GuestWorkflowDescriptor::validate_command: {e}")
                 });
                 json!({
                     "name": "guest_run",
-                    "arguments": {
-                        "vault": uuid_v4(1),
-                        "entry": uuid_v4(2),
-                        "receipt": uuid_v4(70),
-                        "workflow": val["workflow"],
-                        "guest_command": cmd
-                    }
+                    "arguments": val
                 })
             }
             // 16. guest_status MCP arguments

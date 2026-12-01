@@ -2652,7 +2652,7 @@ async fn linux_parity_security_hardening_and_auto_approval_regression() {
                 "entry": h.entry_id.to_string(),
                 "metadata": true,
                 "notes": true,
-                "uses": ["https_results", "ssh_exec", "ssh_sftp"],
+                "uses": ["https", "https_results", "ssh_exec", "ssh_sftp"],
                 "origins": ["https://api.example.com", "ssh://ssh.example.com:22"]
             },
             {
@@ -3764,6 +3764,781 @@ async fn council_r2_hardening_regressions() {
     assert_eq!(
         status_after_revoke["error"], "revoked",
         "guest job should be revoked after release_entries: {status_after_revoke}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_security_parity_auto_approval_revisions_limits_paused_enrollment_and_pins() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseHttps, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::ReadResults, false)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::Workflow, true)
+            .unwrap();
+    }
+
+    // 1. Read-only `https_results` token (NO standing `https` write) MUST NOT auto-approve workflow
+    //    even with `ScopedAutoApprovalKey::Workflow = true`!
+    let tok_ro = sha256_hex(b"tok-wf-readonly-1");
+    h.enroll_and_approve(
+        &tok_ro,
+        "wf-ro",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "uses": ["https_results"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+
+    let decliner = h.spawn_auto_approver(false);
+    let ro_denied = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_ro,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "w1",
+                        "kind": "write",
+                        "request": { "path": "/a", "auth": "bearer", "method": "POST" },
+                        "result": { "path": "", "columns": ["id"] }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    decliner.await.unwrap();
+    assert_eq!(
+        ro_denied["error"], "declined",
+        "read-only token must prompt for owner approval: {ro_denied}"
+    );
+
+    // 2. Standing `https` token WITH a `guest` or `console` step MUST NOT auto-approve unless
+    //    BOTH `GuestFirstUse` AND `GuestRun` / `ConsoleOpen` are enabled!
+    let tok_rw = sha256_hex(b"tok-wf-readwrite-1");
+    let tok_rw_id = h
+        .enroll_and_approve(
+            &tok_rw,
+            "wf-rw",
+            json!([{
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "uses": ["https", "https_results"],
+                "origins": ["https://api.example.com"]
+            }]),
+        )
+        .await;
+
+    let guest_step_manifest = |id: Uuid| {
+        json!({
+            "id": id.to_string(),
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "origin": "https://api.example.com",
+            "steps": [{
+                "name": "run_cmd",
+                "kind": "guest",
+                "command": "uname -a",
+                "request": {
+                    "body_type": "json",
+                    "command_field": "command",
+                    "job_query": "job",
+                    "submit": {
+                        "request": { "path": "/exec", "auth": "bearer", "method": "POST" },
+                        "job_path": "/id"
+                    },
+                    "poll": {
+                        "request": { "path": "/status", "auth": "bearer", "method": "GET" },
+                        "result": { "path": "", "columns": ["done"] }
+                    }
+                }
+            }]
+        })
+    };
+
+    // Without GuestFirstUse + GuestRun -> prompts (decliner sees ticket).
+    let decliner_g = h.spawn_auto_approver(false);
+    let g_denied = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": guest_step_manifest(Uuid::new_v4())
+            }),
+            h.ctx(),
+        )
+        .await;
+    decliner_g.await.unwrap();
+    assert_eq!(
+        g_denied["error"], "declined",
+        "guest workflow step must prompt without GuestFirstUse + GuestRun: {g_denied}"
+    );
+
+    // Enable GuestFirstUse + GuestRun -> auto-approves without prompting!
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::GuestFirstUse, true)
+            .unwrap();
+        st.workspace
+            .set_guest_auto_approval(keeper_policy::GuestAutoApprovalKey::GuestRun, true)
+            .unwrap();
+    }
+    let g_auto_id = Uuid::new_v4();
+    let g_auto = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": guest_step_manifest(g_auto_id)
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        g_auto["id"],
+        g_auto_id.to_string(),
+        "guest workflow must auto-approve with GuestFirstUse + GuestRun: {g_auto}"
+    );
+
+    // 3. `execute_write_step` forwards existing `result_certificates` pins from `grant.scope`
+    //    even when `manifest.certificate_sha256` is omitted!
+    let existing_pin = "a".repeat(64);
+    {
+        let mut st = h.service.scoped().lock_state();
+        let rev = st
+            .workspace
+            .credential_revision(h.vault_id, h.entry_id)
+            .unwrap();
+        let grant_gen = st.grants.get(tok_rw_id).unwrap().generation;
+        st.grants
+            .trust_result_certificate(
+                tok_rw_id,
+                grant_gen,
+                h.vault_id,
+                h.entry_id,
+                &rev,
+                "https://api.example.com:443/",
+                &existing_pin,
+                &[None],
+                keeper_policy::now_unix_secs(),
+            )
+            .unwrap();
+    }
+    let pin_wf_id = Uuid::new_v4();
+    let pin_wf = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": {
+                    "id": pin_wf_id.to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "write_pinned",
+                        "kind": "write",
+                        "request": { "path": "/pinned", "auth": "bearer", "method": "POST" },
+                        "result": { "path": "", "columns": ["id"] }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(pin_wf["id"], pin_wf_id.to_string(), "pin_wf: {pin_wf}");
+    let pin_run = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_run",
+                "token": tok_rw,
+                "workflow": pin_wf_id.to_string(),
+                "step": "write_pinned"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(pin_run["outcome"], "succeeded", "pin_run: {pin_run}");
+    let last_wf_req = h.transport.https_results.lock().last().unwrap().clone();
+    assert!(
+        last_wf_req
+            .pinned_certificates
+            .iter()
+            .any(|(o, p)| o == "https://api.example.com:443/" && p == &existing_pin),
+        "execute_write_step must forward grant.scope result_certificates pin: {:?}",
+        last_wf_req.pinned_certificates
+    );
+    assert!(!last_wf_req.allow_username);
+    assert_eq!(
+        last_wf_req.vault_id.as_deref(),
+        Some(h.vault_id.to_string().as_str())
+    );
+    assert_eq!(
+        last_wf_req.entry_id.as_deref(),
+        Some(h.entry_id.to_string().as_str())
+    );
+    assert!(last_wf_req.use_revision.is_some());
+
+    // 4. MAX_WORKFLOWS = 16 limit enforcement (we already have 2 active workflows above; fill 14 more).
+    for _ in 0..14 {
+        let id = Uuid::new_v4();
+        let res = h
+            .service
+            .dispatch(
+                json!({
+                    "version": 1,
+                    "operation": "workflow_request",
+                    "token": tok_rw,
+                    "request": {
+                        "id": id.to_string(),
+                        "vault": h.vault_id.to_string(),
+                        "entry": h.entry_id.to_string(),
+                        "origin": "https://api.example.com",
+                        "steps": [{
+                            "name": "s",
+                            "kind": "write",
+                            "request": { "path": "/s", "auth": "bearer", "method": "POST" },
+                            "result": { "path": "", "columns": ["id"] }
+                        }]
+                    }
+                }),
+                h.ctx(),
+            )
+            .await;
+        assert_eq!(res["id"], id.to_string(), "fill workflow failed: {res}");
+    }
+    let busy_res = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "overflow",
+                        "kind": "write",
+                        "request": { "path": "/s", "auth": "bearer", "method": "POST" },
+                        "result": { "path": "", "columns": ["id"] }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        busy_res["error"], "busy",
+        "17th workflow must fail with busy: {busy_res}"
+    );
+
+    // Expire active workflows so subsequent tests start fresh.
+    h.service
+        .workflow()
+        .advance_clock(Duration::from_secs(7200));
+
+    // 5. Credential rotation invalidates active workflows (`workflow_status` & `workflow_run` ->
+    //    `workflow_unavailable`) and rejects new `workflow_request` with `credential_changed`!
+    let rot_wf_id = Uuid::new_v4();
+    let rot_wf = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": {
+                    "id": rot_wf_id.to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "post_rot",
+                        "kind": "write",
+                        "request": { "path": "/rot", "auth": "bearer", "method": "POST" },
+                        "result": { "path": "", "columns": ["id"] }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(rot_wf["id"], rot_wf_id.to_string());
+
+    // Rotate entry password in vault and invalidate credential_revision on workspace registry.
+    h.vault_provider
+        .with_vault_mut(h.vault_id, |v| {
+            let spec = keeper_vault::VaultEditSpec::UpdateEntry {
+                entry_id: h.entry_id,
+                title: None,
+                username: None,
+                url: None,
+                notes: None,
+                password: Some(Zeroizing::new("RotatedPass!999".to_owned()).into()),
+                generate_password: false,
+            };
+            let _ = v.apply_edit_in_memory(&spec, false)?;
+            Ok(())
+        })
+        .unwrap();
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .registry
+            .invalidate_entry_credentials(
+                h.vault_id, h.entry_id, "svc-user", "svc-user", true, false,
+            )
+            .unwrap();
+    }
+
+    let st_after_rot = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_status",
+                "token": tok_rw,
+                "workflow": rot_wf_id.to_string()
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        st_after_rot["error"], "workflow_unavailable",
+        "workflow_status after rotation: {st_after_rot}"
+    );
+    let run_after_rot = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_run",
+                "token": tok_rw,
+                "workflow": rot_wf_id.to_string(),
+                "step": "post_rot"
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        run_after_rot["error"], "workflow_unavailable",
+        "workflow_run after rotation: {run_after_rot}"
+    );
+    let req_after_rot = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": tok_rw,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "vault": h.vault_id.to_string(),
+                    "entry": h.entry_id.to_string(),
+                    "origin": "https://api.example.com",
+                    "steps": [{
+                        "name": "post_rot",
+                        "kind": "write",
+                        "request": { "path": "/rot", "auth": "bearer", "method": "POST" },
+                        "result": { "path": "", "columns": ["id"] }
+                    }]
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        req_after_rot["error"], "credential_changed",
+        "workflow_request after rotation must fail with credential_changed: {req_after_rot}"
+    );
+
+    // 6. Paused workflow-only enrollment queues owner approval with `resume_access: true` instead of
+    //    failing `Paused`; declining keeps paused, approving issues token AND resumes access!
+    h.service.scoped().set_paused(true, false).unwrap();
+    let paused_wf_tok = sha256_hex(b"tok-wf-paused-enroll-1");
+    let paused_wf_id = Uuid::new_v4();
+    let paused_manifest = json!({
+        "id": paused_wf_id.to_string(),
+        "vault": h.vault_id.to_string(),
+        "entry": h.entry_id.to_string(),
+        "origin": "https://api.example.com",
+        "steps": [{
+            "name": "s1",
+            "kind": "write",
+            "request": { "path": "/resume", "auth": "bearer", "method": "POST" },
+            "result": { "path": "", "columns": ["id"] }
+        }]
+    });
+
+    // Decline first -> stays paused.
+    let queue_decline = Arc::clone(&h.approvals);
+    let inspect_decline = tokio::spawn(async move {
+        for _ in 0..200 {
+            let pending = queue_decline.pending();
+            if !pending.is_empty() {
+                assert!(pending[0].workflow_enrollment);
+                assert!(pending[0].resume_access);
+                queue_decline.resolve(pending[0].id, false);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected paused workflow enrollment approval ticket");
+    });
+    let declined_paused = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": paused_wf_tok,
+                "enrollment": { "identity": "Paused WF", "project": "Test" },
+                "request": paused_manifest
+            }),
+            h.ctx(),
+        )
+        .await;
+    inspect_decline.await.unwrap();
+    assert_eq!(declined_paused["error"], "declined");
+    assert!(
+        h.service.scoped().lock_state().workspace.paused,
+        "declining paused workflow enrollment must leave workspace paused"
+    );
+
+    // Approve -> issues workflow token AND unpauses workspace!
+    let queue_approve = Arc::clone(&h.approvals);
+    let inspect_approve = tokio::spawn(async move {
+        for _ in 0..200 {
+            let pending = queue_approve.pending();
+            if !pending.is_empty() {
+                assert!(pending[0].workflow_enrollment);
+                assert!(pending[0].resume_access);
+                queue_approve.resolve(pending[0].id, true);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected paused workflow enrollment approval ticket");
+    });
+    let approved_paused = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "workflow_request",
+                "token": paused_wf_tok,
+                "enrollment": { "identity": "Paused WF", "project": "Test" },
+                "request": paused_manifest
+            }),
+            h.ctx(),
+        )
+        .await;
+    inspect_approve.await.unwrap();
+    assert_eq!(
+        approved_paused["id"],
+        paused_wf_id.to_string(),
+        "approved paused workflow enrollment: {approved_paused}"
+    );
+    assert!(
+        !h.service.scoped().lock_state().workspace.paused,
+        "approving paused workflow enrollment must resume agent access"
+    );
+}
+
+#[tokio::test]
+async fn provision_account_one_time_review_auto_approval_write_gate_and_username_flag() {
+    let h = TestHarness::new(BarrierCommandRunner::immediate());
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::UseHttps, false)
+            .unwrap();
+        st.workspace
+            .set_review_action(keeper_policy::ReviewActionKey::ReadResults, false)
+            .unwrap();
+        st.workspace
+            .set_scoped_auto_approval(keeper_policy::ScopedAutoApprovalKey::ProvisionAccount, true)
+            .unwrap();
+    }
+
+    // Token with ONLY `https_results` on admin `entry_id` (NO `acct_entry_id` in `grant.scope`!).
+    let tok_admin_ro = sha256_hex(b"tok-prov-one-time-1");
+    h.enroll_and_approve(
+        &tok_admin_ro,
+        "prov-one-time",
+        json!([{
+            "vault": h.vault_id.to_string(),
+            "entry": h.entry_id.to_string(),
+            "username": false,
+            "uses": ["https_results"],
+            "origins": ["https://api.example.com"]
+        }]),
+    )
+    .await;
+
+    // 1. One-time owner-reviewed `provision_account` for an account entry NOT in `grant.scope`
+    //    must NOT fail `ineligible` — it queues owner review (`provision_account: true`) and succeeds!
+    let queue_prov = Arc::clone(&h.approvals);
+    let inspect_prov = tokio::spawn(async move {
+        for _ in 0..200 {
+            let pending = queue_prov.pending();
+            if !pending.is_empty() {
+                assert!(
+                    pending[0].provision_account,
+                    "expected provision_account approval flag"
+                );
+                queue_prov.resolve(pending[0].id, true);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected owner review prompt for unscoped provision_account");
+    });
+    let prov_ok = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_admin_ro,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "receipt": Uuid::new_v4().to_string(),
+                "provision": {
+                    "entry": h.acct_entry_id.to_string(),
+                    "body_type": "json",
+                    "fields": { "username": "login", "password": "initial_password" }
+                },
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/accounts", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    inspect_prov.await.unwrap();
+    assert_eq!(prov_ok["outcome"], "succeeded", "prov_ok: {prov_ok}");
+    assert!(!h.transport.provisions.lock().last().unwrap().allow_username);
+
+    // Nonexistent account entry still returns `ineligible`.
+    let prov_missing = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_admin_ro,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "receipt": Uuid::new_v4().to_string(),
+                "provision": {
+                    "entry": Uuid::new_v4().to_string(),
+                    "body_type": "json",
+                    "fields": { "password": "initial_password" }
+                },
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/accounts", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(prov_missing["error"], "ineligible");
+
+    // 2. `https_results` write gate: even with `auto_approve_expanded_scoped_actions = true`,
+    //    a mutating `https_results` POST without standing `https` AND without `approve_write_once`
+    //    MUST fail with `write_approval_required`!
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace.acknowledge_token_auto_approval(true).unwrap();
+        st.workspace
+            .set_token_auto_approval("auto_approve_expanded_scoped_actions", true)
+            .unwrap();
+    }
+    let write_gate = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_admin_ro,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": { "path": "/mutate", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        write_gate["error"], "write_approval_required",
+        "mutating https_results without standing https must require approve_write_once even with expanded_scoped: {write_gate}"
+    );
+    // Reset expanded_scoped back to false for auto-approval check below.
+    {
+        let mut st = h.service.scoped().lock_state();
+        st.workspace
+            .set_token_auto_approval("auto_approve_expanded_scoped_actions", false)
+            .unwrap();
+    }
+
+    // 3. `provision_account` auto-approval requires BOTH `(has_standing_https_write || expanded_scoped)`
+    //    AND `account_permitted`!
+    let tok_standing_prov = sha256_hex(b"tok-prov-auto-1");
+    h.enroll_and_approve(
+        &tok_standing_prov,
+        "prov-auto",
+        json!([
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "metadata": true,
+                "username": true,
+                "uses": ["https", "https_results"],
+                "origins": ["https://api.example.com"]
+            },
+            {
+                "vault": h.vault_id.to_string(),
+                "entry": h.acct_entry_id.to_string(),
+                "uses": ["https", "https_body"],
+                "origins": ["https://api.example.com"]
+            }
+        ]),
+    )
+    .await;
+
+    // Auto-approves without any owner approver spawned!
+    let prov_auto = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_standing_prov,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "receipt": Uuid::new_v4().to_string(),
+                "provision": {
+                    "entry": h.acct_entry_id.to_string(),
+                    "body_type": "json",
+                    "fields": { "username": "login", "password": "initial_password" }
+                },
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "approve_write_once": true,
+                    "request": { "path": "/accounts", "auth": "bearer", "method": "POST" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(prov_auto["outcome"], "succeeded", "prov_auto: {prov_auto}");
+    assert!(
+        h.transport.provisions.lock().last().unwrap().allow_username,
+        "scope.username == true must propagate allow_username = true"
+    );
+
+    // 4. Verify `https_results` propagates `allow_username` accurately (false vs true) + cache fields.
+    let res_no_user = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_admin_ro,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(res_no_user["outcome"], "succeeded");
+    let req_no_user = h.transport.https_results.lock().last().unwrap().clone();
+    assert!(!req_no_user.allow_username);
+    assert_eq!(
+        req_no_user.vault_id.as_deref(),
+        Some(h.vault_id.to_string().as_str())
+    );
+    assert_eq!(
+        req_no_user.entry_id.as_deref(),
+        Some(h.entry_id.to_string().as_str())
+    );
+    assert!(req_no_user.use_revision.is_some());
+
+    let res_with_user = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_standing_prov,
+                "vault": h.vault_id.to_string(),
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://api.example.com",
+                    "request": { "path": "/items", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(res_with_user["outcome"], "succeeded");
+    assert!(
+        h.transport
+            .https_results
+            .lock()
+            .last()
+            .unwrap()
+            .allow_username
     );
 }
 

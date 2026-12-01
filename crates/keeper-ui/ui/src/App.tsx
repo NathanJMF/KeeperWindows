@@ -512,6 +512,7 @@ export const App: React.FC = () => {
           {activeTab === "browse" && (
             <VaultsView
               vault={selectedVault}
+              groups={selectedVaultGroups}
               selectedGroup={selectedGroup}
               entries={entries}
               searchQuery={entrySearch}
@@ -543,6 +544,29 @@ export const App: React.FC = () => {
                 setBannerMsg(receipt.message);
                 await refreshAll();
                 return receipt;
+              }}
+              onCreateEntry={async (input) => {
+                const detail = await workspaceApi.createEntry(input);
+                setBannerMsg(`Created "${detail.title}".`);
+                await refreshAll();
+                return detail;
+              }}
+              onUpdateEntry={async (input) => {
+                const detail = await workspaceApi.updateEntry(input);
+                setBannerMsg(`Saved "${detail.title}".`);
+                await refreshAll();
+                return detail;
+              }}
+              onDeleteEntry={async (vaultId, entryId) => {
+                await workspaceApi.deleteEntry(vaultId, entryId);
+                setBannerMsg("Entry moved to Recycle Bin.");
+                await refreshAll();
+              }}
+              onCreateGroup={async (input) => {
+                const node = await workspaceApi.createGroup(input);
+                setBannerMsg(`Created folder "${node.name}".`);
+                await refreshAll();
+                return node;
               }}
             />
           )}
@@ -655,6 +679,10 @@ export const App: React.FC = () => {
             await refreshAll();
             return result;
           }}
+          onCheckForUpdates={() => workspaceApi.checkForUpdates()}
+          onApplyUpdate={(downloadUrl, expectedSha256) =>
+            workspaceApi.applyUpdate(downloadUrl, expectedSha256)
+          }
         />
       )}
 

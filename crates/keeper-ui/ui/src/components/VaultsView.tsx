@@ -1,11 +1,15 @@
 import React, { useMemo, useState } from "react";
 import type {
   ClipboardCopyReceipt,
+  CreateEntryInput,
+  CreateGroupInput,
   EntryDetail,
   EntryRow,
   GroupNode,
+  UpdateEntryInput,
   VaultSummary,
 } from "../types";
+import { EntryEditorModal } from "./EntryEditorModal";
 import {
   CloseIcon,
   CopyIcon,
@@ -22,6 +26,7 @@ type SortColumn = "title" | "username" | "url" | "created_at" | "modified_at" | 
 
 interface VaultsViewProps {
   vault: VaultSummary | null;
+  groups?: GroupNode[];
   selectedGroup: GroupNode | null;
   entries: EntryRow[];
   searchQuery: string;
@@ -35,6 +40,10 @@ interface VaultsViewProps {
   onLoadDetail: (vaultId: string, entryId: string) => Promise<EntryDetail>;
   onCopyPassword: (vaultId: string, entryId: string) => Promise<ClipboardCopyReceipt>;
   onCopyTotp: (vaultId: string, entryId: string) => Promise<ClipboardCopyReceipt>;
+  onCreateEntry?: (input: CreateEntryInput) => Promise<EntryDetail>;
+  onUpdateEntry?: (input: UpdateEntryInput) => Promise<EntryDetail>;
+  onDeleteEntry?: (vaultId: string, entryId: string) => Promise<void>;
+  onCreateGroup?: (input: CreateGroupInput) => Promise<GroupNode>;
 }
 
 export function formatTableTime(epochSecs: number | null): string {
@@ -50,6 +59,7 @@ export function formatTableTime(epochSecs: number | null): string {
 
 export const VaultsView: React.FC<VaultsViewProps> = ({
   vault,
+  groups = [],
   selectedGroup,
   entries,
   searchQuery,
@@ -63,6 +73,10 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   onLoadDetail,
   onCopyPassword,
   onCopyTotp,
+  onCreateEntry,
+  onUpdateEntry,
+  onDeleteEntry,
+  onCreateGroup,
 }) => {
   const [sortCol, setSortCol] = useState<SortColumn | null>(null);
   const [sortDesc, setSortDesc] = useState(false);
@@ -75,6 +89,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const [vaultActionError, setVaultActionError] = useState<string | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<EntryDetail | null>(null);
+  const [confirmDeleteEntry, setConfirmDeleteEntry] = useState<EntryDetail | null>(null);
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupError, setNewGroupError] = useState<string | null>(null);
 
   const handleSort = (col: SortColumn) => {
     if (sortCol !== col) {
@@ -238,9 +258,38 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 aria-label="Filter Entries"
               />
             </div>
-            <span className="keeper-muted" style={{ fontSize: 12 }}>
-              {sortedEntries.length} {sortedEntries.length === 1 ? "entry" : "entries"}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span className="keeper-muted" style={{ fontSize: 12 }}>
+                {sortedEntries.length} {sortedEntries.length === 1 ? "entry" : "entries"}
+              </span>
+              {onCreateGroup && (
+                <button
+                  type="button"
+                  className="keeper-btn"
+                  onClick={() => {
+                    setNewGroupName("");
+                    setNewGroupError(null);
+                    setNewGroupOpen(true);
+                  }}
+                >
+                  <FolderIcon size={14} />
+                  + New Folder
+                </button>
+              )}
+              {onCreateEntry && (
+                <button
+                  type="button"
+                  className="keeper-btn keeper-btn-primary"
+                  onClick={() => {
+                    setEditingEntry(null);
+                    setEditorOpen(true);
+                  }}
+                >
+                  <KeyMarkIcon size={14} />
+                  + New Entry
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -404,6 +453,28 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                   Copy TOTP
                 </button>
               )}
+              {onUpdateEntry && (
+                <button
+                  type="button"
+                  className="keeper-btn"
+                  onClick={() => {
+                    setEditingEntry(drawerDetail);
+                    setEditorOpen(true);
+                  }}
+                >
+                  Edit Entry
+                </button>
+              )}
+              {onDeleteEntry && (
+                <button
+                  type="button"
+                  className="keeper-btn keeper-btn-danger"
+                  onClick={() => setConfirmDeleteEntry(drawerDetail)}
+                >
+                  <TrashIcon size={14} />
+                  Delete
+                </button>
+              )}
             </div>
 
             {drawerFeedback && <div className="keeper-notice">{drawerFeedback}</div>}
@@ -561,6 +632,152 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               </button>
               <button type="submit" className="keeper-btn keeper-btn-primary">
                 Unlock
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {editorOpen && vault && !vault.locked && onCreateEntry && onUpdateEntry && (
+        <EntryEditorModal
+          vaultId={vault.id}
+          vaultName={vault.name}
+          groups={groups}
+          defaultGroupId={selectedGroup?.id ?? null}
+          editingEntry={editingEntry}
+          onClose={() => {
+            setEditorOpen(false);
+            setEditingEntry(null);
+          }}
+          onCreate={async (input) => {
+            const created = await onCreateEntry(input);
+            setSelectedEntryId(created.id);
+            setDrawerDetail(created);
+            setDrawerFeedback("Entry created and saved to KDBX4.");
+          }}
+          onUpdate={async (input) => {
+            const updated = await onUpdateEntry(input);
+            setDrawerDetail(updated);
+            setDrawerFeedback("Entry updated and saved to KDBX4.");
+          }}
+        />
+      )}
+
+      {confirmDeleteEntry && onDeleteEntry && (
+        <div className="keeper-modal-backdrop" onClick={() => setConfirmDeleteEntry(null)}>
+          <div
+            className="keeper-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Delete ${confirmDeleteEntry.title}`}
+            style={{ width: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="keeper-modal-header">
+              <strong>Delete &ldquo;{confirmDeleteEntry.title}&rdquo;?</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet"
+                onClick={() => setConfirmDeleteEntry(null)}
+                aria-label="Cancel delete entry"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="keeper-modal-body">
+              <div>
+                This moves the entry to the vault&apos;s Recycle Bin (or deletes it if Recycle Bin is disabled) and saves the database.
+              </div>
+            </div>
+            <div className="keeper-modal-footer">
+              <button type="button" className="keeper-btn" onClick={() => setConfirmDeleteEntry(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-danger"
+                onClick={() => {
+                  const target = confirmDeleteEntry;
+                  setConfirmDeleteEntry(null);
+                  void onDeleteEntry(target.vault_id, target.id)
+                    .then(() => {
+                      setDrawerDetail(null);
+                      setSelectedEntryId(null);
+                    })
+                    .catch((err) => {
+                      setVaultActionError(err instanceof Error ? err.message : String(err));
+                    });
+                }}
+              >
+                Delete Entry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {newGroupOpen && vault && !vault.locked && onCreateGroup && (
+        <div className="keeper-modal-backdrop" onClick={() => setNewGroupOpen(false)}>
+          <form
+            className="keeper-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="New Folder"
+            style={{ width: 420 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const trimmed = newGroupName.trim();
+              if (!trimmed) {
+                setNewGroupError("Folder name is required.");
+                return;
+              }
+              try {
+                await onCreateGroup({
+                  vault_id: vault.id,
+                  parent_id: selectedGroup?.id ?? null,
+                  name: trimmed,
+                });
+                setNewGroupOpen(false);
+              } catch (err) {
+                setNewGroupError(err instanceof Error ? err.message : String(err));
+              }
+            }}
+          >
+            <div className="keeper-modal-header">
+              <strong>New Folder{selectedGroup ? ` in ${selectedGroup.name}` : ""}</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet"
+                onClick={() => setNewGroupOpen(false)}
+                aria-label="Close New Folder"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="keeper-modal-body">
+              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <span className="keeper-muted">Folder Name</span>
+                <input
+                  type="text"
+                  autoFocus
+                  className="keeper-input"
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  placeholder="e.g. Production APIs"
+                />
+              </label>
+              {newGroupError && (
+                <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
+                  {newGroupError}
+                </div>
+              )}
+            </div>
+            <div className="keeper-modal-footer">
+              <button type="button" className="keeper-btn" onClick={() => setNewGroupOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="keeper-btn keeper-btn-primary">
+                Create Folder
               </button>
             </div>
           </form>

@@ -250,21 +250,29 @@ pub(crate) async fn execute_https_results_internal(
         &request.pinned_certificates,
     )?;
 
-    let cache_id = request.session_cache_key.as_deref().and_then(|token| {
-        if parsed_desc.login.is_some() {
-            Some(compute_session_cache_id(
-                token,
-                &dest_origin.url(),
-                expected_pin.as_deref(),
-                parsed_desc.login.as_ref()?,
-                &request.secret.username,
-            ))
-        } else {
-            None
-        }
-    });
+    let is_get = parsed_desc.request.method.unwrap_or(HttpMethod::Get) == HttpMethod::Get;
+    let cache_id = if is_get {
+        request.session_cache_key.as_deref().and_then(|token| {
+            parsed_desc.login.as_ref().map(|login| {
+                compute_session_cache_id(
+                    token,
+                    request.vault_id.as_deref(),
+                    request.entry_id.as_deref(),
+                    request.use_revision.as_deref(),
+                    &dest_origin.url(),
+                    expected_pin.as_deref(),
+                    login,
+                    &request.secret.username,
+                    request.allow_username,
+                )
+            })
+        })
+    } else {
+        None
+    };
 
     let mut used_cache = false;
+    let mut fresh_capture_to_cache: Option<CachedLoginPair> = None;
     let (mut captured, mut login_private): (
         BTreeMap<String, Zeroizing<String>>,
         Vec<Zeroizing<String>>,
@@ -278,12 +286,13 @@ pub(crate) async fn execute_https_results_internal(
                 expected_pin.as_deref(),
                 parsed_desc.login.as_ref(),
                 &request.secret,
+                request.allow_username,
                 trust,
                 extra_forbidden,
             )
             .await?;
             if let Some((ref creds, ref privs)) = fresh {
-                cache.insert_with_private(key.clone(), creds.clone(), privs.clone());
+                fresh_capture_to_cache = Some((creds.clone(), privs.clone()));
             }
             fresh.unwrap_or_default()
         }
@@ -293,6 +302,7 @@ pub(crate) async fn execute_https_results_internal(
             expected_pin.as_deref(),
             parsed_desc.login.as_ref(),
             &request.secret,
+            request.allow_username,
             trust,
             extra_forbidden,
         )
@@ -300,7 +310,7 @@ pub(crate) async fn execute_https_results_internal(
         .unwrap_or_default()
     };
 
-    let spec = build_resource_request_spec(
+    let (spec, mut rendered_auth_headers) = build_resource_request_spec(
         &dest_origin,
         expected_pin.clone(),
         &parsed_desc.request,
@@ -315,27 +325,26 @@ pub(crate) async fn execute_https_results_internal(
         Err(TransportError::HttpStatus {
             status: code @ (401 | 403),
             body: err_body,
-        }) if used_cache => {
+        }) if used_cache && is_get => {
             if let Some(ref key) = cache_id {
                 cache.remove(key);
             }
-            // Refresh expired session once and retry if safe (or re-issued auth).
+            // Refresh expired session once and retry STRICTLY for GET requests.
             if let Some((fresh, fresh_priv)) = perform_login_if_needed(
                 &dest_origin,
                 expected_pin.as_deref(),
                 parsed_desc.login.as_ref(),
                 &request.secret,
+                request.allow_username,
                 trust,
                 extra_forbidden,
             )
             .await?
             {
-                if let Some(ref key) = cache_id {
-                    cache.insert_with_private(key.clone(), fresh.clone(), fresh_priv.clone());
-                }
+                fresh_capture_to_cache = Some((fresh.clone(), fresh_priv.clone()));
                 captured = fresh;
                 login_private = fresh_priv;
-                let retry_spec = build_resource_request_spec(
+                let (retry_spec, retry_auth_headers) = build_resource_request_spec(
                     &dest_origin,
                     expected_pin,
                     &parsed_desc.request,
@@ -344,15 +353,22 @@ pub(crate) async fn execute_https_results_internal(
                     &request.secret,
                     &captured,
                 )?;
+                rendered_auth_headers = retry_auth_headers;
                 match execute_pinned_https(retry_spec, trust).await {
                     Ok(r) => r,
                     Err(TransportError::HttpStatus { status, body }) => {
                         let all_extra: Vec<Zeroizing<String>> = extra_forbidden
                             .iter()
                             .chain(login_private.iter())
+                            .chain(rendered_auth_headers.iter())
                             .cloned()
                             .collect();
-                        let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+                        let forbidden = build_forbidden_set(
+                            &request.secret,
+                            &captured,
+                            &all_extra,
+                            request.allow_username,
+                        );
                         let scrubbed = body
                             .as_deref()
                             .map(|b| {
@@ -374,9 +390,15 @@ pub(crate) async fn execute_https_results_internal(
                 let all_extra: Vec<Zeroizing<String>> = extra_forbidden
                     .iter()
                     .chain(login_private.iter())
+                    .chain(rendered_auth_headers.iter())
                     .cloned()
                     .collect();
-                let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+                let forbidden = build_forbidden_set(
+                    &request.secret,
+                    &captured,
+                    &all_extra,
+                    request.allow_username,
+                );
                 let scrubbed = err_body
                     .as_deref()
                     .map(|b| {
@@ -397,9 +419,15 @@ pub(crate) async fn execute_https_results_internal(
             let all_extra: Vec<Zeroizing<String>> = extra_forbidden
                 .iter()
                 .chain(login_private.iter())
+                .chain(rendered_auth_headers.iter())
                 .cloned()
                 .collect();
-            let forbidden = build_forbidden_set(&request.secret, &captured, &all_extra);
+            let forbidden = build_forbidden_set(
+                &request.secret,
+                &captured,
+                &all_extra,
+                request.allow_username,
+            );
             let scrubbed = body
                 .as_deref()
                 .map(|b| {
@@ -421,6 +449,7 @@ pub(crate) async fn execute_https_results_internal(
     let all_extra: Vec<Zeroizing<String>> = extra_forbidden
         .iter()
         .chain(login_private.iter())
+        .chain(rendered_auth_headers.iter())
         .cloned()
         .collect();
     let payload = build_projected_payload(
@@ -431,7 +460,14 @@ pub(crate) async fn execute_https_results_internal(
         &request.secret,
         &captured,
         &all_extra,
+        request.allow_username,
     )?;
+
+    if is_get {
+        if let (Some(ref key), Some((creds, privs))) = (cache_id, fresh_capture_to_cache) {
+            cache.insert_with_private(key.clone(), creds, privs);
+        }
+    }
 
     Ok(HttpsResultResponse {
         status: resp.status,
@@ -523,21 +559,34 @@ fn resolve_combined_pin(
     resolve_pin_for_origin(origin, merged_explicit, pinned_certificates)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_session_cache_id(
     token: &str,
+    vault_id: Option<&str>,
+    entry_id: Option<&str>,
+    use_revision: Option<&str>,
     origin: &str,
     expected_pin: Option<&str>,
     login: &ResultsLogin,
     username: &str,
+    allow_username: bool,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(vault_id.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(entry_id.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(use_revision.unwrap_or("").as_bytes());
     hasher.update(b"\0");
     hasher.update(origin.as_bytes());
     hasher.update(b"\0");
     hasher.update(expected_pin.unwrap_or("").as_bytes());
     hasher.update(b"\0");
     hasher.update(username.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if allow_username { b"1" } else { b"0" });
     hasher.update(b"\0");
     if let Ok(login_json) = serde_json::to_vec(login) {
         hasher.update(&login_json);
@@ -659,6 +708,7 @@ async fn perform_login_if_needed(
     expected_pin: Option<&str>,
     login: Option<&ResultsLogin>,
     secret: &SecretMaterial,
+    allow_username: bool,
     trust: &TlsTrustOptions,
     extra_forbidden: &[Zeroizing<String>],
 ) -> Result<Option<(BTreeMap<String, Zeroizing<String>>, Vec<Zeroizing<String>>)>, TransportError> {
@@ -668,10 +718,14 @@ async fn perform_login_if_needed(
 
     let empty_cap = BTreeMap::new();
     let mut headers = HeaderMap::new();
+    let mut login_private: Vec<Zeroizing<String>> = Vec::new();
     for (k, v) in &login.headers {
         let name = parse_safe_header_name(k)?;
         let rendered = render_results_template(v, secret, &empty_cap, true)?;
         let hv = parse_safe_header_value(k, &rendered)?;
+        if v.contains("{{") && !rendered.is_empty() {
+            login_private.push(rendered.clone());
+        }
         headers.insert(name, hv);
     }
 
@@ -684,6 +738,11 @@ async fn perform_login_if_needed(
         if bytes.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if !text.is_empty() {
+                login_private.push(Zeroizing::new(text.to_owned()));
+            }
+        }
         (bytes, Some("application/json"))
     } else if let Some(form) = &login.form {
         let mut ser = form_urlencoded::Serializer::new(String::new());
@@ -694,6 +753,9 @@ async fn perform_login_if_needed(
         let body_str = Zeroizing::new(ser.finish());
         if body_str.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
+        }
+        if !body_str.is_empty() {
+            login_private.push(body_str.clone());
         }
         (
             Zeroizing::new(body_str.as_bytes().to_vec()),
@@ -734,7 +796,13 @@ async fn perform_login_if_needed(
     let resp = match execute_pinned_https(spec, trust).await {
         Ok(r) => r,
         Err(TransportError::HttpStatus { status, body }) => {
-            let forbidden = build_forbidden_set(secret, &empty_cap, extra_forbidden);
+            let combined_extra: Vec<Zeroizing<String>> = extra_forbidden
+                .iter()
+                .chain(login_private.iter())
+                .cloned()
+                .collect();
+            let forbidden =
+                build_forbidden_set(secret, &empty_cap, &combined_extra, allow_username);
             let scrubbed = body
                 .as_deref()
                 .map(|b| {
@@ -753,7 +821,6 @@ async fn perform_login_if_needed(
         Err(e) => return Err(e),
     };
 
-    let mut login_private: Vec<Zeroizing<String>> = Vec::new();
     harvest_private_response_headers(&resp.headers, &resp.set_cookies, &mut login_private)?;
 
     let mut json_parsed: Option<Value> = None;
@@ -791,14 +858,14 @@ async fn perform_login_if_needed(
     }
 
     // Harvest private strings from the login JSON response body into forbidden set
-    // (matching Linux `result_delivery.py:_private_strings`).
+    // (matching Linux `result_delivery.py:898-901`, exempting exact `username` when `allow_username`).
     if json_parsed.is_none() && !resp.body.iter().all(|b| b.is_ascii_whitespace()) {
         if let Ok(val) = parse_strict_json_bytes(&resp.body, RESULT_MAX_DEPTH) {
             json_parsed = Some(val);
         }
     }
     if let Some(ref doc) = json_parsed {
-        harvest_private_json_strings(doc, &mut login_private)?;
+        harvest_private_json_strings(doc, allow_username, &secret.username, &mut login_private)?;
     }
 
     Ok(Some((captured, login_private)))
@@ -893,16 +960,23 @@ fn is_login_secret_candidate(value: &str, key: Option<&str>) -> bool {
 
 fn harvest_private_json_strings(
     doc: &Value,
+    allow_username: bool,
+    username: &str,
     out: &mut Vec<Zeroizing<String>>,
 ) -> Result<(), TransportError> {
     fn visit(
         val: &Value,
         key: Option<&str>,
+        allow_username: bool,
+        username: &str,
         out: &mut Vec<Zeroizing<String>>,
         total: &mut usize,
     ) -> Result<(), TransportError> {
         match val {
             Value::String(s) if !s.is_empty() => {
+                if allow_username && !username.is_empty() && s == username {
+                    return Ok(());
+                }
                 if !is_login_secret_candidate(s, key) {
                     return Ok(());
                 }
@@ -917,12 +991,12 @@ fn harvest_private_json_strings(
             }
             Value::Object(map) => {
                 for (k, v) in map {
-                    visit(v, Some(k.as_str()), out, total)?;
+                    visit(v, Some(k.as_str()), allow_username, username, out, total)?;
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    visit(item, key, out, total)?;
+                    visit(item, key, allow_username, username, out, total)?;
                 }
             }
             _ => {}
@@ -930,7 +1004,7 @@ fn harvest_private_json_strings(
         Ok(())
     }
     let mut total = 0usize;
-    visit(doc, None, out, &mut total)
+    visit(doc, None, allow_username, username, out, &mut total)
 }
 
 fn extract_cookie_value(set_cookies: &[String], target_name: &str) -> Option<String> {
@@ -972,9 +1046,10 @@ fn build_resource_request_spec(
     body_override: Option<&BodyOverride>,
     secret: &SecretMaterial,
     captured: &BTreeMap<String, Zeroizing<String>>,
-) -> Result<HttpRequestSpec, TransportError> {
+) -> Result<(HttpRequestSpec, Vec<Zeroizing<String>>), TransportError> {
     let method = to_http_method(req_desc.method.unwrap_or(HttpMethod::Get));
     let mut headers = HeaderMap::new();
+    let mut rendered_auth_headers: Vec<Zeroizing<String>> = Vec::new();
 
     for (raw_k, raw_v) in &req_desc.headers {
         let name = parse_safe_header_name(raw_k)?;
@@ -986,6 +1061,9 @@ fn build_resource_request_spec(
         let allow_secrets = req_desc.auth == HttpsAuth::Template;
         let rendered = render_results_template(raw_v, secret, captured, allow_secrets)?;
         let hv = parse_safe_header_value(raw_k, &rendered)?;
+        if raw_v.contains("{{") && !rendered.is_empty() {
+            rendered_auth_headers.push(rendered.clone());
+        }
         headers.insert(name, hv);
     }
 
@@ -1005,6 +1083,9 @@ fn build_resource_request_spec(
             let hv = HeaderValue::from_str(&val).map_err(|_| {
                 TransportError::InvalidUsage("invalid HTTP Basic Authorization header".to_string())
             })?;
+            rendered_auth_headers.push(raw);
+            rendered_auth_headers.push(enc);
+            rendered_auth_headers.push(val);
             headers.insert(AUTHORIZATION, hv);
         }
         HttpsAuth::Bearer => {
@@ -1022,6 +1103,8 @@ fn build_resource_request_spec(
             let hv = HeaderValue::from_str(&val).map_err(|_| {
                 TransportError::InvalidUsage("invalid HTTP Bearer Authorization header".to_string())
             })?;
+            rendered_auth_headers.push(val);
+            rendered_auth_headers.push(Zeroizing::new(token.to_owned()));
             headers.insert(AUTHORIZATION, hv);
         }
         HttpsAuth::Template | HttpsAuth::Session => {}
@@ -1047,17 +1130,20 @@ fn build_resource_request_spec(
         path: req_desc.path.clone(),
     };
 
-    Ok(HttpRequestSpec {
-        destination: dest,
-        path_and_query,
-        method,
-        headers,
-        body: body.to_vec(),
-        expected_pin,
-        timeout_duration: Duration::from_secs(DEFAULT_HTTPS_TIMEOUT_SECS),
-        max_response_bytes: MAX_HTTPS_RESPONSE_BYTES,
-        discard_body: false,
-    })
+    Ok((
+        HttpRequestSpec {
+            destination: dest,
+            path_and_query,
+            method,
+            headers,
+            body: body.to_vec(),
+            expected_pin,
+            timeout_duration: Duration::from_secs(DEFAULT_HTTPS_TIMEOUT_SECS),
+            max_response_bytes: MAX_HTTPS_RESPONSE_BYTES,
+            discard_body: false,
+        },
+        rendered_auth_headers,
+    ))
 }
 
 fn build_resource_body(
@@ -1298,6 +1384,7 @@ fn render_results_json_depth(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_projected_payload(
     status: u16,
     resp_headers: &BTreeMap<String, String>,
@@ -1306,8 +1393,9 @@ fn build_projected_payload(
     secret: &SecretMaterial,
     captured: &BTreeMap<String, Zeroizing<String>>,
     extra_forbidden: &[Zeroizing<String>],
+    allow_username: bool,
 ) -> Result<Value, TransportError> {
-    let forbidden = build_forbidden_set(secret, captured, extra_forbidden);
+    let forbidden = build_forbidden_set(secret, captured, extra_forbidden, allow_username);
 
     let exported_headers = if let Some(proj) = projection {
         if let Some(wanted) = &proj.headers {
@@ -1502,8 +1590,25 @@ pub(crate) fn build_forbidden_set(
     secret: &SecretMaterial,
     captured: &BTreeMap<String, Zeroizing<String>>,
     extra_forbidden: &[Zeroizing<String>],
+    allow_username: bool,
 ) -> Vec<Zeroizing<String>> {
     let mut raw_secrets: Vec<&str> = Vec::new();
+    let user_pass_pair =
+        if !allow_username && !secret.username.is_empty() && !secret.password.is_empty() {
+            Some(Zeroizing::new(format!(
+                "{}:{}",
+                secret.username,
+                secret.password.as_str()
+            )))
+        } else {
+            None
+        };
+    if !allow_username && !secret.username.is_empty() {
+        raw_secrets.push(secret.username.as_str());
+    }
+    if let Some(ref pair) = user_pass_pair {
+        raw_secrets.push(pair.as_str());
+    }
     if !secret.password.is_empty() {
         raw_secrets.push(secret.password.as_str());
     }

@@ -1307,3 +1307,336 @@ async fn live_access_display_statuses_and_activity_grouping_cap_and_search() {
         .expect("filtered beyond cap");
     assert_eq!(found_older.len(), 1);
 }
+
+#[tokio::test]
+async fn owner_vault_entry_and_group_crud_persists_to_kdbx() {
+    let fixture = create_temp_kdbx4_fixture();
+    let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live service");
+    svc.register_vault(
+        Some(fixture.vault_id),
+        "Work Vault",
+        fixture.vault_path.clone(),
+        None,
+    )
+    .expect("register vault");
+    let vid = fixture.vault_id.to_string();
+    svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
+        .await
+        .expect("unlock");
+
+    // 1. Create group
+    let created_group = svc
+        .create_group(keeper_ui::CreateGroupInput {
+            vault_id: vid.clone(),
+            parent_id: None,
+            name: "Owner Created Folder".to_owned(),
+        })
+        .await
+        .expect("create group");
+    assert_eq!(created_group.name, "Owner Created Folder");
+
+    // 2. Create entry with generated password inside new folder
+    let created = svc
+        .create_entry(keeper_ui::CreateEntryInput {
+            vault_id: vid.clone(),
+            group_id: created_group.id.clone(),
+            title: "Owner Service Credential".to_owned(),
+            username: "owner-svc".to_owned(),
+            url: "https://svc.internal.example".to_owned(),
+            notes: "Created via desktop UI".to_owned(),
+            password: None,
+            generate_password: true,
+        })
+        .await
+        .expect("create entry");
+    assert_eq!(created.title, "Owner Service Credential");
+    assert_eq!(created.username, "owner-svc");
+    assert!(created.has_password);
+
+    // 3. Update entry title + rotate password
+    let updated = svc
+        .update_entry(keeper_ui::UpdateEntryInput {
+            vault_id: vid.clone(),
+            entry_id: created.id.clone(),
+            group_id: Some(created_group.id.clone()),
+            title: Some("Owner Service Credential v2".to_owned()),
+            username: Some("owner-svc-v2".to_owned()),
+            url: Some("https://svc2.internal.example".to_owned()),
+            notes: Some("Updated notes".to_owned()),
+            password: Some(keeper_ui::SecretInput::new("Manual!Pass#987")),
+            generate_password: false,
+        })
+        .await
+        .expect("update entry");
+    assert_eq!(updated.title, "Owner Service Credential v2");
+    assert_eq!(updated.username, "owner-svc-v2");
+    assert!(updated.has_password);
+
+    // 4. Verify persisted on disk by reopening the KDBX file directly!
+    let reopened_kdbx = KdbxVault::open_with_optional_key(
+        &fixture.vault_path,
+        Some(Zeroizing::new(MASTER_PW.to_owned())),
+        None,
+        true,
+    )
+    .expect("reopen persisted kdbx");
+    let entry_uuid = Uuid::parse_str(&updated.id).expect("uuid");
+    let secret = reopened_kdbx
+        .entry_password(entry_uuid)
+        .expect("read persisted password");
+    assert_eq!(secret.as_str(), "Manual!Pass#987");
+
+    // 5. Delete entry and group
+    svc.delete_entry(&vid, &updated.id)
+        .await
+        .expect("delete entry");
+    let remaining = svc.list_entries(&vid, None, None).await.expect("list");
+    assert!(!remaining.iter().any(|e| e.id == updated.id));
+
+    svc.delete_group(&vid, &created_group.id)
+        .await
+        .expect("delete group");
+}
+
+#[tokio::test]
+async fn all_auto_approve_settings_enabled_produces_zero_popups() {
+    let fixture = create_temp_kdbx4_fixture();
+    let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live service");
+    svc.register_vault(
+        Some(fixture.vault_id),
+        "Work Vault",
+        fixture.vault_path.clone(),
+        None,
+    )
+    .expect("register vault");
+    let vid = fixture.vault_id.to_string();
+    svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
+        .await
+        .expect("unlock");
+    svc.set_agent_paused(false).await.expect("unpause");
+
+    // Turn ON every auto-approve toggle via the exact same `update_settings` path as SettingsModal.
+    let current = svc.get_settings().await.expect("get settings");
+    svc.update_settings(SettingsUpdateDto {
+        request_popups: Some(true),
+        review_usage: Some(false),
+        token_auto_approval_acknowledged: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable master + acknowledge");
+    for opt in &current.action_options {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_review_action: Some((opt.key.clone(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable action auto-approve");
+    }
+    for opt in &current.guest_options {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_guest_action: Some((opt.key.clone(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable guest auto-approve");
+    }
+    for opt in &current.scoped_options {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_scoped_action: Some((opt.key.clone(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable scoped auto-approve");
+    }
+    for key in keeper_ui::TOKEN_DANGER_KEYS {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_token_danger: Some((key.to_owned(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable token danger auto-approve");
+    }
+
+    let updated_settings = svc.get_settings().await.expect("reload settings");
+    assert!(!updated_settings.review_usage);
+    assert!(updated_settings.action_options.iter().all(|o| o.enabled));
+    assert!(updated_settings.guest_options.iter().all(|o| o.enabled));
+    assert!(updated_settings
+        .scoped_options
+        .iter()
+        .all(|o| o.enabled && o.available));
+    assert!(updated_settings.token_auto_approval_acknowledged);
+    assert!(updated_settings
+        .token_danger_options
+        .iter()
+        .all(|o| o.enabled));
+
+    let caller = CallerIdentity {
+        uid: 1000,
+        os_sid: Some("S-1-5-21-1000-2000-3000-1001".to_owned()),
+    };
+    let bearer = "a".repeat(64);
+    let entry_id = fixture.entry_id.to_string();
+
+    // 1. Request new token with credential uses -> auto-approved, zero pending reviews!
+    let enroll_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": bearer,
+                "request": {
+                    "identity": "auto-agent",
+                    "project": "KeeperWindows",
+                    "items": [{
+                        "vault": vid,
+                        "entry": entry_id,
+                        "metadata": true,
+                        "username": true,
+                        "uses": ["https", "https_results", "ssh_exec"],
+                        "origins": ["https://api.github.com", "ssh://bastion.internal:22"]
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(enroll_resp["status"], "active");
+    assert!(svc
+        .list_pending_reviews()
+        .await
+        .expect("pending")
+        .is_empty());
+
+    // 2. Permission change (add mode) -> auto-approved, zero pending reviews!
+    let change_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": bearer,
+                "request": {
+                    "mode": "add",
+                    "change_id": Uuid::new_v4().to_string(),
+                    "items": [{
+                        "vault": vid,
+                        "entry": entry_id,
+                        "metadata": true,
+                        "url": true,
+                        "notes": true
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(change_resp["status"], "active", "change_resp={change_resp}");
+    assert!(svc
+        .list_pending_reviews()
+        .await
+        .expect("pending")
+        .is_empty());
+
+    // 3. Extend access beyond default lifespan (30 days > default 3 days) -> auto-approved!
+    let extend_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "extend_access",
+                "token": bearer,
+                "days": 30,
+                "extension_id": Uuid::new_v4().to_string()
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(extend_resp["status"], "active", "extend_resp={extend_resp}");
+    assert!(svc
+        .list_pending_reviews()
+        .await
+        .expect("pending")
+        .is_empty());
+
+    // 4. List vaults & list entries -> auto-approved, zero pending reviews!
+    let vaults_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "list_vaults",
+                "token": bearer
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(vaults_resp["vaults"].as_array().map(Vec::len), Some(1));
+
+    let entries_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "list_entries",
+                "token": bearer,
+                "vault": vid,
+                "fields": ["username", "url"]
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(entries_resp["entries"].as_array().map(Vec::len), Some(1));
+
+    // 5. Unscoped vault edit (create_entry with generate_password) -> auto-applied, zero pending reviews!
+    let edit_resp = svc
+        .broker_service()
+        .dispatch(
+            serde_json::json!({
+                "version": 1,
+                "operation": "request_edit",
+                "token": bearer,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "operation": "create_entry",
+                    "vault": vid,
+                    "parent": fixture.group_id.to_string(),
+                    "fields": {
+                        "title": "Auto-Approved Agent Entry",
+                        "username": "bot"
+                    },
+                    "password_source": "generate"
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(edit_resp["status"], "applied", "edit_resp={edit_resp}");
+    assert!(svc
+        .list_pending_reviews()
+        .await
+        .expect("pending")
+        .is_empty());
+}

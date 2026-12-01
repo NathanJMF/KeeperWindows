@@ -16,10 +16,12 @@ use std::time::Duration;
 use keeper_ui::{
     is_allowed_navigation_url, spawn_session_lock_watcher, start_broker_server,
     start_mcp_connect_bridge, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
-    ClientIntegrationInstallResult, ClipboardCopyReceipt, EntryDetail, EntryRow, GrantRow,
-    GrantStatus, GroupNode, LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService,
-    PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer,
-    RunningMcpRunner, SessionWatcherHandle, SettingsUpdateDto, VaultSummary, WorkspaceService,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
+    EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode, LiveWorkspaceConfig,
+    LiveWorkspaceService, MockWorkspaceService, PendingReviewItem, ReviewDecisionInput,
+    ReviewDecisionOutcome, RunningBrokerServer, RunningMcpRunner, SessionWatcherHandle,
+    SettingsUpdateDto, UpdateApplyOutcome, UpdateCheckOutcome, UpdateEntryInput, VaultSummary,
+    WorkspaceService,
 };
 use parking_lot::Mutex;
 use tauri::{
@@ -271,6 +273,89 @@ async fn remove_vault(
     }
     let _ = app.emit("workspace:refresh", &());
     Ok(())
+}
+
+#[tauri::command]
+async fn create_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateEntryInput,
+) -> Result<EntryDetail, String> {
+    let detail = state.service.create_entry(input).await.map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(detail)
+}
+
+#[tauri::command]
+async fn update_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateEntryInput,
+) -> Result<EntryDetail, String> {
+    let detail = state.service.update_entry(input).await.map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(detail)
+}
+
+#[tauri::command]
+async fn delete_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+    entry_id: String,
+) -> Result<(), String> {
+    state
+        .service
+        .delete_entry(&vault_id, &entry_id)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(())
+}
+
+#[tauri::command]
+async fn create_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: CreateGroupInput,
+) -> Result<GroupNode, String> {
+    let node = state.service.create_group(input).await.map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(node)
+}
+
+#[tauri::command]
+async fn delete_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: String,
+    group_id: String,
+) -> Result<(), String> {
+    state
+        .service
+        .delete_group(&vault_id, &group_id)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckOutcome, String> {
+    state.service.check_for_updates().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn apply_update(
+    state: State<'_, AppState>,
+    download_url: String,
+    expected_sha256: Option<String>,
+) -> Result<UpdateApplyOutcome, String> {
+    state
+        .service
+        .apply_update(download_url, expected_sha256)
+        .await
+        .map_err(map_err)
 }
 
 #[cfg(windows)]
@@ -1003,6 +1088,13 @@ fn main() {
             unlock_all_vaults,
             add_vault,
             remove_vault,
+            create_entry,
+            update_entry,
+            delete_entry,
+            create_group,
+            delete_group,
+            check_for_updates,
+            apply_update,
             pick_file,
             set_agent_paused,
             list_grants,

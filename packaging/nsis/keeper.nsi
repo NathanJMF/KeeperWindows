@@ -37,6 +37,9 @@ ManifestDPIAware true
 
 !define SERVICE_NAME "KeeperWfpHelper"
 !define SERVICE_DISPLAY_NAME "Keeper WFP Sandbox Helper"
+!define RUNNER_SERVICE_NAME "KeeperRunner"
+!define RUNNER_SERVICE_DISPLAY_NAME "Keeper Isolated MCP Runner"
+!define RUNNER_SERVICE_SID "S-1-5-80-676917887-2544083614-2925613176-352222489-2823171897"
 !define UNINST_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define INSTALL_REG_KEY "Software\Keeper\Installer"
 
@@ -102,12 +105,16 @@ Section "Keeper Core Binaries" SecCore
   SectionIn RO
   SetShellVarContext all
 
-  ; Gracefully stop any running Keeper processes or helper service before replacing files
+  ; Gracefully stop any running Keeper processes or helper services before replacing files
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SERVICE_NAME}'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${RUNNER_SERVICE_NAME}'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($$procs) { $$procs | ForEach-Object { $$_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper.exe /T'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper-vault-worker.exe /IM keeper-html-worker.exe /IM keeper-runner.exe /IM keeper-connect.exe /IM keeper-prompt.exe'
   Pop $0
 
   SetOutPath "$INSTDIR"
@@ -129,6 +136,7 @@ Section "Keeper Core Binaries" SecCore
   ; Also install keeper-prompt.exe at C:\ProgramData\Keeper\bin\keeper-prompt.exe for AppContainer sandbox lookups
   SetOutPath "$COMMONAPPDATA\Keeper\bin"
   File "${BIN_DIR}\keeper-prompt.exe"
+  CreateDirectory "$COMMONAPPDATA\Keeper\runner-profiles"
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX"'
   Pop $0
   ${If} $0 != "0"
@@ -170,6 +178,36 @@ Section "Keeper Core Binaries" SecCore
     Abort "Failed to start ${SERVICE_NAME} Windows Service (sc.exe exit code $0)."
   ${EndIf}
 
+  ; Register KeeperRunner OS-isolated MCP Windows Service (NT SERVICE\KeeperRunner)
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" query ${RUNNER_SERVICE_NAME}'
+  Pop $0
+  ${If} $0 == "0"
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${RUNNER_SERVICE_NAME}'
+    Pop $0
+    Sleep 500
+  ${EndIf}
+
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" create ${RUNNER_SERVICE_NAME} binPath= "\"$INSTDIR\keeper-runner.exe\" --service ${RUNNER_SERVICE_NAME} --owner-sid $OwnerSid --project-profiles \"$COMMONAPPDATA\Keeper\runner-profiles\" --connection-profiles" type= own start= auto obj= "NT SERVICE\${RUNNER_SERVICE_NAME}" DisplayName= "${RUNNER_SERVICE_DISPLAY_NAME}"'
+  Pop $0
+  ${If} $0 != "0"
+    Abort "Failed to register ${RUNNER_SERVICE_NAME} Windows Service (sc.exe exit code $0)."
+  ${EndIf}
+
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" sidtype ${RUNNER_SERVICE_NAME} unrestricted'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$COMMONAPPDATA\Keeper\runner-profiles" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${RUNNER_SERVICE_SID}:(OI)(CI)F"'
+  Pop $0
+  ${If} $0 != "0"
+    Abort "Failed to harden $COMMONAPPDATA\Keeper\runner-profiles ACLs (icacls exit code $0)."
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" description ${RUNNER_SERVICE_NAME} "OS-isolated MCP runner service storing per-profile Keeper bearer tokens under NT SERVICE\KeeperRunner."'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" start ${RUNNER_SERVICE_NAME}'
+  Pop $0
+  ${If} $0 != "0"
+    Abort "Failed to start ${RUNNER_SERVICE_NAME} Windows Service (sc.exe exit code $0)."
+  ${EndIf}
+
   ; Add $INSTDIR to Machine or User PATH via .NET Environment API (avoids NSIS 1024-char string truncation)
   ${If} $PathScope == "user"
     nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$target = \"$INSTDIR\".TrimEnd(\"\\\"); $$cur = [Environment]::GetEnvironmentVariable(\"Path\", \"User\"); $$parts = @(); if ($$cur) { $$parts = $$cur -split \";\" | Where-Object { $$_ -and ($$_.TrimEnd(\"\\\") -ine $$target) } }; [Environment]::SetEnvironmentVariable(\"Path\", (($$parts + $$target) -join \";\"), \"User\")"'
@@ -206,14 +244,20 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext all
 
-  ; Gracefully stop and remove KeeperWfpHelper Windows Service and keeper.exe
+  ; Gracefully stop and remove Keeper Windows Services and processes
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SERVICE_NAME}'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${SERVICE_NAME}'
   Pop $0
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${RUNNER_SERVICE_NAME}'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${RUNNER_SERVICE_NAME}'
+  Pop $0
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($$procs) { $$procs | ForEach-Object { $$_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper.exe /T'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper-vault-worker.exe /IM keeper-html-worker.exe /IM keeper-runner.exe /IM keeper-connect.exe /IM keeper-prompt.exe'
   Pop $0
 
   ; Remove $INSTDIR from both Machine and User PATH cleanly
@@ -246,9 +290,9 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
-  Delete "$COMMONAPPDATA\Keeper\bin\keeper-prompt.exe"
-  RMDir "$COMMONAPPDATA\Keeper\bin"
-  RMDir "$COMMONAPPDATA\Keeper"
+  ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files (top-down unlock)
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Unlock-Tree($$p) { & \"$SYSDIR\takeown.exe\" /F $$p 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-18\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-18:F\" /Q 2>$$null | Out-Null; if (Test-Path -LiteralPath $$p -PathType Container) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Unlock-Tree $$_.FullName } } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if (Test-Path -LiteralPath $$pd) { Unlock-Tree $$pd; Remove-Item -LiteralPath $$pd -Recurse -Force -ErrorAction SilentlyContinue }"'
+  Pop $0
 
   ; Remove registry keys
   DeleteRegKey HKLM "${UNINST_REG_KEY}"

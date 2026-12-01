@@ -21,13 +21,13 @@ pub use security::{
 };
 pub use service::{
     AccessSettingsDto, ActivityFilter, ActivityRow, AgentClientSnippetDto, AgentStatusDto,
-    ClientIntegrationInstallResult, ClipboardCopyReceipt, CredentialActionSummary,
-    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
-    GrantStatus, GroupNode, MockWorkspaceService, PendingReviewItem, PermissionDiffDto,
-    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
-    ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta, UsageSummaryDto, VaultSummary,
-    WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING, MIN_DAYS_SETTING,
-    PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
+    CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow,
+    ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MockWorkspaceService, PendingReviewItem,
+    PermissionDiffDto, ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto,
+    ReviewResourceDto, ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta,
+    UpdateEntryInput, UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS,
+    MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
 };
 pub use setup::{
     build_windows_client_setup, client_integration_snippet, expand_windows_path_vars,
@@ -38,10 +38,12 @@ pub use setup::{
     EMBEDDED_KEEPER_SKILL_MD,
 };
 pub use updates::{
-    evaluate_update_non_destructive, load_or_init_installation, parse_github_release_advisory,
-    save_installation, InstallMethod, InstallationMetadata, ReleaseAdvisory, UpdateChannel,
-    UpdateCheckOutcome, UpdateError, UpdateStatus, DEFAULT_RELEASE_FEED_URL, DEFAULT_UPSTREAM_REPO,
-    INSTALLATION_METADATA_FILENAME, INSTALLATION_SCHEMA_VERSION,
+    download_and_launch_msi_update, evaluate_update_non_destructive, fetch_latest_release_advisory,
+    load_or_init_installation, parse_github_release_advisory, parse_sha256sums_for_asset,
+    save_installation, validate_trusted_update_url, verify_msi_payload, InstallMethod,
+    InstallationMetadata, ReleaseAdvisory, UpdateApplyOutcome, UpdateChannel, UpdateCheckOutcome,
+    UpdateError, UpdateStatus, DEFAULT_RELEASES_API_URL, DEFAULT_RELEASE_FEED_URL,
+    DEFAULT_UPSTREAM_REPO, INSTALLATION_METADATA_FILENAME, INSTALLATION_SCHEMA_VERSION,
 };
 
 /// Crate identifier for the UI workspace service facade.

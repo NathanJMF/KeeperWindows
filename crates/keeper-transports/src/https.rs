@@ -258,11 +258,7 @@ async fn execute_browser_sign_in(
     };
     let get_resp = execute_pinned_https_raw_status(get_spec, trust).await?;
     if get_resp.status != 200 {
-        let raw_body = String::from_utf8_lossy(&get_resp.body);
-        return Err(TransportError::HttpStatus {
-            status: get_resp.status,
-            body: scrub_body_for_secret(Some(&raw_body), &request.secret),
-        });
+        return Err(TransportError::http_status(get_resp.status));
     }
     merge_set_cookies(&mut cookies, &get_resp.set_cookies);
 
@@ -317,11 +313,7 @@ async fn execute_browser_sign_in(
     merge_set_cookies(&mut cookies, &post_resp.set_cookies);
 
     let (final_url, final_html, final_status, cert_fp) = if (400..500).contains(&post_resp.status) {
-        let raw_body = String::from_utf8_lossy(&post_resp.body);
-        return Err(TransportError::HttpStatus {
-            status: post_resp.status,
-            body: scrub_body_for_secret(Some(&raw_body), &request.secret),
-        });
+        return Err(TransportError::http_status(post_resp.status));
     } else if matches!(post_resp.status, 302 | 303) {
         let Some(ref sdest) = success_dest else {
             return Err(TransportError::Unavailable(
@@ -365,11 +357,7 @@ async fn execute_browser_sign_in(
         };
         let succ_resp = execute_pinned_https_raw_status(succ_spec, trust).await?;
         if succ_resp.status != 200 {
-            let raw_body = String::from_utf8_lossy(&succ_resp.body);
-            return Err(TransportError::HttpStatus {
-                status: succ_resp.status,
-                body: scrub_body_for_secret(Some(&raw_body), &request.secret),
-            });
+            return Err(TransportError::http_status(succ_resp.status));
         }
         (
             sdest.url(),

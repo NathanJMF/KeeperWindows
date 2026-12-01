@@ -10,8 +10,8 @@ use keeper_core::usage::{
     CaptureValue, CredentialUse, WorkflowManifest, WorkflowStep, WorkflowStepKind,
 };
 use keeper_policy::{
-    now_unix_secs, Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant, GrantStore,
-    Item, ReviewActionKey, ScopedAutoApprovalKey,
+    now_unix_secs, verifier, Attribution, BeginActivity, ClaimOutcome, FinishActivity, Grant,
+    GrantStore, GuestAutoApprovalKey, Item, ReviewActionKey, Scope, ScopedAutoApprovalKey,
 };
 use keeper_transports::contract::{HttpsResultRequest, TransportError};
 use parking_lot::Mutex;
@@ -26,8 +26,8 @@ use crate::console::ConsoleAccess;
 use crate::error::{protocol_error_to_json, BrokerResult};
 use crate::guest::GuestAccess;
 use crate::scoped::{
-    value_uses_secret_template, BrokerRequestContext, CallerIdentity, PendingPinCommit,
-    ScopedBroker,
+    replace_origin_pin, value_uses_secret_template, BrokerRequestContext, CallerIdentity,
+    PendingPinCommit, ScopedBroker,
 };
 use crate::util::{
     opt_string_field, proto_err, reject_unknown_keys, req_nonempty_str, req_uuid_field,
@@ -45,6 +45,7 @@ struct WorkflowRecord {
     digest: String,
     token_id: Uuid,
     generation: u64,
+    credential_revision: String,
     uid: i64,
     os_sid: Option<String>,
     origin: String,
@@ -55,10 +56,24 @@ struct WorkflowRecord {
     expires_at: Instant,
 }
 
+type PendingWorkflowKey = (String, Option<Uuid>);
+
 #[derive(Debug, Default)]
 struct WorkflowState {
     workflows: HashMap<Uuid, WorkflowRecord>,
+    pending: HashSet<PendingWorkflowKey>,
     clock_offset: Duration,
+}
+
+struct PendingWorkflowGuard {
+    state: Arc<Mutex<WorkflowState>>,
+    key: PendingWorkflowKey,
+}
+
+impl Drop for PendingWorkflowGuard {
+    fn drop(&mut self) {
+        self.state.lock().pending.remove(&self.key);
+    }
 }
 
 impl WorkflowState {
@@ -226,150 +241,272 @@ impl WorkflowAccess {
                 .as_bytes(),
         );
         let ttl_minutes = manifest.minutes.unwrap_or(DEFAULT_WORKFLOW_MINUTES);
+        let needs_https_body = workflow_needs_https_body(&manifest);
 
-        {
-            let mut ws = self.state.lock();
-            ws.prune();
-            if ws.workflows.len() >= MAX_WORKFLOWS && !ws.workflows.contains_key(&manifest.id) {
-                return Err(proto_err(
-                    ErrorCode::Busy,
-                    "Maximum active reviewed workflows reached.",
-                )
-                .into());
-            }
-        }
+        let (mut grant, pending_workflow_draft, resume_access, curr_rev, pending_key) =
+            if let Some(enroll_val) = enrollment {
+                let cred = token.ok_or_else(|| {
+                    proto_err(
+                        ErrorCode::TokenRequired,
+                        "Workflow enrollment requires a token credential.",
+                    )
+                })?;
+                let enroll_obj = enroll_val.as_object().ok_or_else(|| {
+                    proto_err(
+                        ErrorCode::InvalidRequest,
+                        "enrollment must be a JSON object.",
+                    )
+                })?;
+                reject_unknown_keys(enroll_obj, &["identity", "project"])?;
+                let identity =
+                    opt_string_field(enroll_obj, "identity")?.unwrap_or("workflow-agent");
+                let project = opt_string_field(enroll_obj, "project")?.unwrap_or("workflow");
+                let hashed = verifier(cred)?;
+                let now = now_unix_secs();
 
-        let (grant, pending_workflow_draft) = if let Some(enroll_val) = enrollment {
-            let cred = token.ok_or_else(|| {
-                proto_err(
-                    ErrorCode::TokenRequired,
-                    "Workflow enrollment requires a token credential.",
-                )
-            })?;
-            let enroll_obj = enroll_val.as_object().ok_or_else(|| {
-                proto_err(
-                    ErrorCode::InvalidRequest,
-                    "enrollment must be a JSON object.",
-                )
-            })?;
-            let identity = opt_string_field(enroll_obj, "identity")?.unwrap_or("workflow-agent");
-            let project = opt_string_field(enroll_obj, "project")?.unwrap_or("workflow");
-            let mut uses = vec![CredentialUse::HttpsResults];
-            if workflow_needs_https_body(&manifest) {
-                uses.push(CredentialUse::HttpsBody);
-            }
-            let item = Item {
-                vault: Some(manifest.vault),
-                entry: Some(manifest.entry),
-                label: None,
-                metadata: false,
-                action: None,
-                username: false,
-                url: false,
-                notes: false,
-                group: None,
-                edits: Vec::new(),
-                uses,
-                origins: vec![origin_url.clone()],
-            }
-            .validated()?;
+                let already_registered = {
+                    let st = self.scoped.lock_state();
+                    st.grants.id_for_verifier(&hashed).is_some()
+                };
 
-            let now = now_unix_secs();
+                if !already_registered {
+                    let mut uses = vec![CredentialUse::HttpsResults];
+                    if needs_https_body {
+                        uses.push(CredentialUse::HttpsBody);
+                    }
+                    let item = Item {
+                        vault: Some(manifest.vault),
+                        entry: Some(manifest.entry),
+                        label: None,
+                        metadata: false,
+                        action: None,
+                        username: false,
+                        url: false,
+                        notes: false,
+                        group: None,
+                        edits: Vec::new(),
+                        uses,
+                        origins: vec![origin_url.clone()],
+                    }
+                    .validated()?;
+
+                    let mut st = self.scoped.lock_state();
+                    if st.workspace.session(manifest.vault).is_none() {
+                        return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
+                    }
+                    // Queue paused workflow-only enrollment with `resume_access: true` instead of
+                    // failing immediately with `Paused` (matching Linux `workflow.py:234-236`).
+                    let resume_access = st.workspace.paused;
+                    let curr_rev = st
+                        .workspace
+                        .credential_revision(manifest.vault, manifest.entry)
+                        .ok_or_else(|| {
+                            proto_err(ErrorCode::Ineligible, "Vault entry is unavailable.")
+                        })?;
+                    let crate::scoped::BrokerState {
+                        workspace,
+                        grants,
+                        activity,
+                    } = &mut *st;
+                    let draft = grants.workflow_candidate(
+                        workspace,
+                        activity,
+                        cred,
+                        ctx.caller.uid,
+                        ctx.caller.os_sid.as_deref(),
+                        identity,
+                        project,
+                        attribution.clone(),
+                        item,
+                        (manifest.id, digest.clone()),
+                        now,
+                    )?;
+                    (
+                        draft.clone(),
+                        Some(draft),
+                        resume_access,
+                        curr_rev,
+                        (hashed, None),
+                    )
+                } else {
+                    let existing_grant =
+                        self.scoped
+                            .require_active_grant(&ctx.caller, token, true, true)?;
+                    if existing_grant.workflow.is_none()
+                        || existing_grant.identity != identity.trim()
+                        || existing_grant.project != project
+                    {
+                        return Err(proto_err(
+                            ErrorCode::Ineligible,
+                            "Token enrollment does not match existing workflow token.",
+                        )
+                        .into());
+                    }
+                    if existing_grant.workflow.as_ref() != Some(&(manifest.id, digest.clone())) {
+                        return Err(proto_err(
+                            ErrorCode::ReceiptConflict,
+                            "Workflow token is already bound to a different workflow.",
+                        )
+                        .into());
+                    }
+                    let curr_rev = {
+                        let st = self.scoped.lock_state();
+                        if st.workspace.session(manifest.vault).is_none() {
+                            return Err(
+                                proto_err(ErrorCode::Unavailable, "Vault is locked.").into()
+                            );
+                        }
+                        st.workspace
+                            .credential_revision(manifest.vault, manifest.entry)
+                            .ok_or_else(|| {
+                                proto_err(ErrorCode::Ineligible, "Vault entry is unavailable.")
+                            })?
+                    };
+                    let tok_key = uuid_str(existing_grant.id);
+                    (
+                        existing_grant,
+                        None,
+                        false,
+                        curr_rev,
+                        (tok_key, Some(manifest.id)),
+                    )
+                }
+            } else {
+                let grant = self
+                    .scoped
+                    .require_active_grant(&ctx.caller, token, true, true)?;
+                if let Some(ref bound) = grant.workflow {
+                    if bound != &(manifest.id, digest.clone()) {
+                        return Err(proto_err(
+                            ErrorCode::ReceiptConflict,
+                            "Workflow token is already bound to a different workflow.",
+                        )
+                        .into());
+                    }
+                }
+                let curr_rev = {
+                    let st = self.scoped.lock_state();
+                    if st.workspace.session(manifest.vault).is_none() {
+                        return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
+                    }
+                    st.workspace
+                        .credential_revision(manifest.vault, manifest.entry)
+                        .ok_or_else(|| {
+                            proto_err(ErrorCode::Ineligible, "Vault entry is unavailable.")
+                        })?
+                };
+                let tok_key = uuid_str(grant.id);
+                (grant, None, false, curr_rev, (tok_key, Some(manifest.id)))
+            };
+
+        let row_matches_base = |s: &Scope| -> bool {
+            s.vault == manifest.vault
+                && s.entry == Some(manifest.entry)
+                && s.uses.contains(&CredentialUse::HttpsResults)
+                && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
+                && s.origins.iter().any(|o| o == &origin_url)
+        };
+        let row_matches_rev = |g: &Grant| -> bool {
+            g.scope.iter().any(|s| {
+                row_matches_base(s) && s.use_revision.as_deref() == Some(curr_rev.as_str())
+            })
+        };
+
+        if pending_workflow_draft.is_none() && !row_matches_rev(&grant) {
             let mut st = self.scoped.lock_state();
-            if st.workspace.paused {
-                return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
-            }
-            if st.workspace.session(manifest.vault).is_none() {
-                return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
-            }
             let crate::scoped::BrokerState {
                 workspace,
                 grants,
                 activity,
             } = &mut *st;
-            let draft = grants.workflow_candidate(
+            if let Some(updated) = grants.refresh_rotated_credential(
                 workspace,
                 activity,
-                cred,
-                ctx.caller.uid,
-                ctx.caller.os_sid.as_deref(),
-                identity,
-                project,
-                attribution.clone(),
-                item,
-                (manifest.id, digest.clone()),
-                now,
-            )?;
-            (draft.clone(), Some(draft))
-        } else {
-            let grant = self
-                .scoped
-                .require_active_grant(&ctx.caller, token, true, true)?;
-            let st = self.scoped.lock_state();
-            if st.workspace.session(manifest.vault).is_none() {
-                return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
+                grant.id,
+                manifest.vault,
+                manifest.entry,
+                &curr_rev,
+                now_unix_secs(),
+            )? {
+                grant = updated;
             }
-            let needs_https_body = workflow_needs_https_body(&manifest);
-            let allowed = grant.scope.iter().any(|s| {
-                s.vault == manifest.vault
-                    && s.entry == Some(manifest.entry)
-                    && s.uses.contains(&CredentialUse::HttpsResults)
-                    && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
-                    && s.origins.iter().any(|o| o == &origin_url)
-            });
-            if !allowed {
+            if !row_matches_rev(&grant) {
+                if grant.scope.iter().any(|s| {
+                    row_matches_base(s) && s.use_revision.as_deref() != Some(curr_rev.as_str())
+                }) {
+                    return Err(proto_err(
+                        ErrorCode::CredentialChanged,
+                        "Entry credentials changed since approval.",
+                    )
+                    .into());
+                }
                 return Err(proto_err(
                     ErrorCode::Ineligible,
                     "Token does not approve workflow origin or entry.",
                 )
                 .into());
             }
-            (grant, None)
-        };
+        }
 
-        // Check existing idempotent workflow state before requesting new review.
-        {
+        // Check existing idempotent workflow state and enforce active + pending <= MAX_WORKFLOWS.
+        let _pending_guard = {
             let mut ws = self.state.lock();
             ws.prune();
             if let Some(existing) = ws.workflows.get(&manifest.id) {
-                if existing.digest != digest {
-                    return Err(proto_err(
-                        ErrorCode::ReceiptConflict,
-                        "Workflow ID already exists with different steps.",
-                    )
-                    .into());
+                let stale = existing.credential_revision != curr_rev
+                    || existing.generation != grant.generation;
+                if stale {
+                    ws.workflows.remove(&manifest.id);
+                } else {
+                    if existing.digest != digest {
+                        return Err(proto_err(
+                            ErrorCode::ReceiptConflict,
+                            "Workflow ID already exists with different steps.",
+                        )
+                        .into());
+                    }
+                    if existing.token_id != grant.id
+                        || existing.uid != ctx.caller.uid
+                        || existing.os_sid != ctx.caller.os_sid
+                    {
+                        return Err(proto_err(
+                            ErrorCode::Revoked,
+                            "Workflow belongs to a different token or caller.",
+                        )
+                        .into());
+                    }
+                    let rem = existing
+                        .expires_at
+                        .saturating_duration_since(ws.now())
+                        .as_secs()
+                        .max(1);
+                    return Ok(workflow_summary_json(
+                        &existing.manifest.id,
+                        rem,
+                        &existing.receipts,
+                    ));
                 }
-                if existing.token_id != grant.id
-                    || existing.uid != ctx.caller.uid
-                    || existing.os_sid != ctx.caller.os_sid
-                {
-                    return Err(proto_err(
-                        ErrorCode::Revoked,
-                        "Workflow belongs to a different token or caller.",
-                    )
-                    .into());
-                }
-                let rem = existing
-                    .expires_at
-                    .saturating_duration_since(ws.now())
-                    .as_secs()
-                    .max(1);
-                return Ok(workflow_summary_json(
-                    &existing.manifest.id,
-                    rem,
-                    &existing.receipts,
-                ));
             }
-        }
+            if ws.workflows.len() + ws.pending.len() >= MAX_WORKFLOWS
+                || ws.pending.contains(&pending_key)
+            {
+                return Err(proto_err(
+                    ErrorCode::Busy,
+                    "Maximum active reviewed workflows reached.",
+                )
+                .into());
+            }
+            ws.pending.insert(pending_key.clone());
+            PendingWorkflowGuard {
+                state: Arc::clone(&self.state),
+                key: pending_key,
+            }
+        };
 
         let is_enrollment = pending_workflow_draft.is_some();
         let has_cert = manifest.certificate_sha256.is_some();
         let (workflow_auto_approved, pending_cert_pin) = {
             let st = self.scoped.lock_state();
-            let curr_rev = st
-                .workspace
-                .credential_revision(manifest.vault, manifest.entry)
-                .unwrap_or_default();
             let mut cert_ok = true;
             let mut pending_pin: Option<PendingPinCommit> = None;
             if let Some(ref cert_fp) = manifest.certificate_sha256 {
@@ -404,20 +541,58 @@ impl WorkflowAccess {
                         generation: grant.generation,
                         vault_id: manifest.vault,
                         entry_id: manifest.entry,
-                        revision: curr_rev,
+                        revision: curr_rev.clone(),
                         origin: origin_url.clone(),
                         fingerprint: cert_fp.clone(),
                         expected,
                     });
                 }
             }
-            let auto_ok = !is_enrollment
-                && cert_ok
+            let steps_auto = manifest.steps.iter().all(|step| match step.kind {
+                WorkflowStepKind::Write => true,
+                WorkflowStepKind::Console => {
+                    st.workspace
+                        .scoped_auto_approval_enabled(ScopedAutoApprovalKey::GuestFirstUse)
+                        && st
+                            .workspace
+                            .guest_auto_approval_enabled(GuestAutoApprovalKey::ConsoleOpen)
+                }
+                WorkflowStepKind::Guest => {
+                    st.workspace
+                        .scoped_auto_approval_enabled(ScopedAutoApprovalKey::GuestFirstUse)
+                        && st
+                            .workspace
+                            .guest_auto_approval_enabled(GuestAutoApprovalKey::GuestRun)
+                }
+            });
+            let base_auto = cert_ok
                 && !st.workspace.requires_review(ReviewActionKey::UseHttps)
                 && !st.workspace.requires_review(ReviewActionKey::ReadResults)
                 && st
                     .workspace
-                    .scoped_auto_approval_enabled(ScopedAutoApprovalKey::Workflow);
+                    .scoped_auto_approval_enabled(ScopedAutoApprovalKey::Workflow)
+                && steps_auto;
+            let auto_ok = if !is_enrollment && grant.workflow.is_none() {
+                let has_standing_write = grant.scope.iter().any(|s| {
+                    row_matches_base(s)
+                        && s.use_revision.as_deref() == Some(curr_rev.as_str())
+                        && s.uses.contains(&CredentialUse::Https)
+                });
+                let expanded_scoped = st
+                    .workspace
+                    .token_auto_approval_enabled("auto_approve_expanded_scoped_actions");
+                (has_standing_write || expanded_scoped) && base_auto
+            } else {
+                !st.workspace.paused
+                    && !resume_access
+                    && st
+                        .workspace
+                        .token_auto_approval_enabled("auto_approve_tokens")
+                    && st
+                        .workspace
+                        .token_auto_approval_enabled("auto_approve_token_credential_uses")
+                    && base_auto
+            };
             (auto_ok, pending_pin)
         };
 
@@ -437,6 +612,7 @@ impl WorkflowAccess {
                     |t| {
                         t.workflow_review = true;
                         t.workflow_enrollment = is_enrollment;
+                        t.resume_access = resume_access;
                         t.trusts_certificate = has_cert;
                     },
                 )
@@ -447,8 +623,28 @@ impl WorkflowAccess {
         let wf_id_str = uuid_str(manifest.id);
         {
             let mut st = self.scoped.lock_state();
+            if st.workspace.session(manifest.vault).is_none() {
+                return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
+            }
+            if st
+                .workspace
+                .credential_revision(manifest.vault, manifest.entry)
+                .as_deref()
+                != Some(curr_rev.as_str())
+            {
+                return Err(proto_err(
+                    ErrorCode::Revoked,
+                    "Entry credentials changed during workflow review.",
+                )
+                .into());
+            }
             if let Some(draft) = pending_workflow_draft {
                 st.grants.issue_workflow(draft)?;
+                if resume_access {
+                    st.workspace.pause(false, false)?;
+                }
+            } else if st.workspace.paused {
+                return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
             }
             match st.activity.claim_workflow(&tok_str, &wf_id_str, &digest)? {
                 ClaimOutcome::Claimed => {}
@@ -472,6 +668,8 @@ impl WorkflowAccess {
                 event_id,
                 if workflow_auto_approved {
                     "Auto approved scoped workflow"
+                } else if is_enrollment {
+                    "Owner approved workflow-only token"
                 } else {
                     "Approved"
                 },
@@ -508,6 +706,7 @@ impl WorkflowAccess {
                     digest,
                     token_id: grant.id,
                     generation: grant.generation,
+                    credential_revision: curr_rev,
                     uid: ctx.caller.uid,
                     os_sid: ctx.caller.os_sid.clone(),
                     origin: origin_url,
@@ -529,31 +728,50 @@ impl WorkflowAccess {
         caller: &CallerIdentity,
         wf_id: Uuid,
     ) -> BrokerResult<Value> {
-        let mut ws = self.state.lock();
-        ws.prune();
-        let Some(rec) = ws.workflows.get(&wf_id) else {
-            return Err(proto_err(
-                ErrorCode::WorkflowUnavailable,
-                "Workflow is missing or expired.",
-            )
-            .into());
+        let (rec_snapshot, rem) = {
+            let mut ws = self.state.lock();
+            ws.prune();
+            let Some(rec) = ws.workflows.get(&wf_id) else {
+                return Err(proto_err(
+                    ErrorCode::WorkflowUnavailable,
+                    "Workflow is missing or expired.",
+                )
+                .into());
+            };
+            if rec.token_id != grant.id
+                || rec.generation != grant.generation
+                || rec.uid != caller.uid
+                || rec.os_sid != caller.os_sid
+            {
+                return Err(proto_err(ErrorCode::Revoked, "Workflow access was revoked.").into());
+            }
+            let rem = rec
+                .expires_at
+                .saturating_duration_since(ws.now())
+                .as_secs()
+                .max(1);
+            (rec.clone(), rem)
         };
-        if rec.token_id != grant.id
-            || rec.generation != grant.generation
-            || rec.uid != caller.uid
-            || rec.os_sid != caller.os_sid
         {
-            return Err(proto_err(ErrorCode::Revoked, "Workflow access was revoked.").into());
+            let st = self.scoped.lock_state();
+            if st.workspace.session(rec_snapshot.manifest.vault).is_none()
+                || st
+                    .workspace
+                    .credential_revision(rec_snapshot.manifest.vault, rec_snapshot.manifest.entry)
+                    .as_deref()
+                    != Some(rec_snapshot.credential_revision.as_str())
+            {
+                return Err(proto_err(
+                    ErrorCode::WorkflowUnavailable,
+                    "Workflow is unavailable because vault state or credentials changed.",
+                )
+                .into());
+            }
         }
-        let rem = rec
-            .expires_at
-            .saturating_duration_since(ws.now())
-            .as_secs()
-            .max(1);
         Ok(workflow_summary_json(
-            &uuid_str(rec.manifest.id),
+            &uuid_str(rec_snapshot.manifest.id),
             rem,
-            &rec.receipts,
+            &rec_snapshot.receipts,
         ))
     }
 
@@ -603,6 +821,23 @@ impl WorkflowAccess {
             // dependencies are enforced during resolve_step_bindings/substitute_text_captures.
             (rec.clone(), rec.manifest.steps[idx].clone())
         };
+
+        {
+            let st = self.scoped.lock_state();
+            if st.workspace.session(rec_snapshot.manifest.vault).is_none()
+                || st
+                    .workspace
+                    .credential_revision(rec_snapshot.manifest.vault, rec_snapshot.manifest.entry)
+                    .as_deref()
+                    != Some(rec_snapshot.credential_revision.as_str())
+            {
+                return Err(proto_err(
+                    ErrorCode::WorkflowUnavailable,
+                    "Workflow is unavailable because vault state or credentials changed.",
+                )
+                .into());
+            }
+        }
 
         let resolved_request = resolve_step_bindings(&step.request, &rec_snapshot.captures)?;
         let resolved_cmd = match step.command.as_deref() {
@@ -766,9 +1001,18 @@ impl WorkflowAccess {
             if st.workspace.session(rec.manifest.vault).is_none() {
                 return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
             }
-            st.workspace
+            let rev = st
+                .workspace
                 .credential_revision(rec.manifest.vault, rec.manifest.entry)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if rev != rec.credential_revision {
+                return Err(proto_err(
+                    ErrorCode::WorkflowUnavailable,
+                    "Workflow is unavailable because entry credentials changed.",
+                )
+                .into());
+            }
+            rev
         };
 
         let digest = sha256_hex(canonical_json_ascii(&descriptor)?.as_bytes());
@@ -809,27 +1053,48 @@ impl WorkflowAccess {
             id
         };
 
+        let allow_username = grant.scope.iter().any(|s| {
+            s.vault == rec.manifest.vault && s.entry == Some(rec.manifest.entry) && s.username
+        });
+        let mut pinned_certificates: Vec<(String, String)> = grant
+            .scope
+            .iter()
+            .filter(|s| {
+                s.vault == rec.manifest.vault
+                    && s.entry == Some(rec.manifest.entry)
+                    && s.use_revision.as_deref() == Some(curr_rev.as_str())
+            })
+            .flat_map(|s| s.result_certificates.iter())
+            .filter(|(orig, _)| orig == &rec.origin)
+            .cloned()
+            .collect();
+        if let Some(ref p) = rec.manifest.certificate_sha256 {
+            replace_origin_pin(&mut pinned_certificates, &rec.origin, p);
+        }
+
         let secret = self
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
             .await?;
         self.scoped
             .check_params_against_secrets(raw_req, secrets_out)?;
+        if !allow_username && !secret.username.is_empty() {
+            secrets_out.push(Zeroizing::new(secret.username.clone()));
+        }
         let resp = self
             .scoped
             .transport_backend()
             .https_results(HttpsResultRequest {
                 origin: rec.origin.clone(),
                 certificate_sha256: rec.manifest.certificate_sha256.clone(),
-                pinned_certificates: rec
-                    .manifest
-                    .certificate_sha256
-                    .as_ref()
-                    .map(|p| vec![(rec.origin.clone(), p.clone())])
-                    .unwrap_or_default(),
+                pinned_certificates,
                 descriptor,
                 upload: None,
                 session_cache_key: Some(tok_str.clone()),
+                vault_id: Some(vid_str.clone()),
+                entry_id: Some(eid_str.clone()),
+                use_revision: Some(curr_rev.clone()),
+                allow_username,
                 secret,
             })
             .await;

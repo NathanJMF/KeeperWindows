@@ -101,8 +101,7 @@ impl LocalPipeClient {
         &self.expected_server_sids
     }
 
-    /// Resolves the default trusted Windows Named Pipe server SIDs: the current user SID
-    /// and `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
+    /// Resolves the default trusted Windows Named Pipe server SID: the current desktop owner SID.
     #[cfg(windows)]
     pub fn default_expected_server_sids() -> Result<Vec<String>, CliError> {
         let owner_sid = keeper_win_sandbox::current_user_sid().map_err(|err| {
@@ -110,10 +109,7 @@ impl LocalPipeClient {
                 "Failed to resolve current Windows user SID for Named Pipe server authentication: {err}"
             ))
         })?;
-        Ok(vec![
-            owner_sid,
-            keeper_win_sandbox::paths::LOCAL_SYSTEM_SID.to_owned(),
-        ])
+        Ok(vec![owner_sid])
     }
 
     /// Creates a Windows Named Pipe client verifying that the broker server SID matches
@@ -540,12 +536,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_default_pipe_client_authenticates_owner_and_system_sids() {
+    fn windows_default_pipe_client_authenticates_owner_sid() {
         let owner_sid = keeper_win_sandbox::current_user_sid().unwrap();
-        let expected = vec![
-            owner_sid,
-            keeper_win_sandbox::paths::LOCAL_SYSTEM_SID.to_owned(),
-        ];
+        let expected = vec![owner_sid];
 
         let auth_client = LocalPipeClient::platform_default_authenticated().unwrap();
         assert_eq!(auth_client.expected_server_sids(), expected.as_slice());
