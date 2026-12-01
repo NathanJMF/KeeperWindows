@@ -467,12 +467,9 @@ async fn execute_pinned_https_inner(
     .await?;
 
     let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-    let uri: Uri = spec
-        .path_and_query
-        .parse()
-        .map_err(|_| TransportError::InvalidUsage("invalid HTTP request target URI".to_string()))?;
-
     let authority_host = format_host_header(&spec.destination.host, spec.destination.port);
+    let uri = build_request_uri(is_h2, &authority_host, &spec.path_and_query)?;
+
     let mut req_builder = Request::builder().method(spec.method.clone()).uri(uri);
     let headers_mut = req_builder.headers_mut().ok_or_else(|| {
         TransportError::Unavailable("failed to construct HTTP headers".to_string())
@@ -583,6 +580,26 @@ async fn execute_pinned_https_inner(
         body: decoded,
         certificate_fingerprint: presented_fp,
     })
+}
+
+fn build_request_uri(
+    is_h2: bool,
+    authority_host: &str,
+    path_and_query: &str,
+) -> Result<Uri, TransportError> {
+    // HTTP/2 requests require an absolute URI so hyper populates the mandatory `:scheme` and
+    // `:authority` pseudo-headers; HTTP/1.1 uses origin-form path-and-query plus a `Host` header.
+    if is_h2 {
+        format!("https://{authority_host}{path_and_query}")
+            .parse()
+            .map_err(|_| {
+                TransportError::InvalidUsage("invalid HTTP/2 request target URI".to_string())
+            })
+    } else {
+        path_and_query.parse().map_err(|_| {
+            TransportError::InvalidUsage("invalid HTTP request target URI".to_string())
+        })
+    }
 }
 
 fn format_host_header(host: &str, port: u16) -> String {
@@ -917,4 +934,46 @@ pub fn method_allows_body(method: &Method) -> bool {
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http2_request_uri_includes_scheme_and_authority() {
+        let h2_default = build_request_uri(
+            true,
+            &format_host_header("api.github.com", 443),
+            "/repos/NathanJMF/KeeperWindows?per_page=1",
+        )
+        .unwrap();
+        assert_eq!(h2_default.scheme_str(), Some("https"));
+        assert_eq!(
+            h2_default.authority().map(|a| a.as_str()),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            h2_default.path_and_query().map(|pq| pq.as_str()),
+            Some("/repos/NathanJMF/KeeperWindows?per_page=1")
+        );
+
+        let h2_custom_port =
+            build_request_uri(true, &format_host_header("::1", 8443), "/v1/health").unwrap();
+        assert_eq!(h2_custom_port.scheme_str(), Some("https"));
+        assert_eq!(
+            h2_custom_port.authority().map(|a| a.as_str()),
+            Some("[::1]:8443")
+        );
+
+        let h1 = build_request_uri(
+            false,
+            &format_host_header("api.github.com", 443),
+            "/repos/NathanJMF/KeeperWindows",
+        )
+        .unwrap();
+        assert_eq!(h1.scheme_str(), None);
+        assert_eq!(h1.authority(), None);
+        assert_eq!(h1.path(), "/repos/NathanJMF/KeeperWindows");
+    }
 }
