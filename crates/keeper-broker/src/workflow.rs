@@ -1071,27 +1071,73 @@ impl WorkflowAccess {
             replace_origin_pin(&mut pinned_certificates, &rec.origin, p);
         }
 
-        let secret = self
+        let fail_pending = |detail: &str| {
+            let st = self.scoped.lock_state();
+            let _ = st
+                .activity
+                .advance_write(&tok_str, &rec_str, "pending", "not_sent", None, None);
+            let _ = st.activity.finish(
+                event_id,
+                FinishActivity {
+                    outcome: "Failed",
+                    detail: Some(detail),
+                    ..Default::default()
+                },
+            );
+        };
+
+        let secret = match self
             .scoped
             .load_secret_material(rec.manifest.vault, rec.manifest.entry, false, secrets_out)
-            .await?;
-        self.scoped
-            .check_params_against_secrets(raw_req, secrets_out)?;
+            .await
+        {
+            Ok(secret) => secret,
+            Err(err) => {
+                fail_pending("Secret material unavailable before workflow write dispatch.");
+                return Err(err);
+            }
+        };
+        if let Err(err) = self
+            .scoped
+            .check_params_against_secrets(raw_req, secrets_out)
+        {
+            fail_pending("Workflow write parameters contained protected credential material.");
+            return Err(err);
+        }
         if !allow_username && !secret.username.is_empty() {
             secrets_out.push(Zeroizing::new(secret.username.clone()));
         }
-        // Atomically re-verify live vault session + credential revision AND transition the
-        // one-time write receipt from `pending` -> `dispatching` right before the HTTPS call.
-        // A rejected check leaves the receipt untouched instead of stranded in `dispatching`.
+        // Atomically re-verify live grant, live vault session, and credential revision AND
+        // transition the one-time write receipt from `pending` -> `dispatching` right before
+        // the HTTPS call. Any pre-dispatch rejection transitions `pending` -> `not_sent`
+        // (matching Linux `scoped_broker.py:792`) so receipts are never stranded.
         {
             let st = self.scoped.lock_state();
-            if st.workspace.session(rec.manifest.vault).is_none()
+            let now = keeper_policy::now_unix_secs();
+            let grant_live = st.grants.get(grant.id).is_some_and(|live| {
+                live.generation == grant.generation && GrantStore::is_active(Some(live), now)
+            });
+            if !grant_live
+                || st.workspace.session(rec.manifest.vault).is_none()
                 || st
                     .workspace
                     .credential_revision(rec.manifest.vault, rec.manifest.entry)
                     .as_deref()
                     != Some(rec.credential_revision.as_str())
             {
+                let _ = st
+                    .activity
+                    .advance_write(&tok_str, &rec_str, "pending", "not_sent", None, None);
+                let _ = st.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Failed",
+                        detail: Some(
+                            "Workflow grant, vault state, or credentials changed before dispatch.",
+                        ),
+                        ..Default::default()
+                    },
+                );
                 return Err(proto_err(
                     ErrorCode::WorkflowUnavailable,
                     "Workflow is unavailable because vault state or credentials changed.",
@@ -1140,7 +1186,32 @@ impl WorkflowAccess {
                 }
                 let mut captured_for_step: Option<CaptureValue> = None;
                 if step.capture_id {
-                    let cap = extract_capture_value(&res.payload)?;
+                    let cap = match extract_capture_value(&res.payload) {
+                        Ok(cap) => cap,
+                        Err(err) => {
+                            let st = self.scoped.lock_state();
+                            let _ = st.activity.advance_write(
+                                &tok_str,
+                                &rec_str,
+                                "dispatching",
+                                "uncertain",
+                                Some(res.status as i64),
+                                None,
+                            );
+                            let _ = st.activity.finish(
+                                event_id,
+                                FinishActivity {
+                                    outcome: "Failed",
+                                    status: Some(res.status as i64),
+                                    detail: Some(
+                                        "Workflow write succeeded but capture extraction failed.",
+                                    ),
+                                    ..Default::default()
+                                },
+                            );
+                            return Err(err);
+                        }
+                    };
                     if let Some(ref expected) = step.expected_id {
                         if expected != &cap {
                             let st = self.scoped.lock_state();

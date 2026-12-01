@@ -648,42 +648,46 @@ pub mod windows_scm {
     }
 }
 
-/// Queries Windows Service Control Manager (`sc.exe query <service_name>`) to distinguish
-/// unambiguously between an installed service (`Ok(true)`), a non-existent service
-/// (`ERROR_SERVICE_DOES_NOT_EXIST` / exit code `1060` -> `Ok(false)`), and an unexpected SCM
-/// query error (`Err(...)`), so callers never silently downgrade on SCM failures.
+/// Queries Windows Service Control Manager directly via native Win32 `OpenSCManagerW` +
+/// `OpenServiceW` (no subprocess or environment variable lookup) to distinguish unambiguously
+/// between an installed service (`Ok(true)`), a non-existent service
+/// (`ERROR_SERVICE_DOES_NOT_EXIST` -> `Ok(false)`), and an unexpected SCM error (`Err(...)`),
+/// so callers never silently downgrade on SCM failures or env spoofing.
 #[cfg(windows)]
 pub fn is_windows_service_installed(service_name: &str) -> Result<bool> {
-    use std::os::windows::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, WIN32_ERROR};
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+    };
 
     if service_name.trim().is_empty() || service_name.contains('\0') {
         return Err(SandboxError::Service("invalid Windows service name".into()));
     }
-    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let sc_exe = Path::new(&system_root).join("System32").join("sc.exe");
-    let status = Command::new(&sc_exe)
-        .args(["query", service_name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
+    let name_w: Vec<u16> = service_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map_err(|e| {
             SandboxError::Service(format!(
-                "failed to query SCM for service '{service_name}': {e}"
+                "OpenSCManagerW failed while checking service '{service_name}': {e}"
             ))
         })?;
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(false),
-        other => Err(SandboxError::Service(format!(
-            "sc.exe query '{service_name}' returned unexpected exit code {other:?}"
+    let result = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+        Ok(svc) => {
+            let _ = unsafe { CloseServiceHandle(svc) };
+            Ok(true)
+        }
+        Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+            Ok(false)
+        }
+        Err(err) => Err(SandboxError::Service(format!(
+            "OpenServiceW failed for '{service_name}': {err}"
         ))),
-    }
+    };
+    let _ = unsafe { CloseServiceHandle(scm) };
+    result
 }
 
 #[cfg(test)]

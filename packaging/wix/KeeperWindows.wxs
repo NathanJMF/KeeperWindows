@@ -106,13 +106,15 @@
       Impersonate="no"
       Return="ignore" />
 
-    <!-- Harden C:\ProgramData\Keeper recursively (skipping runner-profiles which SetRunnerProfilesAcl locks down):
-         reject reparse points, take ownership via SYSTEM, purge all stale/attacker ACEs with /reset,
-         apply explicit root ACLs, reset children to inherit, and hand final ownership to Administrators. -->
+    <!-- Harden C:\ProgramData\Keeper recursively BEFORE InstallFiles copies keeper-prompt.exe (skipping
+         runner-profiles which SetRunnerProfilesAcl locks down): create root if absent, reject reparse points,
+         take ownership via SYSTEM, purge all stale/attacker ACEs with /reset, apply explicit root ACLs,
+         reset children to inherit, hand final ownership to Administrators, and wipe any pre-planted files
+         in bin\ so MSI's unversioned-file mtime rule can never preserve an attacker-planted helper binary. -->
     <CustomAction
       Id="SetProgramDataAcl"
       Directory="System64Folder"
-      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($p, $isRoot) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /reset /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($isRoot) [\{] &amp; &apos;[System64Folder]icacls.exe&apos; $p /inheritance:r /grant:r &apos;*S-1-5-18:(OI)(CI)F&apos; &apos;*S-1-5-32-544:(OI)(CI)F&apos; &apos;*S-1-5-32-545:(OI)(CI)RX&apos; &apos;*S-1-15-2-1:(OI)(CI)RX&apos; | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}] ; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-32-544&apos; /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | ForEach-Object [\{] if ($isRoot -and ($_.Name -ieq &apos;runner-profiles&apos;)) [\{] if (($_.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] [\}] else [\{] Harden-Tree $_.FullName $false [\}] [\}] [\}] [\}] ; $root = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if (-not $root -or ((Split-Path -Leaf $root) -ine &apos;Keeper&apos;)) [\{] exit 1 [\}] ; Harden-Tree $root $true; exit 0"'
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($p, $isRoot) [\{] $it = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (($it.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] ; &amp; &apos;[System64Folder]takeown.exe&apos; /F $p 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /grant &apos;*S-1-5-18:F&apos; /Q 2&gt;$null | Out-Null; &amp; &apos;[System64Folder]icacls.exe&apos; $p /reset /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($isRoot) [\{] &amp; &apos;[System64Folder]icacls.exe&apos; $p /inheritance:r /grant:r &apos;*S-1-5-18:(OI)(CI)F&apos; &apos;*S-1-5-32-544:(OI)(CI)F&apos; &apos;*S-1-5-32-545:(OI)(CI)RX&apos; &apos;*S-1-15-2-1:(OI)(CI)RX&apos; | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}] ; &amp; &apos;[System64Folder]icacls.exe&apos; $p /setowner &apos;*S-1-5-32-544&apos; /Q | Out-Null; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] ; if ($it.PSIsContainer) [\{] Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | ForEach-Object [\{] if ($isRoot -and ($_.Name -ieq &apos;runner-profiles&apos;)) [\{] if (($_.Attributes -band [\[]IO.FileAttributes[\]]::ReparsePoint) -ne 0) [\{] exit 1 [\}] [\}] else [\{] Harden-Tree $_.FullName $false [\}] [\}] [\}] [\}] ; $root = &apos;[KeeperProgramDataDir]&apos;.TrimEnd(&apos;\&apos;); if (-not $root -or ((Split-Path -Leaf $root) -ine &apos;Keeper&apos;)) [\{] exit 1 [\}] ; if (-not (Test-Path -LiteralPath $root)) [\{] New-Item -ItemType Directory -Force -Path $root | Out-Null [\}] ; Harden-Tree $root $true; $bin = Join-Path $root &apos;bin&apos;; if (Test-Path -LiteralPath $bin) [\{] Get-ChildItem -LiteralPath $bin -Force -File -ErrorAction Stop | ForEach-Object [\{] [\[]IO.File[\]]::SetAttributes($_.FullName, [\[]IO.FileAttributes[\]]::Normal); [\[]IO.File[\]]::Delete($_.FullName) [\}] [\}] ; exit 0"'
       Execute="deferred"
       Impersonate="no"
       Return="check" />
@@ -165,7 +167,7 @@
     <InstallExecuteSequence>
       <Custom Action="StopKeeperDesktopImmediate" Before="InstallValidate" />
       <Custom Action="StopKeeperDesktopDeferred" After="StopServices" />
-      <Custom Action="SetProgramDataAcl" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="SetProgramDataAcl" Before="InstallFiles" Condition='NOT REMOVE="ALL"' />
       <Custom Action="ConfigureRunnerServiceSid" After="InstallServices" Condition='NOT REMOVE="ALL"' />
       <Custom Action="SetRunnerProfilesAcl" After="ConfigureRunnerServiceSid" Condition='NOT REMOVE="ALL"' />
       <Custom Action="ResolveInteractiveOwnerSid" After="SetRunnerProfilesAcl" Condition='NOT REMOVE="ALL" AND NOT KEEPER_OWNER_SID_EXPLICIT' />
@@ -260,6 +262,7 @@
 
     <ComponentGroup Id="KeeperPromptProgramDataComponents" Directory="KeeperProgramDataBinDir">
       <Component Id="KeeperPromptProgramDataComponent" Guid="6E1B8504-2F5C-4139-B5E7-83C036254E55">
+        <RemoveFile Id="RemovePreExistingPrompt" Name="*" On="install" />
         <File
           Id="KeeperPromptProgramDataExe"
           Name="keeper-prompt.exe"

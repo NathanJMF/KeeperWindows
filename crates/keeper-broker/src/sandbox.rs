@@ -888,29 +888,81 @@ mod windows_exec {
     }
 
     fn resolve_keeper_prompt_exe() -> Result<PathBuf, String> {
-        let mut candidates = Vec::new();
-        if let Ok(program_data) = std::env::var("ProgramData") {
-            let trimmed = program_data.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
-                candidates.push(PathBuf::from(trimmed).join(r"Keeper\bin\keeper-prompt.exe"));
-            }
-        }
-        candidates.push(PathBuf::from(
-            r"C:\ProgramData\Keeper\bin\keeper-prompt.exe",
-        ));
+        use keeper_win_sandbox::paths::TrustedRootConfig;
+
+        // 1. Check whether a trusted installation copy exists under %ProgramFiles%\Keeper (or
+        //    next to current_exe() inside a trusted system root) so we can pin the SHA-256 of
+        //    any %ProgramData%\Keeper\bin\keeper-prompt.exe copy to the shipped binary.
+        let system_roots = TrustedRootConfig::from_env()
+            .unwrap_or_else(|_| TrustedRootConfig::default_windows_roots());
+        let mut trusted_ref_candidates = Vec::new();
         if let Ok(curr) = std::env::current_exe() {
             if let Some(dir) = curr.parent() {
-                candidates.push(dir.join("keeper-prompt.exe"));
+                trusted_ref_candidates.push(dir.join("keeper-prompt.exe"));
             }
         }
         if let Ok(pf) = std::env::var("ProgramFiles") {
             let trimmed = pf.trim();
             if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
-                candidates.push(PathBuf::from(trimmed).join(r"Keeper\keeper-prompt.exe"));
+                trusted_ref_candidates
+                    .push(PathBuf::from(trimmed).join(r"Keeper\keeper-prompt.exe"));
+            }
+        }
+        trusted_ref_candidates.push(PathBuf::from(r"C:\Program Files\Keeper\keeper-prompt.exe"));
+
+        let mut trusted_ref: Option<(PathBuf, String)> = None;
+        for ref_cand in &trusted_ref_candidates {
+            if let Some(s) = ref_cand.to_str() {
+                if let Ok(verified) = verify_trusted_executable(s, &system_roots) {
+                    trusted_ref =
+                        Some((PathBuf::from(&verified.canonical_path), verified.sha256_hex));
+                    break;
+                }
             }
         }
 
-        for candidate in candidates {
+        // 2. Prefer %ProgramData%\Keeper\bin\keeper-prompt.exe (readable by AppContainers) ONLY
+        //    when its owner, DACL, and reparse-free parent chain pass strict admin-owned
+        //    verification AND (when a trusted Program Files copy exists) its SHA-256 matches
+        //    the shipped binary byte-for-byte.
+        let mut pd_roots = Vec::new();
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            let trimmed = program_data.trim().trim_end_matches(['\\', '/']);
+            if !trimmed.is_empty() && !trimmed.starts_with(r"\\") {
+                pd_roots.push(format!(r"{trimmed}\Keeper"));
+            }
+        }
+        if !pd_roots
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(r"C:\ProgramData\Keeper"))
+        {
+            pd_roots.push(r"C:\ProgramData\Keeper".to_owned());
+        }
+        for pd_root in pd_roots {
+            let candidate = PathBuf::from(&pd_root).join(r"bin\keeper-prompt.exe");
+            let Some(cand_str) = candidate.to_str() else {
+                continue;
+            };
+            let Ok(pd_cfg) = TrustedRootConfig::new(vec![pd_root]) else {
+                continue;
+            };
+            let Ok(verified) = verify_trusted_executable(cand_str, &pd_cfg) else {
+                continue;
+            };
+            if let Some((_, ref expected_sha)) = trusted_ref {
+                if !verified.sha256_hex.eq_ignore_ascii_case(expected_sha) {
+                    continue;
+                }
+            }
+            return Ok(PathBuf::from(verified.canonical_path));
+        }
+
+        // 3. Fall back to the verified trusted Program Files copy, or local sibling binary for
+        //    uninstalled dev/test checkouts.
+        if let Some((path, _)) = trusted_ref {
+            return Ok(path);
+        }
+        for candidate in trusted_ref_candidates {
             let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
                 continue;
             };
@@ -923,7 +975,10 @@ mod windows_exec {
             return Ok(candidate);
         }
 
-        Err("keeper-prompt.exe helper binary was not found.".to_owned())
+        Err(
+            "keeper-prompt.exe helper binary was not found or failed integrity verification."
+                .to_owned(),
+        )
     }
 
     fn open_inheritable_nul() -> Result<WinHandleGuard, String> {

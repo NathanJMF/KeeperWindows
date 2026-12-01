@@ -133,15 +133,17 @@ Section "Keeper Core Binaries" SecCore
   File "${SKILL_DIR}\SKILL.md"
   SetOutPath "$INSTDIR"
 
-  ; Also install keeper-prompt.exe at C:\ProgramData\Keeper\bin\keeper-prompt.exe for AppContainer sandbox lookups
-  SetOutPath "$COMMONAPPDATA\Keeper\bin"
-  File "${BIN_DIR}\keeper-prompt.exe"
+  ; Harden $COMMONAPPDATA\Keeper BEFORE writing keeper-prompt.exe (commands kept well under NSIS 1024-char limit)
+  CreateDirectory "$COMMONAPPDATA\Keeper\bin"
   CreateDirectory "$COMMONAPPDATA\Keeper\runner-profiles"
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($$p, $$isRoot) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction Stop; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /reset /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$isRoot) { & \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" \"*S-1-15-2-1:(OI)(CI)RX\" | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE } }; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction Stop | ForEach-Object { if ($$isRoot -and ($$_.Name -ieq \"runner-profiles\")) { if (($$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 } } else { Harden-Tree $$_.FullName $$false } } } }; $$root = \"$COMMONAPPDATA\Keeper\"; if ((Split-Path -Leaf $$root) -ine \"Keeper\") { exit 1 }; Harden-Tree $$root $$true; exit 0"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function H($$p,$$r){$$i=gi -Lit $$p -Fo -EA Stop;if($$i.Attributes-band 1024){exit 1};& \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /reset /Q|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE};if($$r){& \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" \"*S-1-15-2-1:(OI)(CI)RX\"|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE}};& \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE};if($$i.PSIsContainer){gci -Lit $$p -Fo -EA Stop|%{if($$r-and $$_.Name-ieq\"runner-profiles\"){if($$_.Attributes-band 1024){exit 1}}else{H $$_.FullName 0}}}};H \"$COMMONAPPDATA\Keeper\" 1;exit 0"'
   Pop $0
   ${If} $0 != "0"
     Abort "Failed to harden $COMMONAPPDATA\Keeper ownership and ACLs (exit code $0)."
   ${EndIf}
+  Delete "$COMMONAPPDATA\Keeper\bin\keeper-prompt.exe"
+  SetOutPath "$COMMONAPPDATA\Keeper\bin"
+  File "${BIN_DIR}\keeper-prompt.exe"
   SetOutPath "$INSTDIR"
 
   ; Register Start Menu shortcut for Keeper
@@ -195,7 +197,7 @@ Section "Keeper Core Binaries" SecCore
 
   nsExec::ExecToLog '"$SYSDIR\sc.exe" sidtype ${RUNNER_SERVICE_NAME} unrestricted'
   Pop $0
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Harden-Tree($$p, $$isRoot) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction Stop; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 1 }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /reset /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$isRoot) { & \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*${RUNNER_SERVICE_SID}:(OI)(CI)F\" | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE } }; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q | Out-Null; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction Stop | ForEach-Object { Harden-Tree $$_.FullName $$false } } }; $$root = \"$COMMONAPPDATA\Keeper\runner-profiles\"; if ((Split-Path -Leaf $$root) -ine \"runner-profiles\") { exit 1 }; Harden-Tree $$root $$true; exit 0"'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function H($$p,$$r){$$i=gi -Lit $$p -Fo -EA Stop;if($$i.Attributes-band 1024){exit 1};& \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /reset /Q|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE};if($$r){& \"$SYSDIR\icacls.exe\" $$p /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*${RUNNER_SERVICE_SID}:(OI)(CI)F\"|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE}};& \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q|Out-Null;if($$LASTEXITCODE){exit $$LASTEXITCODE};if($$i.PSIsContainer){gci -Lit $$p -Fo -EA Stop|%{H $$_.FullName 0}}};H \"$COMMONAPPDATA\Keeper\runner-profiles\" 1;exit 0"'
   Pop $0
   ${If} $0 != "0"
     Abort "Failed to harden $COMMONAPPDATA\Keeper\runner-profiles ownership and ACLs (exit code $0)."
@@ -291,8 +293,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   ; Completely remove $COMMONAPPDATA\Keeper including NT SERVICE\KeeperRunner-owned token files
-  ; using reparse-safe direct .NET deletion (never Remove-Item -Recurse)
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function Remove-TreeSafe($$p) { $$it = Get-Item -LiteralPath $$p -Force -ErrorAction SilentlyContinue; if (-not $$it) { return }; if (($$it.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { try { if ($$it.PSIsContainer) { [IO.Directory]::Delete($$p, $$false) } else { [IO.File]::Delete($$p) } } catch {}; return }; & \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q 2>$$null | Out-Null; & \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null | Out-Null; if ($$it.PSIsContainer) { Get-ChildItem -LiteralPath $$p -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-TreeSafe $$_.FullName }; try { [IO.Directory]::Delete($$p, $$false) } catch {} } else { try { [IO.File]::SetAttributes($$p, [IO.FileAttributes]::Normal) } catch {}; try { [IO.File]::Delete($$p) } catch {} } }; $$pd = \"$COMMONAPPDATA\Keeper\"; if ($$pd -and ((Split-Path -Leaf $$pd) -ieq \"Keeper\") -and (Test-Path -LiteralPath $$pd)) { Remove-TreeSafe $$pd }"'
+  ; using reparse-safe direct .NET deletion (never Remove-Item -Recurse; < 1024-char NSIS string limit)
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "function R($$p){$$i=gi -Lit $$p -Fo -EA 0;if(!$$i){return};if($$i.Attributes-band 1024){try{if($$i.PSIsContainer){[IO.Directory]::Delete($$p,0)}else{[IO.File]::Delete($$p)}}catch{};return};& \"$SYSDIR\takeown.exe\" /F $$p /A 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /setowner \"*S-1-5-32-544\" /Q 2>$$null|Out-Null;& \"$SYSDIR\icacls.exe\" $$p /grant \"*S-1-5-32-544:F\" /Q 2>$$null|Out-Null;if($$i.PSIsContainer){gci -Lit $$p -Fo -EA 0|%{R $$_.FullName};try{[IO.Directory]::Delete($$p,0)}catch{}}else{try{[IO.File]::SetAttributes($$p,128);[IO.File]::Delete($$p)}catch{}}};$$d=\"$COMMONAPPDATA\Keeper\";if((Split-Path -Leaf $$d)-ieq\"Keeper\"-and(Test-Path -Lit $$d)){R $$d}"'
   Pop $0
 
   ; Remove registry keys
