@@ -2,6 +2,7 @@
 //! verification, and SHA-256 digest computation.
 
 use std::io::Read;
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -40,30 +41,41 @@ pub struct TrustedRootConfig {
 }
 
 impl TrustedRootConfig {
-    /// Default standard Windows trusted installation roots (`System32`, `Program Files`, `Program Files (x86)`).
+    /// Default standard Windows trusted installation roots (`System32`, `SysWOW64`,
+    /// `Program Files`, `Program Files (x86)`).
     pub fn default_windows_roots() -> Self {
         Self {
             roots: vec![
                 r"C:\Windows\System32".to_owned(),
+                r"C:\Windows\SysWOW64".to_owned(),
                 r"C:\Program Files".to_owned(),
                 r"C:\Program Files (x86)".to_owned(),
             ],
         }
     }
 
-    /// Builds trusted roots from `%SystemRoot%`, `%ProgramFiles%`, and `%ProgramFiles(x86)%`,
-    /// validating each root path and falling back safely when unset.
+    /// Builds trusted roots from `%SystemRoot%` (`System32` + `SysWOW64`), `%ProgramFiles%`,
+    /// and `%ProgramFiles(x86)%`, validating each root path and falling back safely when unset.
     pub fn from_env() -> Result<Self> {
         let mut roots = Vec::new();
+        let mut push_unique = |candidate: String| {
+            if !roots
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&candidate))
+            {
+                roots.push(candidate);
+            }
+        };
         if let Ok(sys_root) = std::env::var("SystemRoot") {
             let trimmed = sys_root.trim_end_matches(['\\', '/']);
-            roots.push(normalize_root_path(&format!(r"{trimmed}\System32"))?);
+            push_unique(normalize_root_path(&format!(r"{trimmed}\System32"))?);
+            push_unique(normalize_root_path(&format!(r"{trimmed}\SysWOW64"))?);
         }
         if let Ok(pf) = std::env::var("ProgramFiles") {
-            roots.push(normalize_root_path(&pf)?);
+            push_unique(normalize_root_path(&pf)?);
         }
         if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            roots.push(normalize_root_path(&pf86)?);
+            push_unique(normalize_root_path(&pf86)?);
         }
         if roots.is_empty() {
             return Ok(Self::default_windows_roots());
@@ -348,6 +360,53 @@ pub fn sha256_reader<R: Read>(mut reader: R) -> Result<(u64, String)> {
     Ok((total, hex::encode(hasher.finalize())))
 }
 
+/// Returns the canonical Windows SID string (`S-1-...`) of the current process's user token.
+///
+/// Centralizes current-user SID resolution so downstream crates (`keeper-broker`, `keeper-cli`,
+/// `keeper-mcp`, `keeper-ui`, `keeper-policy`) do not duplicate raw unsafe Win32 FFI.
+pub fn current_user_sid() -> Result<String> {
+    #[cfg(windows)]
+    {
+        windows_paths::current_process_user_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(SandboxError::Ipc(
+            "current_user_sid is only available on Windows".into(),
+        ))
+    }
+}
+
+/// Applies owner-only filesystem permissions to `path` (file or directory):
+/// - On Windows: sets a protected NTFS DACL (`PROTECTED_DACL_SECURITY_INFORMATION`) granting
+///   full access (`FA`) exclusively to the current user SID (with `OICI` inheritance on
+///   directories) and stripping all inherited ACEs.
+/// - On Unix: sets POSIX mode `0o700` for directories and `0o600` for files.
+pub fn restrict_path_to_owner(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_paths::apply_owner_only_dacl(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(SandboxError::InvalidPath(
+                "refusing to change permissions on a symlink".into(),
+            ));
+        }
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Result of canonicalizing and verifying a Windows trusted executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedExecutable {
@@ -367,21 +426,24 @@ pub mod windows_paths {
     //! checks, `GetSecurityInfo` owner/DACL audit, and handle-based SHA-256 computation).
 
     use std::ffi::c_void;
+    use std::path::Path;
 
     use sha2::{Digest, Sha256};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, HANDLE, HLOCAL,
+        CloseHandle, LocalFree, BOOL, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, HANDLE, HLOCAL,
         INVALID_HANDLE_VALUE, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation,
-        IsValidSid, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL,
-        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        AclSizeInformation, GetAce, GetAclInformation, GetLengthSid, GetSecurityDescriptorDacl,
+        GetTokenInformation, IsValidSid, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE,
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, ReadFile,
@@ -472,7 +534,7 @@ pub mod windows_paths {
         Ok(s)
     }
 
-    fn current_process_user_sid() -> Result<String> {
+    pub(super) fn current_process_user_sid() -> Result<String> {
         let mut token_raw = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) }.map_err(
             |e| SandboxError::UntrustedExecutable(format!("OpenProcessToken failed: {e}")),
@@ -502,6 +564,72 @@ pub mod windows_paths {
 
         let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
         sid_to_string(token_user.User.Sid)
+    }
+
+    /// Applies a protected owner-only NTFS DACL (`D:P(A;[OICI;]FA;;;<OwnerSID>)`) to `path`.
+    pub(super) fn apply_owner_only_dacl(path: &Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(SandboxError::InvalidPath(
+                "refusing to apply NTFS DACL to a symlink".into(),
+            ));
+        }
+
+        let owner_sid = current_process_user_sid()?;
+        let sddl = if meta.is_dir() {
+            format!("D:P(A;OICI;FA;;;{owner_sid})")
+        } else {
+            format!("D:P(A;;FA;;;{owner_sid})")
+        };
+
+        let sddl_w = to_wide_null(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .map_err(|e| {
+            SandboxError::InvalidPath(format!(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"
+            ))
+        })?;
+        let _sd_guard = LocalSdGuard(sd);
+
+        let mut dacl_present = BOOL(0);
+        let mut pdacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = BOOL(0);
+        unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut pdacl, &mut dacl_defaulted)
+        }
+        .map_err(|e| SandboxError::InvalidPath(format!("GetSecurityDescriptorDacl failed: {e}")))?;
+        if !dacl_present.as_bool() || pdacl.is_null() {
+            return Err(SandboxError::InvalidPath(
+                "owner-only SDDL produced an empty DACL".into(),
+            ));
+        }
+
+        let path_w = to_wide_null(&path.to_string_lossy());
+        let err = unsafe {
+            SetNamedSecurityInfoW(
+                PCWSTR(path_w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                PSID::default(),
+                PSID::default(),
+                Some(pdacl),
+                None,
+            )
+        };
+        if err != WIN32_ERROR(0) {
+            return Err(SandboxError::InvalidPath(format!(
+                "SetNamedSecurityInfoW failed: {err:?}"
+            )));
+        }
+        Ok(())
     }
 
     fn final_path_from_handle(handle: HANDLE) -> Result<String> {
@@ -971,5 +1099,26 @@ mod tests {
         assert_eq!(len, data.len() as u64);
         assert_eq!(streamed, expected);
         assert_eq!(expected.len(), 64);
+    }
+
+    #[test]
+    fn trusted_roots_include_syswow64_and_restrict_path_to_owner_works() {
+        let roots = TrustedRootConfig::default_windows_roots();
+        assert!(is_within_trusted_root(
+            r"C:\Windows\SysWOW64\cmd.exe",
+            roots.roots()
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secret.json");
+        std::fs::write(&file, b"{}").unwrap();
+        restrict_path_to_owner(dir.path()).unwrap();
+        restrict_path_to_owner(&file).unwrap();
+
+        #[cfg(windows)]
+        {
+            let sid = current_user_sid().unwrap();
+            assert!(validate_windows_sid(&sid).is_ok());
+        }
     }
 }

@@ -265,11 +265,23 @@ export interface ToggleOptionMeta {
 }
 
 export interface AgentClientSnippetDto {
+  id?: string;
   key: string;
   label: string;
   skill_path: string;
   mcp_path: string | null;
   installed: boolean;
+  configured?: boolean;
+  skill_installed?: boolean;
+  mcp_configured?: boolean;
+}
+
+export interface ClientIntegrationInstallResult {
+  client_id: string;
+  configured: boolean;
+  skill_installed?: boolean;
+  mcp_configured?: boolean;
+  message: string;
 }
 
 export interface AccessSettingsDto {
@@ -303,6 +315,7 @@ export interface AccessSettingsDto {
   mcp_command: string;
   mcp_json_snippet: string;
   codex_toml_snippet: string;
+  vscode_mcp_json_snippet?: string;
   agent_clients: AgentClientSnippetDto[];
 }
 

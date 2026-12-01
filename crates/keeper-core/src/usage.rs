@@ -555,33 +555,39 @@ pub struct WindowsTrustedRoots {
 
 impl Default for WindowsTrustedRoots {
     fn default() -> Self {
-        Self {
-            roots: vec![
-                r"C:\Windows\System32".to_owned(),
-                r"C:\Program Files".to_owned(),
-                r"C:\Program Files (x86)".to_owned(),
-            ],
-        }
+        Self::from_env()
     }
 }
 
 impl WindowsTrustedRoots {
-    /// Builds trusted roots from `%SystemRoot%`, `%ProgramFiles%`, and `%ProgramFiles(x86)%`
-    /// when set to canonical drive paths, falling back to standard `C:\...` defaults.
+    /// Builds trusted roots from `%SystemRoot%` (`System32` and `SysWOW64`), `%ProgramFiles%`,
+    /// and `%ProgramFiles(x86)%` when set to canonical drive paths, falling back to standard
+    /// `C:\...` defaults.
     pub fn from_env() -> Self {
-        let mut roots = Vec::with_capacity(3);
+        let mut roots = Vec::with_capacity(4);
+        let mut push_unique = |candidate: String| {
+            let trimmed = candidate.trim_end_matches('\\').to_owned();
+            if !roots
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&trimmed))
+            {
+                roots.push(trimmed);
+            }
+        };
         let sysroot = env::var("SystemRoot")
             .ok()
             .filter(|v| is_canonical_windows_dir(v))
             .unwrap_or_else(|| r"C:\Windows".to_owned());
-        roots.push(format!("{sysroot}\\System32"));
-        roots.push(
+        let sysroot = sysroot.trim_end_matches('\\');
+        push_unique(format!("{sysroot}\\System32"));
+        push_unique(format!("{sysroot}\\SysWOW64"));
+        push_unique(
             env::var("ProgramFiles")
                 .ok()
                 .filter(|v| is_canonical_windows_dir(v))
                 .unwrap_or_else(|| r"C:\Program Files".to_owned()),
         );
-        roots.push(
+        push_unique(
             env::var("ProgramFiles(x86)")
                 .ok()
                 .filter(|v| is_canonical_windows_dir(v))
@@ -797,6 +803,7 @@ pub struct ResultProjection {
 }
 
 /// Agent-supplied credential usage descriptor (`agent_cli.py:USE_TYPES`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UsageDescriptor {
@@ -929,10 +936,7 @@ impl UsageDescriptor {
                                 "Basic and Bearer requests set Authorization automatically",
                             ));
                         }
-                        if headers
-                            .values()
-                            .any(|v| v.contains("{{password}}") || v.contains("{{username}}"))
-                        {
+                        if headers.values().any(|v| v.contains("{{") || v.contains("}}")) {
                             return Err(UsageError::InvalidUsage(
                                 "Basic and Bearer headers cannot embed credential references",
                             ));
@@ -946,21 +950,26 @@ impl UsageDescriptor {
                                 "JSON request bodies set Content-Type automatically",
                             ));
                         }
-                        let mut has_password_ref =
-                            headers.values().any(|v| v.contains("{{password}}"));
+                        let mut refs = BTreeSet::new();
+                        for (k, v) in headers {
+                            if k.contains("{{") || k.contains("}}") {
+                                return Err(UsageError::InvalidUsage(
+                                    "credential references belong in header values, not names",
+                                ));
+                            }
+                            collect_template_refs(v, &mut refs)?;
+                        }
                         if let Some(body) = &canonical_body {
                             if contains_credential_ref_in_keys(body) {
                                 return Err(UsageError::InvalidUsage(
                                     "credential references belong in JSON values, not keys",
                                 ));
                             }
-                            if contains_password_ref(body) {
-                                has_password_ref = true;
-                            }
+                            collect_template_refs_in_json(body, &mut refs)?;
                         }
-                        if !has_password_ref {
+                        if !has_secret_credential_ref(&refs) {
                             return Err(UsageError::InvalidUsage(
-                                "template auth must reference {{password}} in a transmitted value",
+                                "template auth must reference {{password}}, {{totp}}, or {{attr.<name>}} in a transmitted value",
                             ));
                         }
                     }
@@ -1036,7 +1045,7 @@ impl UsageDescriptor {
     }
 }
 
-fn validate_optional_pin(pin: Option<&str>) -> Result<(), UsageError> {
+pub(crate) fn validate_optional_pin(pin: Option<&str>) -> Result<(), UsageError> {
     if let Some(p) = pin {
         if !is_lower_sha256_hex(p) {
             return Err(UsageError::InvalidUsage(
@@ -1107,7 +1116,7 @@ fn validate_command_environment(env_map: &BTreeMap<String, String>) -> Result<()
     Ok(())
 }
 
-fn validate_http_headers(headers: &BTreeMap<String, String>) -> Result<(), UsageError> {
+pub(crate) fn validate_http_headers(headers: &BTreeMap<String, String>) -> Result<(), UsageError> {
     if headers.len() > 16 {
         return Err(UsageError::InvalidUsage("use at most 16 headers"));
     }
@@ -1134,7 +1143,7 @@ fn validate_http_headers(headers: &BTreeMap<String, String>) -> Result<(), Usage
     Ok(())
 }
 
-fn validate_http_query(query: &BTreeMap<String, String>) -> Result<(), UsageError> {
+pub(crate) fn validate_http_query(query: &BTreeMap<String, String>) -> Result<(), UsageError> {
     if query.len() > 32 {
         return Err(UsageError::InvalidUsage("use at most 32 query parameters"));
     }
@@ -1214,13 +1223,75 @@ fn contains_credential_ref_in_keys(value: &serde_json::Value) -> bool {
     }
 }
 
-fn contains_password_ref(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(s) => s.contains("{{password}}"),
-        serde_json::Value::Array(items) => items.iter().any(contains_password_ref),
-        serde_json::Value::Object(map) => map.values().any(contains_password_ref),
-        _ => false,
+fn is_valid_credential_template_ref(ref_name: &str) -> bool {
+    if matches!(ref_name, "password" | "username" | "totp") {
+        return true;
     }
+    if let Some(attr) = ref_name.strip_prefix("attr.") {
+        return !attr.is_empty()
+            && attr.len() <= 64
+            && attr != "otp"
+            && attr
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    }
+    false
+}
+
+fn collect_template_refs(value: &str, out: &mut BTreeSet<String>) -> Result<(), UsageError> {
+    let mut rest = value;
+    while let Some(start) = rest.find("{{") {
+        let before = &rest[..start];
+        if before.contains("}}") {
+            return Err(UsageError::InvalidUsage("unsupported credential reference"));
+        }
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return Err(UsageError::InvalidUsage("unsupported credential reference"));
+        };
+        let ref_name = &after_open[..end];
+        if !is_valid_credential_template_ref(ref_name) {
+            return Err(UsageError::InvalidUsage("unsupported credential reference"));
+        }
+        out.insert(ref_name.to_owned());
+        rest = &after_open[end + 2..];
+    }
+    if rest.contains("}}") {
+        return Err(UsageError::InvalidUsage("unsupported credential reference"));
+    }
+    Ok(())
+}
+
+fn collect_template_refs_in_json(
+    value: &serde_json::Value,
+    out: &mut BTreeSet<String>,
+) -> Result<(), UsageError> {
+    match value {
+        serde_json::Value::String(s) => collect_template_refs(s, out),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_template_refs_in_json(item, out)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k.contains("{{") || k.contains("}}") {
+                    return Err(UsageError::InvalidUsage(
+                        "credential references belong in JSON values, not keys",
+                    ));
+                }
+                collect_template_refs_in_json(v, out)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn has_secret_credential_ref(refs: &BTreeSet<String>) -> bool {
+    refs.iter()
+        .any(|r| r == "password" || r == "totp" || r.starts_with("attr."))
 }
 
 fn contains_template_markers(value: &serde_json::Value) -> bool {
@@ -1264,7 +1335,7 @@ fn is_valid_html_identifier(value: &str) -> bool {
         })
 }
 
-fn validate_resource_path(path: &str) -> Result<(), UsageError> {
+pub(crate) fn validate_resource_path(path: &str) -> Result<(), UsageError> {
     if path.is_empty()
         || path.len() > 2048
         || !path.starts_with('/')
@@ -1283,7 +1354,7 @@ fn validate_resource_path(path: &str) -> Result<(), UsageError> {
     Ok(())
 }
 
-fn validate_json_pointer(pointer: &str) -> Result<(), UsageError> {
+pub(crate) fn validate_json_pointer(pointer: &str) -> Result<(), UsageError> {
     if pointer.is_empty() {
         return Ok(());
     }
@@ -1306,7 +1377,20 @@ fn validate_json_pointer(pointer: &str) -> Result<(), UsageError> {
     Ok(())
 }
 
-fn validate_results_login(login: &ResultsLogin) -> Result<BTreeSet<String>, UsageError> {
+pub(crate) fn validate_results_login(login: &ResultsLogin) -> Result<BTreeSet<String>, UsageError> {
+    validate_results_login_inner(login, false)
+}
+
+pub(crate) fn validate_results_login_strict(
+    login: &ResultsLogin,
+) -> Result<BTreeSet<String>, UsageError> {
+    validate_results_login_inner(login, true)
+}
+
+fn validate_results_login_inner(
+    login: &ResultsLogin,
+    require_secret_ref: bool,
+) -> Result<BTreeSet<String>, UsageError> {
     validate_resource_path(&login.path)?;
     if let Some(m) = login.method {
         if m != HttpMethod::Post {
@@ -1324,16 +1408,39 @@ fn validate_results_login(login: &ResultsLogin) -> Result<BTreeSet<String>, Usag
         ));
     }
     validate_http_headers(&login.headers)?;
+    let mut login_refs = BTreeSet::new();
+    for (k, v) in &login.headers {
+        if k.contains("{{") || k.contains("}}") {
+            return Err(UsageError::InvalidUsage(
+                "credential references belong in header values, not names",
+            ));
+        }
+        collect_template_refs(v, &mut login_refs)?;
+    }
     if let Some(form) = &login.form {
         if form.len() > 16
             || form.iter().any(|(k, v)| {
-                k.is_empty() || !k.chars().all(is_printable_char) || !v.chars().all(is_printable_char)
+                k.is_empty()
+                    || k.contains("{{")
+                    || k.contains("}}")
+                    || !k.chars().all(is_printable_char)
+                    || !v.chars().all(is_printable_char)
             })
         {
             return Err(UsageError::InvalidUsage("invalid login form map"));
         }
+        for v in form.values() {
+            collect_template_refs(v, &mut login_refs)?;
+        }
     }
-    validate_optional_json_object(login.json.as_ref())?;
+    if let Some(body) = validate_optional_json_object(login.json.as_ref())? {
+        collect_template_refs_in_json(&body, &mut login_refs)?;
+    }
+    if require_secret_ref && !has_secret_credential_ref(&login_refs) {
+        return Err(UsageError::InvalidUsage(
+            "private login must reference {{password}}, {{totp}}, or {{attr.<name>}}",
+        ));
+    }
     if login.capture.is_empty() || login.capture.len() > 4 {
         return Err(UsageError::InvalidUsage(
             "login capture requires 1 to 4 named entries",
@@ -1360,7 +1467,7 @@ fn validate_results_login(login: &ResultsLogin) -> Result<BTreeSet<String>, Usag
     Ok(session_refs)
 }
 
-fn validate_results_request(
+pub(crate) fn validate_results_request(
     req: &ResultsRequest,
     session_refs: &BTreeSet<String>,
     approve_write_once: Option<bool>,
@@ -1431,11 +1538,21 @@ fn validate_results_request(
                 "session auth headers must reference a captured session token",
             ));
         }
+    } else if req.auth == HttpsAuth::Template {
+        let mut refs = BTreeSet::new();
+        for v in req.headers.values() {
+            collect_template_refs(v, &mut refs)?;
+        }
+        if !has_secret_credential_ref(&refs) {
+            return Err(UsageError::InvalidUsage(
+                "template auth headers must reference {{password}}, {{totp}}, or {{attr.<name>}}",
+            ));
+        }
     }
     Ok(())
 }
 
-fn validate_result_projection(proj: &ResultProjection) -> Result<(), UsageError> {
+pub(crate) fn validate_result_projection(proj: &ResultProjection) -> Result<(), UsageError> {
     validate_json_pointer(&proj.path)?;
     let cols = match (&proj.columns, &proj.scalar) {
         (Some(cols), None) => cols.as_slice(),
@@ -1463,7 +1580,7 @@ fn validate_result_projection(proj: &ResultProjection) -> Result<(), UsageError>
         && proj
             .path
             .split('/')
-            .any(|seg| is_private_column_segment(seg))
+            .any(is_private_column_segment)
     {
         return Err(UsageError::InvalidUsage(
             "scalar result path cannot reference a credential field",
@@ -1993,5 +2110,65 @@ mod tests {
         let mut partial = manifest;
         partial.steps[1].request["path"] = serde_json::json!("/guests/prefix-{create}");
         assert!(partial.validate().is_err());
+    }
+
+    #[test]
+    fn https_template_allows_totp_only_and_attr_only_and_rejects_reserved_attr() {
+        let totp_only: UsageDescriptor = serde_json::from_str(
+            r#"{
+                "type": "https",
+                "url": "https://api.example.com/mfa",
+                "auth": "template",
+                "method": "POST",
+                "json": {"code": "{{totp}}"}
+            }"#,
+        )
+        .unwrap();
+        assert!(totp_only.validate().is_ok());
+
+        let attr_only: UsageDescriptor = serde_json::from_str(
+            r#"{
+                "type": "https",
+                "url": "https://api.example.com/v1/items",
+                "auth": "template",
+                "headers": {"X-Api-Key": "{{attr.api_key}}"}
+            }"#,
+        )
+        .unwrap();
+        assert!(attr_only.validate().is_ok());
+
+        // Username alone is not a secret credential reference.
+        let user_only: UsageDescriptor = serde_json::from_str(
+            r#"{
+                "type": "https",
+                "url": "https://api.example.com/v1/items",
+                "auth": "template",
+                "headers": {"X-User": "{{username}}"}
+            }"#,
+        )
+        .unwrap();
+        assert!(user_only.validate().is_err());
+
+        // Reserved attr.otp must be rejected.
+        let reserved_otp: UsageDescriptor = serde_json::from_str(
+            r#"{
+                "type": "https",
+                "url": "https://api.example.com/v1/items",
+                "auth": "template",
+                "headers": {"X-Otp": "{{attr.otp}}"}
+            }"#,
+        )
+        .unwrap();
+        assert!(reserved_otp.validate().is_err());
+    }
+
+    #[test]
+    fn windows_trusted_roots_default_includes_syswow64() {
+        let roots = WindowsTrustedRoots::default();
+        assert!(roots
+            .roots
+            .iter()
+            .any(|r| r.to_ascii_lowercase().ends_with(r"\syswow64")));
+        assert!(validate_windows_command_path(&[r"C:\Windows\SysWOW64\cmd.exe"]).is_ok());
     }
 }

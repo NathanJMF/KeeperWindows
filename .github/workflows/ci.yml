@@ -1,0 +1,99 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust Workspace (fmt, clippy, test)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  ui-frontend:
+    name: Desktop UI (lint, test, build)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: crates/keeper-ui/ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: crates/keeper-ui/ui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript/React
+        run: npm run lint
+
+      - name: Run Vitest unit tests
+        run: npm test
+
+      - name: Type-check and build Vite bundle
+        run: npm run build
+
+  tauri-desktop:
+    name: Tauri Desktop Host (clippy, check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: crates/keeper-ui/ui/package-lock.json
+
+      - name: Build UI bundle for Tauri embed check
+        working-directory: crates/keeper-ui/ui
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/keeper-ui/src-tauri -> crates/keeper-ui/src-tauri/target
+
+      - name: Check Tauri formatting
+        run: cargo fmt --manifest-path crates/keeper-ui/src-tauri/Cargo.toml -- --check
+
+      - name: Run Tauri Clippy
+        run: cargo clippy --manifest-path crates/keeper-ui/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check Tauri host crate
+        run: cargo check --manifest-path crates/keeper-ui/src-tauri/Cargo.toml --locked

@@ -7,13 +7,11 @@ repository.workspace = true
 [dependencies]
 keeper-core.workspace = true
 
-anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
-secrecy.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -27,6 +25,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
@@ -52,3 +51,6 @@ windows = { version = "0.58", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

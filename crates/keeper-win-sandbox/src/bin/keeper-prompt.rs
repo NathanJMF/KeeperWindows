@@ -257,9 +257,6 @@ async fn run_launcher(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let code = match run_cli().await {
-        Ok(code) => code,
-        Err(_) => 1,
-    };
+    let code = run_cli().await.unwrap_or(1);
     std::process::exit(code);
 }

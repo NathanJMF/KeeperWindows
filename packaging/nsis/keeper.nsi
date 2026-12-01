@@ -24,6 +24,9 @@ ManifestDPIAware true
 !ifndef BIN_DIR
   !define BIN_DIR "..\..\target\staging\Release\bin"
 !endif
+!ifndef SKILL_DIR
+  !define SKILL_DIR "..\..\target\staging\Release\skills"
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\..\target\packages\KeeperSetup-Release-x64.exe"
 !endif
@@ -72,8 +75,9 @@ Function .onInit
   ${GetParameters} $0
   ${GetOptions} $0 "/OWNERSID=" $OwnerSid
   ${If} $OwnerSid == ""
-    ; Resolve current interactive user SID if available, otherwise fall back to LocalService SID.
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "[Console]::Write(([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value))"'
+    ; Resolve interactive desktop/explorer user SID first (handles UAC split-admin elevation from a standard account),
+    ; falling back to Win32_ComputerSystem.UserName, then current WindowsIdentity SID, then LocalService SID.
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$sid = $$null; try { $$expl = Get-CimInstance Win32_Process -Filter \"Name=''explorer.exe''\" -ErrorAction Stop; foreach ($$p in $$expl) { $$r = Invoke-CimMethod -InputObject $$p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; if ($$r -and $$r.Sid -match ''^S-1-5-21-'') { $$sid = $$r.Sid; break } } } catch {}; if (-not $$sid) { try { $$u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName; if ($$u) { $$s = ([System.Security.Principal.NTAccount]$$u).Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($$s -match ''^S-1-5-21-'') { $$sid = $$s } } } catch {} }; if (-not $$sid) { $$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }; [Console]::Write($$sid)"'
     Pop $1
     Pop $2
     ${If} $1 == "0"
@@ -98,8 +102,10 @@ Section "Keeper Core Binaries" SecCore
   SectionIn RO
   SetShellVarContext all
 
-  ; Stop any running Keeper processes or helper service before replacing files
+  ; Gracefully stop any running Keeper processes or helper service before replacing files
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SERVICE_NAME}'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($$procs) { $$procs | ForEach-Object { $$_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper.exe /T'
   Pop $0
@@ -114,6 +120,11 @@ Section "Keeper Core Binaries" SecCore
   File "${BIN_DIR}\keepassxc-agent.exe"
   File "${BIN_DIR}\keeper-runner.exe"
   File "${BIN_DIR}\keeper-connect.exe"
+
+  ; Install Keeper Windows agent skill at C:\Program Files\Keeper\skills\SKILL.md
+  SetOutPath "$INSTDIR\skills"
+  File "${SKILL_DIR}\SKILL.md"
+  SetOutPath "$INSTDIR"
 
   ; Also install keeper-prompt.exe at C:\ProgramData\Keeper\bin\keeper-prompt.exe for AppContainer sandbox lookups
   SetOutPath "$COMMONAPPDATA\Keeper\bin"
@@ -195,10 +206,12 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext all
 
-  ; Stop and remove KeeperWfpHelper Windows Service
+  ; Gracefully stop and remove KeeperWfpHelper Windows Service and keeper.exe
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop ${SERVICE_NAME}'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete ${SERVICE_NAME}'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($$procs) { $$procs | ForEach-Object { $$_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM keeper.exe /T'
   Pop $0
@@ -218,7 +231,9 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Keeper\Uninstall Keeper.lnk"
   RMDir "$SMPROGRAMS\Keeper"
 
-  ; Remove installed binaries
+  ; Remove installed binaries and skills
+  Delete "$INSTDIR\skills\SKILL.md"
+  RMDir "$INSTDIR\skills"
   Delete "$INSTDIR\keeper.exe"
   Delete "$INSTDIR\keeper-vault-worker.exe"
   Delete "$INSTDIR\keeper-html-worker.exe"

@@ -24,15 +24,37 @@ interface AccessViewProps {
   onReapproveCredentials: (grantId: string) => Promise<void>;
 }
 
-function statusBadgeTone(displayStatus: string): string {
-  if (displayStatus === "Active" || displayStatus === "Workflow Only") return "success";
+export function resolveGrantDisplayStatus(grant: GrantRow): string {
+  const raw = grant.display_status.trim();
+  if (raw && raw !== "Active") {
+    return raw;
+  }
+  if (grant.pending_review_kind === "permission_change") {
+    return "Permission Change Pending";
+  }
+  if (grant.pending_review_kind === "extension_request") {
+    return "Extension Pending";
+  }
+  if (grant.credential_changed) {
+    return "Credentials Changed";
+  }
+  if (grant.workflow_name) {
+    return "Workflow Only";
+  }
+  return raw || "Active";
+}
+
+export function statusBadgeTone(displayStatus: string): string {
+  if (displayStatus === "Active") return "success";
+  if (displayStatus === "Workflow Only" || displayStatus === "Applying Edit") return "accent";
   if (
+    displayStatus === "Permission Change Pending" ||
+    displayStatus === "Extension Pending" ||
     displayStatus.includes("Pending") ||
-    displayStatus.includes("Credential Changed")
+    /credentials?\s+changed/i.test(displayStatus)
   ) {
     return "warning";
   }
-  if (displayStatus === "Applying Edit") return "accent";
   if (displayStatus === "Denied") return "failure";
   return "muted";
 }
@@ -49,7 +71,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
   onSetGrantStatus,
   onReapproveCredentials,
 }) => {
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(["grant-active-01"]));
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [detailGrant, setDetailGrant] = useState<GrantRow | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
@@ -220,9 +242,14 @@ export const AccessView: React.FC<AccessViewProps> = ({
                           {grant.lifespan_label}
                         </td>
                         <td>
-                          <span className={`keeper-badge ${statusBadgeTone(grant.display_status)}`}>
-                            {grant.display_status}
-                          </span>
+                          {(() => {
+                            const statusText = resolveGrantDisplayStatus(grant);
+                            return (
+                              <span className={`keeper-badge ${statusBadgeTone(statusText)}`}>
+                                {statusText}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
                           {grant.can_extend && (
@@ -322,7 +349,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
         <div className="keeper-modal-backdrop" onClick={() => setDetailGrant(null)}>
           <div className="keeper-modal" onClick={(e) => e.stopPropagation()}>
             <div className="keeper-modal-header">
-              <strong>Access Token · {detailGrant.display_status}</strong>
+              <strong>Access Token · {resolveGrantDisplayStatus(detailGrant)}</strong>
               <button
                 type="button"
                 className="keeper-btn keeper-btn-quiet"

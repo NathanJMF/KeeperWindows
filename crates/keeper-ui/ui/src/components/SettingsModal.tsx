@@ -1,5 +1,11 @@
 import React, { useState } from "react";
-import type { AccessSettingsDto, SettingsUpdateDto, VaultSummary } from "../types";
+import type {
+  AccessSettingsDto,
+  AgentClientSnippetDto,
+  ClientIntegrationInstallResult,
+  SettingsUpdateDto,
+  VaultSummary,
+} from "../types";
 import { CloseIcon, CopyIcon, NetworkIcon, ShieldIcon, TrashIcon, VaultIcon } from "./Icons";
 
 interface SettingsModalProps {
@@ -9,8 +15,10 @@ interface SettingsModalProps {
   onUpdateSettings: (patch: SettingsUpdateDto) => Promise<void>;
   onLockVault: (vaultId: string) => Promise<void>;
   onUnlockVault: (vaultId: string) => Promise<void>;
+  onForgetSavedPassword?: (vaultId: string) => Promise<void>;
   onAddVault: () => void;
   onRemoveVault: (vaultId: string) => Promise<void>;
+  onInstallClientIntegration?: (clientId: string) => Promise<ClientIntegrationInstallResult>;
 }
 
 type SettingsTab = "auto-approve" | "vaults" | "connect-agent";
@@ -22,6 +30,19 @@ interface SwitchRowProps {
   inactive?: boolean;
   danger?: boolean;
   onChange: (next: boolean) => void;
+}
+
+export function resolveClientBadge(client: AgentClientSnippetDto): {
+  label: "Configured" | "Detected" | "Not Detected";
+  tone: "success" | "warning" | "muted";
+} {
+  if (client.configured === true) {
+    return { label: "Configured", tone: "success" };
+  }
+  if (client.installed) {
+    return { label: "Detected", tone: "warning" };
+  }
+  return { label: "Not Detected", tone: "muted" };
 }
 
 const SwitchRow: React.FC<SwitchRowProps> = ({
@@ -68,12 +89,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateSettings,
   onLockVault,
   onUnlockVault,
+  onForgetSavedPassword,
   onAddVault,
   onRemoveVault,
+  onInstallClientIntegration,
 }) => {
   const [tab, setTab] = useState<SettingsTab>("auto-approve");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmRemoveVault, setConfirmRemoveVault] = useState<VaultSummary | null>(null);
+  const [installingClientId, setInstallingClientId] = useState<string | null>(null);
+  const [clientStatusById, setClientStatusById] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
 
   const applyPatch = async (patch: SettingsUpdateDto) => {
     setErrorMsg(null);
@@ -89,6 +117,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1600);
+    }
+  };
+
+  const handleInstallIntegration = async (client: AgentClientSnippetDto) => {
+    if (!onInstallClientIntegration) return;
+    const clientId = client.id ?? client.key;
+    setInstallingClientId(clientId);
+    setErrorMsg(null);
+    try {
+      const result = await onInstallClientIntegration(clientId);
+      setClientStatusById((prev) => ({
+        ...prev,
+        [clientId]: { ok: result.configured, message: result.message },
+      }));
+    } catch (err) {
+      setClientStatusById((prev) => ({
+        ...prev,
+        [clientId]: {
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    } finally {
+      setInstallingClientId(null);
     }
   };
 
@@ -203,7 +255,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="keeper-settings-card">
                   <strong>Use Approved Access</strong>
                   <div className="keeper-muted" style={{ fontSize: 12.5 }}>
-                    Requires Auto Approve and each switch's matching transport policy above.
+                    Requires Auto Approve and each switch&apos;s matching transport policy above.
                   </div>
                   {settings.scoped_options.map((opt) => (
                     <React.Fragment key={opt.key}>
@@ -279,7 +331,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="keeper-section-icon">
                     <VaultIcon size={20} />
                   </div>
-                  <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Vaults & Lifecycle</h2>
+                  <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Vaults &amp; Lifecycle</h2>
                 </div>
 
                 <div className="keeper-settings-card">
@@ -308,15 +360,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           gap: 12,
                           padding: "8px 0",
                           borderTop: "1px solid var(--keeper-line)",
+                          flexWrap: "wrap",
                         }}
                       >
-                        <div>
+                        <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 700 }}>{v.name}</div>
                           <div className="keeper-muted" style={{ fontSize: 12 }}>
                             {v.database_path} · {v.has_saved_password ? "DPAPI saved password" : "Manual unlock"}
                           </div>
                         </div>
-                        <div style={{ display: "flex", gap: 8 }}>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                           <button
                             type="button"
                             className="keeper-btn"
@@ -329,14 +382,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           >
                             {v.locked ? "Unlock" : "Lock"}
                           </button>
+                          {v.has_saved_password && onForgetSavedPassword && (
+                            <button
+                              type="button"
+                              className="keeper-btn"
+                              onClick={() => {
+                                setErrorMsg(null);
+                                void onForgetSavedPassword(v.id).catch((err) => {
+                                  setErrorMsg(err instanceof Error ? err.message : String(err));
+                                });
+                              }}
+                            >
+                              Forget Saved Password
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="keeper-btn keeper-btn-danger"
                             onClick={() => {
                               setErrorMsg(null);
-                              void onRemoveVault(v.id).catch((err) => {
-                                setErrorMsg(err instanceof Error ? err.message : String(err));
-                              });
+                              setConfirmRemoveVault(v);
                             }}
                           >
                             <TrashIcon size={14} />
@@ -418,27 +483,73 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {settings.agent_clients.map((client) => (
-                  <div key={client.key} className="keeper-settings-card">
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong>{client.label} Skill</strong>
-                      <span className={`keeper-badge ${client.installed ? "success" : "muted"}`}>
-                        {client.installed ? "Configured" : "Available"}
-                      </span>
+                {settings.agent_clients.map((client) => {
+                  const clientId = client.id ?? client.key;
+                  const badge = resolveClientBadge(client);
+                  const installStatus = clientStatusById[clientId];
+                  const isInstalling = installingClientId === clientId;
+                  return (
+                    <div key={clientId} className="keeper-settings-card">
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong>{client.label}</strong>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span className={`keeper-badge ${badge.tone}`}>
+                            {badge.label}
+                          </span>
+                          {onInstallClientIntegration && (
+                            <button
+                              type="button"
+                              className="keeper-btn keeper-btn-primary"
+                              style={{ minHeight: 26, padding: "2px 10px", fontSize: 12 }}
+                              disabled={isInstalling}
+                              onClick={() => void handleInstallIntegration(client)}
+                            >
+                              {isInstalling ? "Installing…" : "Install Integration"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <input
+                          type="text"
+                          readOnly
+                          className="keeper-input"
+                          style={{ flex: 1 }}
+                          aria-label={`${client.label} skill path`}
+                          value={client.skill_path}
+                        />
+                        <button
+                          type="button"
+                          className="keeper-btn"
+                          onClick={() => void copySnippet(clientId, client.skill_path)}
+                        >
+                          <CopyIcon size={14} />
+                          {copiedKey === clientId ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      {client.mcp_path && (
+                        <div className="keeper-muted" style={{ fontSize: 12 }}>
+                          MCP config: <code>{client.mcp_path}</code>
+                        </div>
+                      )}
+                      {installStatus && (
+                        <div
+                          className="keeper-notice"
+                          style={{
+                            borderColor: installStatus.ok
+                              ? "var(--keeper-success-border)"
+                              : "var(--keeper-failure-border)",
+                            background: installStatus.ok
+                              ? "var(--keeper-success-bg)"
+                              : "var(--keeper-failure-bg)",
+                          }}
+                        >
+                          {installStatus.message}
+                        </div>
+                      )}
                     </div>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <input type="text" readOnly className="keeper-input" style={{ flex: 1 }} value={client.skill_path} />
-                      <button
-                        type="button"
-                        className="keeper-btn"
-                        onClick={() => void copySnippet(client.key, client.skill_path)}
-                      >
-                        <CopyIcon size={14} />
-                        {copiedKey === client.key ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 <div className="keeper-settings-card">
                   <strong>MCP Command</strong>
@@ -473,6 +584,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
+                {settings.vscode_mcp_json_snippet && (
+                  <div className="keeper-settings-card">
+                    <strong>VS Code MCP Config (mcp.json)</strong>
+                    <pre className="keeper-code-block">{settings.vscode_mcp_json_snippet}</pre>
+                    <div>
+                      <button
+                        type="button"
+                        className="keeper-btn"
+                        onClick={() => void copySnippet("vscode", settings.vscode_mcp_json_snippet ?? "")}
+                      >
+                        <CopyIcon size={14} />
+                        {copiedKey === "vscode" ? "Copied VS Code JSON" : "Copy VS Code JSON"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="keeper-settings-card">
                   <strong>Codex MCP Config (TOML)</strong>
                   <pre className="keeper-code-block">{settings.codex_toml_snippet}</pre>
@@ -492,6 +620,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+
+      {confirmRemoveVault && (
+        <div className="keeper-modal-backdrop" onClick={() => setConfirmRemoveVault(null)}>
+          <div
+            className="keeper-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Remove ${confirmRemoveVault.name}`}
+            style={{ width: 440 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="keeper-modal-header">
+              <strong>Remove &ldquo;{confirmRemoveVault.name}&rdquo; from Keeper?</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet"
+                onClick={() => setConfirmRemoveVault(null)}
+                aria-label="Cancel remove vault"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="keeper-modal-body">
+              <div>
+                Keeper will unregister this vault and clear any saved Credential Manager password. Your{" "}
+                <code>.kdbx</code> file on disk will not be deleted.
+              </div>
+              <div className="keeper-muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                {confirmRemoveVault.database_path}
+              </div>
+            </div>
+            <div className="keeper-modal-footer">
+              <button type="button" className="keeper-btn" onClick={() => setConfirmRemoveVault(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-danger"
+                onClick={() => {
+                  const id = confirmRemoveVault.id;
+                  setConfirmRemoveVault(null);
+                  void onRemoveVault(id).catch((err) => {
+                    setErrorMsg(err instanceof Error ? err.message : String(err));
+                  });
+                }}
+              >
+                Remove Vault
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

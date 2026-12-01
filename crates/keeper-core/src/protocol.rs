@@ -21,7 +21,7 @@ pub const RESPONSE_LIMIT: usize = 1_048_576;
 /// Maximum stdio JSON-RPC proxy line size in bytes for `keeper-connect` (16 MiB).
 pub const MAX_LINE_BYTES: usize = 16_777_216;
 /// Maximum MCP runner stdio frame size in bytes (`agent_runner.py`).
-pub const MAX_MESSAGE: usize = 4 * ((UPLOAD_LIMIT + 2) / 3) + REQUEST_LIMIT * 4;
+pub const MAX_MESSAGE: usize = 4 * UPLOAD_LIMIT.div_ceil(3) + REQUEST_LIMIT * 4;
 
 /// Initial frame read / upload stream timeout in seconds.
 pub const REQUEST_TIMEOUT: u64 = 5;

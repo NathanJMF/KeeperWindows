@@ -806,21 +806,26 @@ pub mod windows_wfp {
             conditions: &mut [FWPM_FILTER_CONDITION0],
         ) -> Result<u64> {
             let mut name_w = to_wide_null(name);
-            let mut filter = FWPM_FILTER0::default();
-            filter.filterKey = GUID::from_u128(Uuid::new_v4().as_u128());
-            filter.displayData.name = PWSTR(name_w.as_mut_ptr());
-            filter.flags = FWPM_FILTER_FLAG_NONE;
-            filter.layerKey = layer_key;
-            filter.subLayerKey = KEEPER_WFP_SUBLAYER_GUID;
-            filter.weight = FWP_VALUE0 {
-                r#type: FWP_UINT8,
-                Anonymous: FWP_VALUE0_0 { uint8: weight_u8 },
-            };
-            filter.numFilterConditions = conditions.len() as u32;
-            filter.filterCondition = conditions.as_mut_ptr();
-            filter.action = FWPM_ACTION0 {
-                r#type: action_type,
-                Anonymous: Default::default(),
+            let filter = FWPM_FILTER0 {
+                filterKey: GUID::from_u128(Uuid::new_v4().as_u128()),
+                displayData: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(name_w.as_mut_ptr()),
+                    description: PWSTR::null(),
+                },
+                flags: FWPM_FILTER_FLAG_NONE,
+                layerKey: layer_key,
+                subLayerKey: KEEPER_WFP_SUBLAYER_GUID,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: weight_u8 },
+                },
+                numFilterConditions: conditions.len() as u32,
+                filterCondition: conditions.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: action_type,
+                    Anonymous: Default::default(),
+                },
+                ..Default::default()
             };
 
             let mut filter_id: u64 = 0;
@@ -1046,6 +1051,7 @@ mod tests {
         let peer = PeerIdentity {
             pid: 5150,
             sid: OWNER_SID.to_owned(),
+            appcontainer_sid: None,
         };
         let req = WfpHelperRequest::new_install(APP_SID, 49200, 30, 5150, OWNER_SID);
         assert!(req.validate(&peer, OWNER_SID).is_ok());
@@ -1068,6 +1074,7 @@ mod tests {
         let evil_peer = PeerIdentity {
             pid: 5150,
             sid: OTHER_SID.to_owned(),
+            appcontainer_sid: None,
         };
         assert!(matches!(
             req.validate(&evil_peer, OWNER_SID),

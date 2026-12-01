@@ -6,6 +6,9 @@
   <?ifndef BinDir?>
     <?define BinDir = "..\..\target\staging\Release\bin"?>
   <?endif?>
+  <?ifndef SkillDir?>
+    <?define SkillDir = "..\..\target\staging\Release\skills"?>
+  <?endif?>
   <?ifndef WfpServiceStart?>
     <!-- Supported values: "auto" (delayed auto-start, default) or "demand" (manual start) -->
     <?define WfpServiceStart = "auto"?>
@@ -36,8 +39,17 @@
     <Icon Id="KeeperAppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="KeeperAppIcon" />
 
-    <!-- Owner SID passed to keeper-service.exe (defaults to [UserSID]; override via msiexec KEEPER_OWNER_SID=S-1-5-21-...) -->
+    <!-- Owner SID passed to keeper-service.exe.
+         Honors explicit msiexec KEEPER_OWNER_SID=S-1-5-21-... override; otherwise defaults to [UserSID]
+         and reconciles to the interactive desktop/explorer user SID after InstallServices to handle UAC split-admin elevation. -->
     <Property Id="KEEPER_OWNER_SID" Secure="yes" />
+    <Property Id="KEEPER_OWNER_SID_EXPLICIT" Secure="yes" />
+    <SetProperty
+      Id="KEEPER_OWNER_SID_EXPLICIT"
+      Value="1"
+      Before="SetKEEPER_OWNER_SID"
+      Sequence="both"
+      Condition="KEEPER_OWNER_SID" />
     <SetProperty
       Id="KEEPER_OWNER_SID"
       Value="[UserSID]"
@@ -49,7 +61,9 @@
     <Property Id="ARPNOMODIFY" Value="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Keeper" />
+      <Directory Id="INSTALLFOLDER" Name="Keeper">
+        <Directory Id="KeeperSkillsDir" Name="skills" />
+      </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="CommonAppDataFolder">
@@ -65,14 +79,31 @@
     <Feature
       Id="KeeperMainFeature"
       Title="Keeper for Windows"
-      Description="Keeper desktop workspace, vault isolation workers, MCP server/proxy, CLI tools, and WFP sandbox helper service."
+      Description="Keeper desktop workspace, vault isolation workers, MCP server/proxy, CLI tools, agent skill, and WFP sandbox helper service."
       Level="1"
       AllowAbsent="no">
       <ComponentGroupRef Id="KeeperCoreBinaries" />
+      <ComponentGroupRef Id="KeeperSkillComponents" />
       <ComponentGroupRef Id="KeeperPromptProgramDataComponents" />
       <ComponentGroupRef Id="KeeperShortcutComponents" />
       <ComponentGroupRef Id="KeeperPathComponents" />
     </Feature>
+
+    <!-- Gracefully close running keeper.exe on upgrade/uninstall (WM_CLOSE first, then force stop after timeout) -->
+    <CustomAction
+      Id="StopKeeperDesktopImmediate"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($procs) { $procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
+      Execute="immediate"
+      Return="ignore" />
+
+    <CustomAction
+      Id="StopKeeperDesktopDeferred"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$procs = Get-Process -Name keeper -ErrorAction SilentlyContinue; if ($procs) { $procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }; Start-Sleep -Milliseconds 1500; Get-Process -Name keeper -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
 
     <CustomAction
       Id="SetProgramDataAcl"
@@ -82,8 +113,21 @@
       Impersonate="no"
       Return="check" />
 
+    <!-- When KEEPER_OWNER_SID was not explicitly passed, prefer the interactive desktop explorer.exe user SID
+         (avoiding binding the service to a separate UAC split-admin account), falling back to [KEEPER_OWNER_SID]. -->
+    <CustomAction
+      Id="ResolveInteractiveOwnerSid"
+      Directory="System64Folder"
+      ExeCommand='[System64Folder]WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$fallback = &apos;[KEEPER_OWNER_SID]&apos;; $sid = $null; try { $expl = Get-CimInstance Win32_Process -Filter &quot;Name=&apos;explorer.exe&apos;&quot; -ErrorAction Stop; foreach ($p in $expl) { $r = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue; if ($r -and $r.Sid -match &apos;^S-1-5-21-&apos;) { $sid = $r.Sid; break } } } catch {}; if (-not $sid) { try { $u = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName; if ($u) { $s = ([System.Security.Principal.NTAccount]$u).Translate([System.Security.Principal.SecurityIdentifier]).Value; if ($s -match &apos;^S-1-5-21-&apos;) { $sid = $s } } } catch {} }; if (-not $sid) { $sid = $fallback }; if ($sid -and ($sid -ne $fallback)) { $bin = &quot;&quot;&quot;[INSTALLFOLDER]keeper-service.exe&quot;&quot; --service KeeperWfpHelper --owner-sid $sid&quot;; &amp; &quot;[System64Folder]sc.exe&quot; config KeeperWfpHelper binPath= $bin | Out-Null }"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <InstallExecuteSequence>
+      <Custom Action="StopKeeperDesktopImmediate" Before="InstallValidate" />
+      <Custom Action="StopKeeperDesktopDeferred" After="StopServices" />
       <Custom Action="SetProgramDataAcl" After="InstallFiles" Condition='NOT REMOVE="ALL"' />
+      <Custom Action="ResolveInteractiveOwnerSid" After="InstallServices" Condition='NOT REMOVE="ALL" AND NOT KEEPER_OWNER_SID_EXPLICIT' />
     </InstallExecuteSequence>
   </Package>
 
@@ -144,6 +188,13 @@
 
       <Component Id="KeeperConnectComponent" Guid="B360DA59-74A1-468E-AA3C-D8158B7A93AA">
         <File Id="KeeperConnectExe" Name="keeper-connect.exe" Source="$(var.BinDir)\keeper-connect.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="KeeperSkillComponents" Directory="KeeperSkillsDir">
+      <Component Id="KeeperSkillComponent" Guid="F7A41E9D-B8E5-4A2C-9E70-1C59CFBED7EE">
+        <File Id="KeeperSkillMd" Name="SKILL.md" Source="$(var.SkillDir)\SKILL.md" KeyPath="yes" />
+        <RemoveFolder Id="RemoveKeeperSkillsDir" On="uninstall" />
       </Component>
     </ComponentGroup>
 

@@ -184,8 +184,10 @@ pub fn validate_pipe_path(path: &str) -> Result<&str> {
 pub struct PeerIdentity {
     /// Peer process ID.
     pub pid: u32,
-    /// Verified peer SID (on Windows from `GetTokenInformation(TokenUser)`).
+    /// Verified peer SID (on Windows from `ImpersonateNamedPipeClient` + `GetTokenInformation(TokenUser)`).
     pub sid: String,
+    /// Verified peer AppContainer SID (`S-1-15-2-...`) when the peer runs inside an AppContainer.
+    pub appcontainer_sid: Option<String>,
 }
 
 /// Checks whether `peer_sid` matches one of `allowed_sids` using canonical SID comparison.
@@ -207,8 +209,12 @@ pub struct PipeServerConfig {
     pub pipe_path: String,
     /// SDDL security descriptor string applied to the pipe instance.
     pub sddl: String,
-    /// Exhaustive list of SIDs allowed to send bytes after connecting.
+    /// Exhaustive list of user SIDs allowed to send bytes after connecting.
     pub allowed_client_sids: Vec<String>,
+    /// Optional allowlist of AppContainer SIDs (`S-1-15-2-...`). When non-empty, ONLY peers
+    /// running inside one of these AppContainers (`TokenAppContainerSid`) are accepted,
+    /// rejecting unsandboxed same-user processes before any bytes are read.
+    pub allowed_appcontainer_sids: Vec<String>,
     /// Maximum concurrent pipe instances (`1..=255`).
     pub max_instances: u32,
     /// Pipe I/O buffer size in bytes.
@@ -240,9 +246,23 @@ impl PipeServerConfig {
             pipe_path,
             sddl,
             allowed_client_sids,
+            allowed_appcontainer_sids: Vec::new(),
             max_instances: 64,
             buffer_size: 64 * 1024,
         })
+    }
+
+    /// Restricts accepted peers to ONLY processes running inside one of `appcontainer_sids`
+    /// (`S-1-15-2-...`), rejecting unsandboxed same-user processes.
+    pub fn with_allowed_appcontainer_sids(
+        mut self,
+        appcontainer_sids: Vec<String>,
+    ) -> Result<Self> {
+        for sid in &appcontainer_sids {
+            crate::appcontainer::validate_app_container_sid(sid)?;
+        }
+        self.allowed_appcontainer_sids = appcontainer_sids;
+        Ok(self)
     }
 }
 
@@ -319,17 +339,18 @@ pub mod windows_pipe {
     use tokio::sync::Mutex;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
-        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-        WIN32_ERROR,
+        CloseHandle, LocalFree, ERROR_CANNOT_IMPERSONATE, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         ConvertStringSidToSidW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        EqualSid, GetTokenInformation, IsValidSid, TokenUser, PSECURITY_DESCRIPTOR, PSID,
-        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetTokenInformation, IsValidSid, RevertToSelf, TokenAppContainerSid, TokenUser,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -337,12 +358,12 @@ pub mod windows_pipe {
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-        GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, OpenProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateEventW, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+        WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -416,6 +437,101 @@ pub mod windows_pipe {
         }
     }
 
+    struct RevertToSelfGuard;
+    impl Drop for RevertToSelfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RevertToSelf();
+            }
+        }
+    }
+
+    fn psid_to_canonical_string(sid: PSID) -> Result<String> {
+        if sid.is_invalid() || !unsafe { IsValidSid(sid) }.as_bool() {
+            return Err(SandboxError::Ipc("peer token contains invalid SID".into()));
+        }
+        let mut sid_pwstr = PWSTR::null();
+        unsafe { ConvertSidToStringSidW(sid, &mut sid_pwstr) }
+            .map_err(|e| SandboxError::Ipc(format!("ConvertSidToStringSidW failed: {e}")))?;
+        let _guard = LocalPwstrGuard(sid_pwstr);
+        let sid_str = unsafe { sid_pwstr.to_string() }
+            .map_err(|e| SandboxError::Ipc(format!("peer SID UTF-16 decode error: {e}")))?;
+        validate_windows_sid(&sid_str)?;
+        Ok(sid_str)
+    }
+
+    fn query_token_user_sid(token: HANDLE) -> Result<String> {
+        let mut needed: u32 = 0;
+        let first = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if let Err(err) = first {
+            if WIN32_ERROR::from_error(&err) != Some(ERROR_INSUFFICIENT_BUFFER) {
+                return Err(SandboxError::Ipc(format!(
+                    "GetTokenInformation(TokenUser) size probe failed: {err}"
+                )));
+            }
+        }
+        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+            return Err(SandboxError::Ipc(
+                "GetTokenInformation returned invalid buffer size".into(),
+            ));
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+        }
+        .map_err(|e| SandboxError::Ipc(format!("GetTokenInformation(TokenUser) failed: {e}")))?;
+
+        let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        psid_to_canonical_string(token_user.User.Sid)
+    }
+
+    fn query_token_appcontainer_sid(token: HANDLE) -> Result<Option<String>> {
+        let mut needed: u32 = 0;
+        let first =
+            unsafe { GetTokenInformation(token, TokenAppContainerSid, None, 0, &mut needed) };
+        if let Err(err) = first {
+            if WIN32_ERROR::from_error(&err) != Some(ERROR_INSUFFICIENT_BUFFER) {
+                return Err(SandboxError::Ipc(format!(
+                    "GetTokenInformation(TokenAppContainerSid) size probe failed: {err}"
+                )));
+            }
+        }
+        if needed < std::mem::size_of::<TOKEN_APPCONTAINER_INFORMATION>() as u32 {
+            return Ok(None);
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenAppContainerSid,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+        }
+        .map_err(|e| {
+            SandboxError::Ipc(format!(
+                "GetTokenInformation(TokenAppContainerSid) failed: {e}"
+            ))
+        })?;
+
+        let info = unsafe { &*(buf.as_ptr() as *const TOKEN_APPCONTAINER_INFORMATION) };
+        if info.TokenAppContainer.is_invalid() || info.TokenAppContainer.0.is_null() {
+            return Ok(None);
+        }
+        let ac_sid = psid_to_canonical_string(info.TokenAppContainer)?;
+        crate::appcontainer::validate_app_container_sid(&ac_sid)?;
+        Ok(Some(ac_sid))
+    }
+
     fn query_process_token_sid(pid: u32) -> Result<String> {
         if pid == 0 {
             return Err(SandboxError::Ipc("refusing PID 0 peer process".into()));
@@ -430,47 +546,100 @@ pub mod windows_pipe {
             .map_err(|e| SandboxError::Ipc(format!("OpenProcessToken failed: {e}")))?;
         let token = OwnedHandle::new(token_raw)?;
 
-        let mut needed: u32 = 0;
-        let first = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
-        if let Err(err) = first {
-            if WIN32_ERROR::from_error(&err) != Some(ERROR_INSUFFICIENT_BUFFER) {
-                return Err(SandboxError::Ipc(format!(
-                    "GetTokenInformation size probe failed: {err}"
-                )));
+        query_token_user_sid(token.raw())
+    }
+
+    /// Opens the connected Named Pipe client's token directly via `ImpersonateNamedPipeClient`
+    /// + `OpenThreadToken` (the gold-standard zero-PID-race Win32 check).
+    ///
+    /// Returns `Ok(Some(token))` when impersonation succeeds, `Ok(None)` when Windows returns
+    /// `ERROR_CANNOT_IMPERSONATE` (1368) because no byte has been read from the pipe yet, or
+    /// `Err(...)` for any other failure.
+    fn try_open_impersonated_pipe_token(pipe: HANDLE) -> Result<Option<OwnedHandle>> {
+        match unsafe { ImpersonateNamedPipeClient(pipe) } {
+            Ok(()) => {
+                let _revert_guard = RevertToSelfGuard;
+                let mut token_raw = HANDLE::default();
+                unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token_raw) }
+                    .map_err(|e| SandboxError::Ipc(format!("OpenThreadToken failed: {e}")))?;
+                Ok(Some(OwnedHandle::new(token_raw)?))
             }
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_CANNOT_IMPERSONATE) => Ok(None),
+            Err(err) => Err(SandboxError::Ipc(format!(
+                "ImpersonateNamedPipeClient failed: {err}"
+            ))),
         }
-        if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+    }
+
+    /// Opens the connected pipe client's process token while eliminating the PID-reuse TOCTOU
+    /// race by re-verifying `GetNamedPipeClientProcessId(pipe) == pid` while holding the
+    /// opened process handle.
+    fn open_verified_pipe_process_token(pipe: HANDLE) -> Result<(u32, OwnedHandle)> {
+        let mut client_pid: u32 = 0;
+        unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }
+            .map_err(|e| SandboxError::Ipc(format!("GetNamedPipeClientProcessId failed: {e}")))?;
+        if client_pid == 0 {
+            return Err(SandboxError::Ipc("refusing PID 0 peer process".into()));
+        }
+
+        let process_raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
+                .map_err(|e| SandboxError::Ipc(format!("OpenProcess failed: {e}")))?;
+        let process = OwnedHandle::new(process_raw)?;
+
+        // Confirm the pipe still belongs to the exact same PID while we hold `process` open
+        // (preventing PID reuse between the initial PID query and `OpenProcess`).
+        let mut confirm_pid: u32 = 0;
+        unsafe { GetNamedPipeClientProcessId(pipe, &mut confirm_pid) }
+            .map_err(|e| SandboxError::Ipc(format!("GetNamedPipeClientProcessId confirm failed: {e}")))?;
+        if confirm_pid != client_pid {
             return Err(SandboxError::Ipc(
-                "GetTokenInformation returned invalid buffer size".into(),
+                "Named Pipe client PID changed during verification".into(),
             ));
         }
 
-        let mut buf = vec![0u8; needed as usize];
-        unsafe {
-            GetTokenInformation(
-                token.raw(),
-                TokenUser,
-                Some(buf.as_mut_ptr().cast::<c_void>()),
-                needed,
-                &mut needed,
-            )
-        }
-        .map_err(|e| SandboxError::Ipc(format!("GetTokenInformation(TokenUser) failed: {e}")))?;
+        let mut token_raw = HANDLE::default();
+        unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token_raw) }
+            .map_err(|e| SandboxError::Ipc(format!("OpenProcessToken failed: {e}")))?;
+        Ok((client_pid, OwnedHandle::new(token_raw)?))
+    }
 
-        let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-        let sid = token_user.User.Sid;
-        if sid.is_invalid() || !unsafe { IsValidSid(sid) }.as_bool() {
-            return Err(SandboxError::Ipc("peer token contains invalid SID".into()));
+    fn verify_token_against_allowlists(
+        token: HANDLE,
+        client_pid: u32,
+        allowed_sids: &[String],
+        allowed_appcontainer_sids: &[String],
+    ) -> Result<PeerIdentity> {
+        let sid = query_token_user_sid(token)?;
+        let appcontainer_sid = query_token_appcontainer_sid(token)?;
+
+        if !verify_sid_against_allowlist(&sid, allowed_sids)? {
+            return Err(SandboxError::UnauthorizedClient {
+                pid: client_pid,
+                sid,
+            });
         }
 
-        let mut sid_pwstr = PWSTR::null();
-        unsafe { ConvertSidToStringSidW(sid, &mut sid_pwstr) }
-            .map_err(|e| SandboxError::Ipc(format!("ConvertSidToStringSidW failed: {e}")))?;
-        let _guard = LocalPwstrGuard(sid_pwstr);
-        let sid_str = unsafe { sid_pwstr.to_string() }
-            .map_err(|e| SandboxError::Ipc(format!("peer SID UTF-16 decode error: {e}")))?;
-        validate_windows_sid(&sid_str)?;
-        Ok(sid_str)
+        if !allowed_appcontainer_sids.is_empty() {
+            let Some(ref peer_ac_sid) = appcontainer_sid else {
+                return Err(SandboxError::UnauthorizedClient {
+                    pid: client_pid,
+                    sid,
+                });
+            };
+            if !verify_sid_against_allowlist(peer_ac_sid, allowed_appcontainer_sids)? {
+                return Err(SandboxError::UnauthorizedClient {
+                    pid: client_pid,
+                    sid: peer_ac_sid.clone(),
+                });
+            }
+        }
+
+        Ok(PeerIdentity {
+            pid: client_pid,
+            sid,
+            appcontainer_sid,
+        })
     }
 
     fn verify_sid_against_allowlist(peer_sid: &str, allowed_sids: &[String]) -> Result<bool> {
@@ -496,26 +665,70 @@ pub mod windows_pipe {
         Ok(false)
     }
 
-    /// Verifies the connected Named Pipe client's process token SID against `allowed_sids`
+    /// Verifies the connected Named Pipe client's token (`TokenUser` and optional
+    /// `TokenAppContainerSid`) against `allowed_sids` and `allowed_appcontainer_sids` BEFORE any
+    /// payload bytes are exposed.
+    ///
+    /// Prefers `ImpersonateNamedPipeClient` + `OpenThreadToken`; when called before the first
+    /// `ReadFile` on a newly connected pipe (`ERROR_CANNOT_IMPERSONATE`), falls back to
+    /// double-checked `GetNamedPipeClientProcessId` + `OpenProcessToken`, and `WinNamedPipeStream`
+    /// additionally re-verifies via `ImpersonateNamedPipeClient` + `OpenThreadToken` on the first
+    /// read before returning any bytes to the application.
+    pub fn verify_pipe_client_identity(
+        pipe: HANDLE,
+        allowed_sids: &[String],
+        allowed_appcontainer_sids: &[String],
+    ) -> Result<PeerIdentity> {
+        if let Some(impersonated_token) = try_open_impersonated_pipe_token(pipe)? {
+            let mut client_pid: u32 = 0;
+            let _ = unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) };
+            return verify_token_against_allowlists(
+                impersonated_token.raw(),
+                client_pid,
+                allowed_sids,
+                allowed_appcontainer_sids,
+            );
+        }
+
+        let (client_pid, process_token) = open_verified_pipe_process_token(pipe)?;
+        verify_token_against_allowlists(
+            process_token.raw(),
+            client_pid,
+            allowed_sids,
+            allowed_appcontainer_sids,
+        )
+    }
+
+    /// Strictly verifies the connected Named Pipe client using `ImpersonateNamedPipeClient` +
+    /// `OpenThreadToken` after the first `ReadFile` has bound the client's security context.
+    fn verify_pipe_client_impersonated_strict(
+        pipe: HANDLE,
+        allowed_sids: &[String],
+        allowed_appcontainer_sids: &[String],
+    ) -> Result<PeerIdentity> {
+        let token = try_open_impersonated_pipe_token(pipe)?.ok_or_else(|| {
+            SandboxError::Ipc(
+                "ImpersonateNamedPipeClient returned ERROR_CANNOT_IMPERSONATE after ReadFile"
+                    .into(),
+            )
+        })?;
+        let mut client_pid: u32 = 0;
+        let _ = unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) };
+        verify_token_against_allowlists(
+            token.raw(),
+            client_pid,
+            allowed_sids,
+            allowed_appcontainer_sids,
+        )
+    }
+
+    /// Verifies the connected Named Pipe client's token SID against `allowed_sids`
     /// BEFORE any payload bytes are read from the pipe.
     pub fn verify_pipe_client_sid(
         pipe: HANDLE,
         allowed_sids: &[String],
     ) -> Result<PeerIdentity> {
-        let mut client_pid: u32 = 0;
-        unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }
-            .map_err(|e| SandboxError::Ipc(format!("GetNamedPipeClientProcessId failed: {e}")))?;
-        let sid = query_process_token_sid(client_pid)?;
-        if !verify_sid_against_allowlist(&sid, allowed_sids)? {
-            return Err(SandboxError::UnauthorizedClient {
-                pid: client_pid,
-                sid,
-            });
-        }
-        Ok(PeerIdentity {
-            pid: client_pid,
-            sid,
-        })
+        verify_pipe_client_identity(pipe, allowed_sids, &[])
     }
 
     fn create_pipe_instance(config: &PipeServerConfig, first_instance: bool) -> Result<OwnedHandle> {
@@ -574,8 +787,10 @@ pub mod windows_pipe {
             .map_err(|e| SandboxError::Ipc(format!("CreateEventW failed: {e}")))?;
         let event = OwnedHandle::new(ev_raw)?;
 
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event.raw();
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
 
         match unsafe { ConnectNamedPipe(pipe.raw(), Some(&mut overlapped)) } {
             Ok(()) => Ok(()),
@@ -597,12 +812,14 @@ pub mod windows_pipe {
 
     fn overlapped_read_sync(pipe: HANDLE, buf: &mut [u8]) -> std::io::Result<usize> {
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let event = OwnedHandle::new(ev_raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event.raw();
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
         let mut read = 0u32;
         let max_len = buf.len().min(u32::MAX as usize);
         match unsafe { ReadFile(pipe, Some(&mut buf[..max_len]), Some(&mut read), Some(&mut overlapped)) }
@@ -636,12 +853,14 @@ pub mod windows_pipe {
 
     fn overlapped_write_sync(pipe: HANDLE, buf: &[u8]) -> std::io::Result<usize> {
         let ev_raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let event = OwnedHandle::new(ev_raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event.raw();
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
         let mut written = 0u32;
         let max_len = buf.len().min(u32::MAX as usize);
         match unsafe { WriteFile(pipe, Some(&buf[..max_len]), Some(&mut written), Some(&mut overlapped)) }
@@ -657,19 +876,46 @@ pub mod windows_pipe {
         }
     }
 
+    /// Server-side peer allowlist re-checked via `ImpersonateNamedPipeClient` + `OpenThreadToken`
+    /// on the very first `ReadFile` before exposing any payload bytes to the caller.
+    #[derive(Clone)]
+    struct FirstReadImpersonationCheck {
+        allowed_client_sids: Arc<Vec<String>>,
+        allowed_appcontainer_sids: Arc<Vec<String>>,
+    }
+
     /// Async wrapper over an overlapped Win32 Named Pipe handle.
     pub struct WinNamedPipeStream {
         handle: Arc<OwnedHandle>,
         is_server_end: bool,
+        pending_impersonation_check: Option<FirstReadImpersonationCheck>,
         read_fut: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
         write_fut: Option<tokio::task::JoinHandle<std::io::Result<usize>>>,
     }
 
     impl WinNamedPipeStream {
-        fn new(handle: OwnedHandle, is_server_end: bool) -> Self {
+        fn new_client(handle: OwnedHandle) -> Self {
             Self {
                 handle: Arc::new(handle),
-                is_server_end,
+                is_server_end: false,
+                pending_impersonation_check: None,
+                read_fut: None,
+                write_fut: None,
+            }
+        }
+
+        fn new_server(
+            handle: OwnedHandle,
+            allowed_client_sids: Vec<String>,
+            allowed_appcontainer_sids: Vec<String>,
+        ) -> Self {
+            Self {
+                handle: Arc::new(handle),
+                is_server_end: true,
+                pending_impersonation_check: Some(FirstReadImpersonationCheck {
+                    allowed_client_sids: Arc::new(allowed_client_sids),
+                    allowed_appcontainer_sids: Arc::new(allowed_appcontainer_sids),
+                }),
                 read_fut: None,
                 write_fut: None,
             }
@@ -703,9 +949,28 @@ pub mod windows_pipe {
             if self.read_fut.is_none() {
                 let handle = Arc::clone(&self.handle);
                 let len = buf.remaining().min(65_536);
+                let impersonation_check = self.pending_impersonation_check.take();
                 self.read_fut = Some(tokio::task::spawn_blocking(move || {
                     let mut tmp = vec![0u8; len];
                     let n = overlapped_read_sync(handle.raw(), &mut tmp)?;
+                    if n > 0 {
+                        if let Some(check) = impersonation_check {
+                            if let Err(err) = verify_pipe_client_impersonated_strict(
+                                handle.raw(),
+                                &check.allowed_client_sids,
+                                &check.allowed_appcontainer_sids,
+                            ) {
+                                tmp.fill(0);
+                                unsafe {
+                                    let _ = DisconnectNamedPipe(handle.raw());
+                                }
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    }
                     tmp.truncate(n);
                     Ok(tmp)
                 }));
@@ -721,9 +986,7 @@ pub mod windows_pipe {
                             Poll::Ready(Ok(()))
                         }
                         Ok(Err(e)) => Poll::Ready(Err(e)),
-                        Err(join_err) => {
-                            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, join_err)))
-                        }
+                        Err(join_err) => Poll::Ready(Err(std::io::Error::other(join_err))),
                     }
                 }
             }
@@ -750,9 +1013,7 @@ pub mod windows_pipe {
                     self.write_fut = None;
                     match res {
                         Ok(inner) => Poll::Ready(inner),
-                        Err(join_err) => {
-                            Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::Other, join_err)))
-                        }
+                        Err(join_err) => Poll::Ready(Err(std::io::Error::other(join_err))),
                     }
                 }
             }
@@ -788,52 +1049,53 @@ pub mod windows_pipe {
     #[async_trait]
     impl LocalTransportServer for WindowsNamedPipeServer {
         async fn accept(&self) -> Result<LocalConnection> {
-            loop {
-                let pending = {
-                    let mut slot = self.next_instance.lock().await;
-                    match slot.take() {
-                        Some(handle) => handle,
-                        None => create_pipe_instance(&self.config, false)?,
-                    }
-                };
+            let pending = {
+                let mut slot = self.next_instance.lock().await;
+                match slot.take() {
+                    Some(handle) => handle,
+                    None => create_pipe_instance(&self.config, false)?,
+                }
+            };
 
-                let allowed = self.config.allowed_client_sids.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    connect_overlapped_blocking(&pending)?;
-                    match verify_pipe_client_sid(pending.raw(), &allowed) {
-                        Ok(peer) => Ok((pending, peer)),
-                        Err(err) => {
-                            unsafe {
-                                let _ = DisconnectNamedPipe(pending.raw());
-                            }
-                            Err(err)
+            let allowed = self.config.allowed_client_sids.clone();
+            let allowed_ac = self.config.allowed_appcontainer_sids.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                connect_overlapped_blocking(&pending)?;
+                match verify_pipe_client_identity(pending.raw(), &allowed, &allowed_ac) {
+                    Ok(peer) => Ok((pending, peer)),
+                    Err(err) => {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pending.raw());
                         }
-                    }
-                })
-                .await
-                .map_err(|e| SandboxError::Ipc(format!("accept task join error: {e}")))?;
-
-                // Ensure a listening instance remains open so no squatter can hijack the pipe name.
-                {
-                    let mut slot = self.next_instance.lock().await;
-                    if slot.is_none() {
-                        *slot = Some(create_pipe_instance(&self.config, false)?);
+                        Err(err)
                     }
                 }
+            })
+            .await
+            .map_err(|e| SandboxError::Ipc(format!("accept task join error: {e}")))?;
 
-                match outcome {
-                    Ok((handle, peer)) => {
-                        return Ok(LocalConnection {
-                            peer,
-                            stream: Box::new(WinNamedPipeStream::new(handle, true)),
-                        });
-                    }
-                    Err(SandboxError::UnauthorizedClient { pid, sid }) => {
-                        tracing::warn!(pid, %sid, "rejected unauthorized Named Pipe client before reading");
-                        return Err(SandboxError::UnauthorizedClient { pid, sid });
-                    }
-                    Err(err) => return Err(err),
+            // Ensure a listening instance remains open so no squatter can hijack the pipe name.
+            {
+                let mut slot = self.next_instance.lock().await;
+                if slot.is_none() {
+                    *slot = Some(create_pipe_instance(&self.config, false)?);
                 }
+            }
+
+            match outcome {
+                Ok((handle, peer)) => Ok(LocalConnection {
+                    peer,
+                    stream: Box::new(WinNamedPipeStream::new_server(
+                        handle,
+                        self.config.allowed_client_sids.clone(),
+                        self.config.allowed_appcontainer_sids.clone(),
+                    )),
+                }),
+                Err(SandboxError::UnauthorizedClient { pid, sid }) => {
+                    tracing::warn!(pid, %sid, "rejected unauthorized Named Pipe client before reading");
+                    Err(SandboxError::UnauthorizedClient { pid, sid })
+                }
+                Err(err) => Err(err),
             }
         }
 
@@ -890,7 +1152,7 @@ pub mod windows_pipe {
             .await
             .map_err(|e| SandboxError::Ipc(format!("connect task join error: {e}")))??;
 
-            Ok(Box::new(WinNamedPipeStream::new(handle, false)))
+            Ok(Box::new(WinNamedPipeStream::new_client(handle)))
         }
     }
 }
@@ -943,12 +1205,31 @@ pub mod mock_pipe {
             }
         }
 
-        /// Returns a client handle that presents `sid` and `pid` upon connection.
+        /// Returns a client handle that presents `sid` and `pid` upon connection (unsandboxed).
         pub fn client_for_peer(&self, pid: u32, sid: impl Into<String>) -> MockPipeClient {
             MockPipeClient {
                 peer: PeerIdentity {
                     pid,
                     sid: sid.into(),
+                    appcontainer_sid: None,
+                },
+                tx: self.tx.clone(),
+                expected_endpoint: self.config.pipe_path.clone(),
+            }
+        }
+
+        /// Returns a client handle that presents `sid`, `pid`, and an AppContainer SID upon connection.
+        pub fn client_for_appcontainer(
+            &self,
+            pid: u32,
+            sid: impl Into<String>,
+            appcontainer_sid: impl Into<String>,
+        ) -> MockPipeClient {
+            MockPipeClient {
+                peer: PeerIdentity {
+                    pid,
+                    sid: sid.into(),
+                    appcontainer_sid: Some(appcontainer_sid.into()),
                 },
                 tx: self.tx.clone(),
                 expected_endpoint: self.config.pipe_path.clone(),
@@ -982,6 +1263,23 @@ pub mod mock_pipe {
                     pid: peer.pid,
                     sid: peer.sid,
                 });
+            }
+
+            if !self.config.allowed_appcontainer_sids.is_empty() {
+                let ac_allowed = pending
+                    .peer
+                    .appcontainer_sid
+                    .as_deref()
+                    .and_then(|ac| is_sid_allowed(ac, &self.config.allowed_appcontainer_sids).ok())
+                    .unwrap_or(false);
+                if !ac_allowed {
+                    let peer = pending.peer;
+                    drop(pending.server_side);
+                    return Err(SandboxError::UnauthorizedClient {
+                        pid: peer.pid,
+                        sid: peer.appcontainer_sid.unwrap_or(peer.sid),
+                    });
+                }
             }
 
             Ok(LocalConnection {
@@ -1086,6 +1384,7 @@ pub mod mock_pipe {
                 peer: PeerIdentity {
                     pid,
                     sid: self.mapped_sid.clone(),
+                    appcontainer_sid: None,
                 },
                 stream: Box::new(stream),
             })
@@ -1251,6 +1550,104 @@ mod tests {
         // The server dropped its stream end without reading; client writes fail / EOF cleanly.
         let mut probe = [0u8; 4];
         assert_eq!(client_stream.read(&mut probe).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn mock_pipe_enforces_allowed_appcontainer_sids_rejecting_unsandboxed_same_user() {
+        const AC_SID: &str = "S-1-15-2-10-20-30-40-50-60-70";
+        const OTHER_AC_SID: &str = "S-1-15-2-99-98-97-96-95-94-93";
+
+        let cfg = PipeServerConfig::new(
+            broker_pipe_path(OWNER_SID).unwrap(),
+            build_pipe_sddl(OWNER_SID, AC_SID).unwrap(),
+            vec![OWNER_SID.to_string()],
+        )
+        .unwrap()
+        .with_allowed_appcontainer_sids(vec![AC_SID.to_string()])
+        .unwrap();
+        let server = MockPipeServer::bind(cfg);
+
+        // Unsandboxed same-user process MUST be rejected!
+        let unsandboxed = server.client_for_peer(1111, OWNER_SID);
+        let _stream1 = unsandboxed.connect(server.endpoint()).await.unwrap();
+        assert!(matches!(
+            server.accept().await,
+            Err(SandboxError::UnauthorizedClient { pid: 1111, .. })
+        ));
+
+        // Wrong AppContainer SID MUST be rejected!
+        let wrong_ac = server.client_for_appcontainer(2222, OWNER_SID, OTHER_AC_SID);
+        let _stream2 = wrong_ac.connect(server.endpoint()).await.unwrap();
+        assert!(matches!(
+            server.accept().await,
+            Err(SandboxError::UnauthorizedClient { pid: 2222, .. })
+        ));
+
+        // Matching AppContainer SID is accepted!
+        let good_ac = server.client_for_appcontainer(3333, OWNER_SID, AC_SID);
+        let _stream3 = good_ac.connect(server.endpoint()).await.unwrap();
+        let conn = server.accept().await.unwrap();
+        assert_eq!(conn.peer.pid, 3333);
+        assert_eq!(conn.peer.sid, OWNER_SID);
+        assert_eq!(conn.peer.appcontainer_sid.as_deref(), Some(AC_SID));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_named_pipe_impersonates_peer_and_enforces_appcontainer_sids() {
+        use super::windows_pipe::{WindowsNamedPipeClient, WindowsNamedPipeServer};
+
+        let owner_sid = crate::paths::current_user_sid().unwrap();
+        let unique = uuid::Uuid::new_v4();
+
+        // 1. Same-user client accepted via ImpersonateNamedPipeClient when no AppContainer allowlist.
+        let pipe_ok = format!(r"\\.\pipe\keeper-test-impersonate-{unique}");
+        let sddl = build_pipe_sddl(&owner_sid, &owner_sid).unwrap();
+        let cfg_ok = PipeServerConfig::new(pipe_ok.clone(), sddl.clone(), vec![owner_sid.clone()])
+            .unwrap();
+        let server_ok = WindowsNamedPipeServer::bind(cfg_ok).unwrap();
+
+        let client_ep = pipe_ok.clone();
+        let expected_sid = owner_sid.clone();
+        let client_task = tokio::spawn(async move {
+            let client = WindowsNamedPipeClient {
+                expected_server_sids: vec![expected_sid],
+            };
+            let mut stream = client.connect(&client_ep).await.unwrap();
+            stream.write_all(b"hi").await.unwrap();
+            let mut resp = [0u8; 2];
+            stream.read_exact(&mut resp).await.unwrap();
+            resp
+        });
+
+        let mut conn = server_ok.accept().await.unwrap();
+        assert_eq!(conn.peer.sid, owner_sid);
+        assert_eq!(conn.peer.appcontainer_sid, None);
+        let mut req = [0u8; 2];
+        conn.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"hi");
+        conn.write_all(b"ok").await.unwrap();
+        assert_eq!(&client_task.await.unwrap(), b"ok");
+
+        // 2. Unsandboxed same-user client MUST be rejected when allowed_appcontainer_sids is set!
+        let pipe_ac = format!(r"\\.\pipe\keeper-test-ac-only-{unique}");
+        let cfg_ac = PipeServerConfig::new(pipe_ac.clone(), sddl, vec![owner_sid.clone()])
+            .unwrap()
+            .with_allowed_appcontainer_sids(vec!["S-1-15-2-1-2-3-4-5-6-7".to_string()])
+            .unwrap();
+        let server_ac = WindowsNamedPipeServer::bind(cfg_ac).unwrap();
+
+        let ac_ep = pipe_ac.clone();
+        let _client_ac = tokio::spawn(async move {
+            let client = WindowsNamedPipeClient::default();
+            let _ = client.connect(&ac_ep).await;
+        });
+
+        let err = match server_ac.accept().await {
+            Ok(_) => panic!("unsandboxed same-user client must be rejected on AppContainer-only pipe"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, SandboxError::UnauthorizedClient { .. }));
     }
 
     #[cfg(unix)]

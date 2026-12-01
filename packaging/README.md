@@ -4,7 +4,7 @@ This directory contains native Windows 10/11 (`x86_64-pc-windows-msvc`) installe
 
 ## Packaged Executables
 
-All 9 Windows binaries are staged into `target\staging\<Configuration>\bin\` and installed into `C:\Program Files\Keeper\` (with `keeper-prompt.exe` also staged to `C:\ProgramData\Keeper\bin\keeper-prompt.exe` for sandboxed AppContainer access):
+All 9 Windows binaries are staged into `target\staging\<Configuration>\bin\` and installed into `C:\Program Files\Keeper\` (with `keeper-prompt.exe` also staged to `C:\ProgramData\Keeper\bin\keeper-prompt.exe` for sandboxed AppContainer access, and `skills/keeper/SKILL.md` staged into `target\staging\<Configuration>\skills\SKILL.md` and installed to `C:\Program Files\Keeper\skills\SKILL.md`):
 
 | Binary | Crate / Source | Role |
 | --- | --- | --- |
@@ -49,7 +49,8 @@ Run the PowerShell build script from the repository root:
 
 Outputs:
 - Staged binaries: `target\staging\<Configuration>\bin\*.exe`
-- WiX v4 MSI: `target\packages\KeeperWindows-<Configuration>-x64.msi`
+- Staged agent skill: `target\staging\<Configuration>\skills\SKILL.md`
+- WiX v4 MSI: `target\packages\KeeperWindows-<Configuration>-x64.msi` (version read dynamically from workspace `Cargo.toml` as `X.Y.Z.0`)
 
 ## Manual Packaging Commands
 
@@ -59,24 +60,26 @@ Outputs:
 wix build packaging\wix\KeeperWindows.wxs `
   -arch x64 `
   -d BinDir="target\staging\Release\bin" `
+  -d SkillDir="target\staging\Release\skills" `
   -d Version="0.1.0.0" `
-  -d WfpServiceStart="demand" `
+  -d WfpServiceStart="auto" `
   -d PathScope="machine" `
   -o target\packages\KeeperWindows-Release-x64.msi
 ```
 
 Options:
-- `-d WfpServiceStart=demand` (manual start, default) or `-d WfpServiceStart=auto` (delayed auto-start via `ServiceConfig/@DelayedAutoStart`).
+- `-d WfpServiceStart=auto` (delayed auto-start via `ServiceConfig/@DelayedAutoStart`, **default**) or `-d WfpServiceStart=demand` (manual start).
 - `-d PathScope=machine` (HKLM system `PATH`, default) or `-d PathScope=user` (HKCU user `PATH`).
-- At install time, bind the helper service to a specific owner SID:
+- At install time, `KEEPER_OWNER_SID` automatically resolves to the interactive desktop (`explorer.exe`) user SID when elevated via UAC from a standard account (falling back to the current user SID). To bind the helper service to an explicit owner SID:
   `msiexec /i KeeperWindows-Release-x64.msi KEEPER_OWNER_SID=S-1-5-21-...`
 
 ### NSIS Fallback (`.exe`)
 
 ```powershell
 makensis /DBIN_DIR="target\staging\Release\bin" `
+  /DSKILL_DIR="target\staging\Release\skills" `
   /DOUT_FILE="target\packages\KeeperSetup-Release-x64.exe" `
-  /DWFP_SERVICE_START="demand" `
+  /DWFP_SERVICE_START="auto" `
   packaging\nsis\keeper.nsi
 ```
 

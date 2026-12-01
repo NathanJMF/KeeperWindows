@@ -134,7 +134,7 @@ pub fn decode_base32_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>, TotpErro
     }
 
     let padded = if seen_pad {
-        if cleaned.len() % 8 != 0 {
+        if !cleaned.len().is_multiple_of(8) {
             return Err(TotpError::InvalidBase32Secret);
         }
         cleaned

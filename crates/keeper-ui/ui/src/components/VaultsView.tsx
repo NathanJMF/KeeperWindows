@@ -29,6 +29,7 @@ interface VaultsViewProps {
   onSearchChange: (value: string) => void;
   onUnlockVault: (vaultId: string, password: string | null, remember: boolean) => Promise<void>;
   onLockVault: (vaultId: string) => Promise<void>;
+  onForgetSavedPassword?: (vaultId: string) => Promise<void>;
   onOpenAddVault: () => void;
   onRemoveVault: (vaultId: string) => Promise<void>;
   onLoadDetail: (vaultId: string, entryId: string) => Promise<EntryDetail>;
@@ -56,6 +57,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   onSearchChange,
   onUnlockVault,
   onLockVault,
+  onForgetSavedPassword,
   onOpenAddVault,
   onRemoveVault,
   onLoadDetail,
@@ -71,6 +73,8 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const [unlockPassword, setUnlockPassword] = useState("");
   const [unlockRemember, setUnlockRemember] = useState(true);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
+  const [vaultActionError, setVaultActionError] = useState<string | null>(null);
 
   const handleSort = (col: SortColumn) => {
     if (sortCol !== col) {
@@ -162,7 +166,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           </div>
         </div>
         {vault && (
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             {vault.locked ? (
               <button type="button" className="keeper-btn keeper-btn-primary" onClick={handleUnlockClick}>
                 <UnlockIcon size={15} />
@@ -174,11 +178,29 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 Lock Vault
               </button>
             )}
+            {vault.has_saved_password && onForgetSavedPassword && (
+              <button
+                type="button"
+                className="keeper-btn"
+                title="Clear DPAPI saved password from Windows Credential Manager"
+                onClick={() => {
+                  setVaultActionError(null);
+                  void onForgetSavedPassword(vault.id).catch((err) => {
+                    setVaultActionError(err instanceof Error ? err.message : String(err));
+                  });
+                }}
+              >
+                Forget Saved Password
+              </button>
+            )}
             <button
               type="button"
               className="keeper-btn keeper-btn-quiet"
               title="Remove Vault from Keeper"
-              onClick={() => void onRemoveVault(vault.id)}
+              onClick={() => {
+                setVaultActionError(null);
+                setConfirmRemoveOpen(true);
+              }}
             >
               <TrashIcon size={14} />
               Remove
@@ -186,6 +208,20 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           </div>
         )}
       </div>
+
+      {vaultActionError && (
+        <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
+          <span>{vaultActionError}</span>
+          <button
+            type="button"
+            className="keeper-btn keeper-btn-quiet"
+            style={{ minHeight: 22, padding: "2px 8px" }}
+            onClick={() => setVaultActionError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="keeper-card">
         {vault && !vault.locked && (
@@ -420,6 +456,58 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               )}
             </div>
           </aside>
+        </div>
+      )}
+
+      {confirmRemoveOpen && vault && (
+        <div className="keeper-modal-backdrop" onClick={() => setConfirmRemoveOpen(false)}>
+          <div
+            className="keeper-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Remove ${vault.name}`}
+            style={{ width: 440 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="keeper-modal-header">
+              <strong>Remove &ldquo;{vault.name}&rdquo; from Keeper?</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet"
+                onClick={() => setConfirmRemoveOpen(false)}
+                aria-label="Cancel remove vault"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+            <div className="keeper-modal-body">
+              <div>
+                Keeper will unregister this vault and clear any saved Credential Manager password. Your{" "}
+                <code>.kdbx</code> file on disk will not be deleted.
+              </div>
+              <div className="keeper-muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                {vault.database_path}
+              </div>
+            </div>
+            <div className="keeper-modal-footer">
+              <button type="button" className="keeper-btn" onClick={() => setConfirmRemoveOpen(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-danger"
+                onClick={() => {
+                  const id = vault.id;
+                  setConfirmRemoveOpen(false);
+                  void onRemoveVault(id).catch((err) => {
+                    setVaultActionError(err instanceof Error ? err.message : String(err));
+                  });
+                }}
+              >
+                Remove Vault
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

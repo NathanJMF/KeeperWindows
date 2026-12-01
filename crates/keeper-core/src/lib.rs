@@ -1,5 +1,6 @@
 //! Core wire protocol, strict JSON validation, origin normalization, TOTP, and secret scrubbing.
 
+pub mod contracts;
 pub mod json_guard;
 pub mod origin;
 pub mod protocol;
@@ -7,6 +8,12 @@ pub mod scrub;
 pub mod totp;
 pub mod usage;
 
+pub use contracts::{
+    validate_console_inputs, validate_console_key_spec, BodyEncoding, ConsoleConnectRequest,
+    ConsoleInputEvent, ConsoleOpenDescriptor, ConsoleSocketSpec, ContractError,
+    GuestAutoApprovalKey, GuestPollSpec, GuestSubmitSpec, GuestWorkflowDescriptor,
+    ProvisionAccountFields, ProvisionAccountPayload, ReviewActionKey, ScopedAutoApprovalKey,
+};
 pub use protocol::PROTOCOL_VERSION as WIRE_PROTOCOL_VERSION;
 
 /// Returns `true` when `ch` matches Python's `str.isprintable()` semantics.

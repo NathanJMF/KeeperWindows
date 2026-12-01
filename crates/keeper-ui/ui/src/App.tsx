@@ -58,8 +58,8 @@ export const App: React.FC = () => {
   const [selectedVaultId, setSelectedVaultId] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [groupsByVault, setGroupsByVault] = useState<Record<string, GroupNode[]>>({});
-  const [expandedSidebarVaults, setExpandedSidebarVaults] = useState<Set<string>>(() => new Set(["vault-work"]));
-  const [expandedSidebarGroups, setExpandedSidebarGroups] = useState<Set<string>>(() => new Set(["grp-prod"]));
+  const [expandedSidebarVaults, setExpandedSidebarVaults] = useState<Set<string>>(() => new Set());
+  const [expandedSidebarGroups, setExpandedSidebarGroups] = useState<Set<string>>(() => new Set());
 
   const [entries, setEntries] = useState<EntryRow[]>([]);
   const [entrySearch, setEntrySearch] = useState("");
@@ -191,6 +191,22 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab]);
 
+  const handleUnlockVaultByNameOrId = useCallback(
+    async (vaultNameOrId: string, password?: string | null, reviewRequestId?: string) => {
+      const target = vaults.find((v) => v.id === vaultNameOrId || v.name === vaultNameOrId);
+      if (!target) {
+        throw new Error(`Vault "${vaultNameOrId}" not found.`);
+      }
+      await workspaceApi.unlockVault(target.id, password ?? null, true);
+      await refreshAll();
+      if (reviewRequestId) {
+        const refreshed = await workspaceApi.openReviewModal(reviewRequestId);
+        setActiveReview(refreshed);
+      }
+    },
+    [vaults, refreshAll],
+  );
+
   if (isStandaloneReview) {
     const reviewItem = activeReview ?? pendingReviews[0] ?? null;
     if (!reviewItem) {
@@ -202,8 +218,10 @@ export const App: React.FC = () => {
     }
     return (
       <ReviewModal
+        key={reviewItem.request_id}
         item={reviewItem}
         standalone
+        vaults={vaults}
         onDismiss={async () => {
           await workspaceApi.closeReviewModal();
           setActiveReview(null);
@@ -211,6 +229,11 @@ export const App: React.FC = () => {
         onResumeAgentAccess={async () => {
           await workspaceApi.setAgentPaused(false);
           await refreshAll();
+          const refreshed = await workspaceApi.openReviewModal(reviewItem.request_id);
+          setActiveReview(refreshed);
+        }}
+        onUnlockVault={async (vaultNameOrId, password) => {
+          await handleUnlockVaultByNameOrId(vaultNameOrId, password, reviewItem.request_id);
         }}
         onSubmitDecision={async (input) => {
           await workspaceApi.submitReviewDecision(input);
@@ -502,6 +525,10 @@ export const App: React.FC = () => {
                 await workspaceApi.lockVault(vaultId);
                 await refreshAll();
               }}
+              onForgetSavedPassword={async (vaultId) => {
+                await workspaceApi.forgetSavedPassword(vaultId);
+                await refreshAll();
+              }}
               onOpenAddVault={openAddVaultModal}
               onRemoveVault={handleRemoveVault}
               onLoadDetail={(vaultId, entryId) => workspaceApi.getEntryDetail(vaultId, entryId)}
@@ -612,11 +639,22 @@ export const App: React.FC = () => {
             await workspaceApi.unlockVault(vaultId, null, true);
             await refreshAll();
           }}
+          onForgetSavedPassword={async (vaultId) => {
+            await workspaceApi.forgetSavedPassword(vaultId);
+            await refreshAll();
+          }}
           onAddVault={() => {
             setSettingsOpen(false);
             openAddVaultModal();
           }}
           onRemoveVault={handleRemoveVault}
+          onInstallClientIntegration={async (clientId) => {
+            const result = await workspaceApi.installClientIntegration(clientId);
+            const updated = await workspaceApi.getSettings();
+            setSettings(updated);
+            await refreshAll();
+            return result;
+          }}
         />
       )}
 
@@ -755,7 +793,9 @@ export const App: React.FC = () => {
 
       {activeReview && (
         <ReviewModal
+          key={activeReview.request_id}
           item={activeReview}
+          vaults={vaults}
           onDismiss={async () => {
             await workspaceApi.closeReviewModal();
             setActiveReview(null);
@@ -765,6 +805,9 @@ export const App: React.FC = () => {
             await refreshAll();
             const refreshed = await workspaceApi.openReviewModal(activeReview.request_id);
             setActiveReview(refreshed);
+          }}
+          onUnlockVault={async (vaultNameOrId, password) => {
+            await handleUnlockVaultByNameOrId(vaultNameOrId, password, activeReview.request_id);
           }}
           onSubmitDecision={handleReviewDecision}
         />

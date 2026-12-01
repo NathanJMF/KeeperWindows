@@ -99,6 +99,47 @@ where
     ordered.into_iter().map(Zeroizing::new).collect()
 }
 
+fn strip_ansi_and_control(text: &str) -> String {
+    let no_osc = ansi_osc_regex().replace_all(text, "");
+    let no_csi = ansi_csi_regex().replace_all(&no_osc, "");
+    let mut printable = String::with_capacity(no_csi.len());
+    for ch in no_csi.chars() {
+        if is_printable_char(ch) || matches!(ch, '\n' | '\t' | '\r') {
+            printable.push(ch);
+        }
+    }
+    printable
+}
+
+fn redact_variants<I, S>(text: String, forbidden: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let variants = forbidden_variants(forbidden);
+    if variants.is_empty() {
+        return text;
+    }
+    let mut alternation = String::new();
+    for (idx, secret) in variants.iter().enumerate() {
+        if idx > 0 {
+            alternation.push('|');
+        }
+        alternation.push_str(&regex::escape(secret.as_str()));
+    }
+    match Regex::new(&alternation) {
+        Ok(re) => re.replace_all(&text, "[REDACTED]").into_owned(),
+        Err(_) => {
+            // Fail-closed sequential longest-first redaction if alternation exceeds regex size limit.
+            let mut acc = text;
+            for secret in &variants {
+                acc = acc.replace(secret.as_str(), "[REDACTED]");
+            }
+            acc
+        }
+    }
+}
+
 /// Strips ANSI OSC/CSI sequences and non-printable control characters, redacts every
 /// secret variant longest-first with `[REDACTED]`, collapses whitespace, and bounds
 /// output length to `max_len` characters (matching `result_delivery.py:scrub_error_text`).
@@ -111,38 +152,8 @@ where
         return String::new();
     }
 
-    let no_osc = ansi_osc_regex().replace_all(text, "");
-    let no_csi = ansi_csi_regex().replace_all(&no_osc, "");
-    let mut printable = String::with_capacity(no_csi.len());
-    for ch in no_csi.chars() {
-        if is_printable_char(ch) || matches!(ch, '\n' | '\t' | '\r') {
-            printable.push(ch);
-        }
-    }
-
-    let variants = forbidden_variants(forbidden);
-    let redacted = if variants.is_empty() {
-        printable
-    } else {
-        let mut alternation = String::new();
-        for (idx, secret) in variants.iter().enumerate() {
-            if idx > 0 {
-                alternation.push('|');
-            }
-            alternation.push_str(&regex::escape(secret.as_str()));
-        }
-        match Regex::new(&alternation) {
-            Ok(re) => re.replace_all(&printable, "[REDACTED]").into_owned(),
-            Err(_) => {
-                // Fail-closed sequential longest-first redaction if alternation exceeds regex size limit.
-                let mut acc = printable;
-                for secret in &variants {
-                    acc = acc.replace(secret.as_str(), "[REDACTED]");
-                }
-                acc
-            }
-        }
-    };
+    let printable = strip_ansi_and_control(text);
+    let redacted = redact_variants(printable, forbidden);
 
     let collapsed = redacted
         .split_whitespace()
@@ -163,6 +174,35 @@ where
     }
 
     collapsed
+}
+
+/// Strips ANSI CSI/OSC escape sequences and non-printable control characters and redacts all
+/// encoded secret variants with `[REDACTED]` while PRESERVING `\n`, `\r`, `\t`, indentation,
+/// and valid UTF-8/Unicode characters (no whitespace flattening).
+///
+/// Truncates cleanly on a UTF-8 character boundary to at most `max_bytes` UTF-8 bytes and
+/// returns `(scrubbed, truncated)`.
+pub fn scrub_multiline_output(raw: &str, secrets: &[&str], max_bytes: usize) -> (String, bool) {
+    if raw.is_empty() {
+        return (String::new(), false);
+    }
+
+    let printable = strip_ansi_and_control(raw);
+    let redacted = redact_variants(printable, secrets.iter().copied());
+
+    if redacted.len() <= max_bytes {
+        return (redacted, false);
+    }
+
+    let mut cut = 0usize;
+    for (idx, ch) in redacted.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        cut = next;
+    }
+    (redacted[..cut].to_owned(), true)
 }
 
 #[cfg(test)]
@@ -235,5 +275,33 @@ mod tests {
         assert_eq!(bounded.chars().count(), 40);
         assert!(bounded.ends_with("..."));
         assert_eq!(scrub_error_text("hello", &[] as &[&str], 3), "hel");
+    }
+
+    #[test]
+    fn scrub_multiline_output_preserves_formatting_unicode_redacts_and_truncates_on_utf8_boundary() {
+        let secret = "SuperS3cret!";
+        let b64 = B64_STANDARD.encode(secret.as_bytes());
+        let raw = format!(
+            "\x1b]0;xterm\x07\x1b[32mline 1\x1b[0m\r\n\tindented: {secret}\n\tcafé 日本語 {b64}\x00\n"
+        );
+        let (out, truncated) = scrub_multiline_output(&raw, &[secret], 4096);
+        assert!(!truncated);
+        assert_eq!(
+            out,
+            "line 1\r\n\tindented: [REDACTED]\n\tcafé 日本語 [REDACTED]\n"
+        );
+
+        // UTF-8 boundary truncation must never panic or split multibyte chars.
+        let (cut, is_trunc) = scrub_multiline_output("ab日本語", &[], 4);
+        assert!(is_trunc);
+        assert_eq!(cut, "ab"); // "日" takes 3 bytes (2+3=5 > 4)
+
+        let (cut2, is_trunc2) = scrub_multiline_output("ab日本語", &[], 5);
+        assert!(is_trunc2);
+        assert_eq!(cut2, "ab日");
+
+        let (empty, empty_trunc) = scrub_multiline_output("abc", &[], 0);
+        assert!(empty_trunc);
+        assert_eq!(empty, "");
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod kdbx;
+mod kdbx_attachments;
 pub mod revision;
 pub mod secret;
 pub mod worker;

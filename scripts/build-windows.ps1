@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds KeeperWindows UI, Rust workspace binaries, Tauri desktop host, and optional WiX v4 MSI.
+    Builds KeeperWindows UI, Rust workspace binaries, Tauri desktop host, and optional WiX v4 MSI / NSIS installer.
 
 .PARAMETER Configuration
     Build configuration: Release (default) or Debug.
@@ -50,15 +50,44 @@ function Invoke-Checked {
     }
 }
 
+function Get-WorkspaceSemVer {
+    param(
+        [Parameter(Mandatory = $true)][string]$CargoTomlPath
+    )
+
+    if (-not (Test-Path $CargoTomlPath)) {
+        throw "Workspace Cargo.toml not found: $CargoTomlPath"
+    }
+
+    $inWorkspacePackage = $false
+    foreach ($line in Get-Content -Path $CargoTomlPath) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inWorkspacePackage = ($Matches[1].Trim() -eq 'workspace.package')
+            continue
+        }
+        if ($inWorkspacePackage -and $trimmed -match '^version\s*=\s*"(\d+\.\d+\.\d+)(?:-[^"]+)?"') {
+            return $Matches[1]
+        }
+    }
+    throw "Unable to locate [workspace.package] version = `"X.Y.Z`" in $CargoTomlPath"
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$CargoTomlPath = Join-Path $RepoRoot 'Cargo.toml'
+$SemVer = Get-WorkspaceSemVer -CargoTomlPath $CargoTomlPath
+$MsiVersion = "$SemVer.0"
 $ConfigLower = $Configuration.ToLowerInvariant()
 $UiDir = Join-Path $RepoRoot 'crates\keeper-ui\ui'
 $UiDistDir = Join-Path $UiDir 'dist'
 $TauriDir = Join-Path $RepoRoot 'crates\keeper-ui\src-tauri'
+$SkillSourcePath = Join-Path $RepoRoot 'skills\keeper\SKILL.md'
 $WorkspaceTargetBinDir = Join-Path $RepoRoot "target\$ConfigLower"
 $TauriTargetBinDir = Join-Path $TauriDir "target\$ConfigLower"
 $StageDir = Join-Path $RepoRoot "target\staging\$Configuration"
 $StageBinDir = Join-Path $StageDir 'bin'
+$StageSkillsDir = Join-Path $StageDir 'skills'
+$StageSkillPath = Join-Path $StageSkillsDir 'SKILL.md'
 $PackageDir = Join-Path $RepoRoot 'target\packages'
 
 $WorkspaceExecutables = @(
@@ -74,7 +103,7 @@ $WorkspaceExecutables = @(
 
 $AllExpectedExecutables = @('keeper.exe') + $WorkspaceExecutables
 
-Write-Host "=== KeeperWindows Build ($Configuration) ===" -ForegroundColor Green
+Write-Host "=== KeeperWindows Build ($Configuration, v$SemVer / MSI $MsiVersion) ===" -ForegroundColor Green
 Write-Host "RepoRoot: $RepoRoot"
 
 # 1. Build React/Vite frontend bundle
@@ -126,16 +155,17 @@ if ($HasCargoTauri) {
     Invoke-Checked -FilePath $CargoCmd -Arguments $TauriArgs -WorkingDirectory $TauriDir
 }
 else {
-    Write-Warning "cargo-tauri CLI not detected; building keeper-desktop host directly via cargo build."
-    $TauriCargoArgs = @('build', '--features', 'custom-protocol')
+    Write-Warning "cargo-tauri CLI not detected; building keeper-desktop host directly via cargo build --locked."
+    $TauriCargoArgs = @('build', '--locked', '--features', 'custom-protocol')
     if ($Configuration -eq 'Release') {
         $TauriCargoArgs += '--release'
     }
     Invoke-Checked -FilePath $CargoCmd -Arguments $TauriCargoArgs -WorkingDirectory $TauriDir
 }
 
-# 4. Stage and verify all 9 expected Windows executables
+# 4. Stage and verify all 9 expected Windows executables + skills/SKILL.md
 New-Item -ItemType Directory -Path $StageBinDir -Force | Out-Null
+New-Item -ItemType Directory -Path $StageSkillsDir -Force | Out-Null
 
 $DesktopCandidateNames = @('keeper.exe', 'Keeper.exe', 'keeper-desktop.exe')
 $DesktopSourcePath = $null
@@ -160,6 +190,11 @@ foreach ($exe in $WorkspaceExecutables) {
     Copy-Item -Path $src -Destination (Join-Path $StageBinDir $exe) -Force
 }
 
+if (-not (Test-Path $SkillSourcePath)) {
+    throw "Expected Keeper agent skill missing: $SkillSourcePath"
+}
+Copy-Item -Path $SkillSourcePath -Destination $StageSkillPath -Force
+
 Write-Host "`nVerified staged binaries in '$StageBinDir':" -ForegroundColor Green
 foreach ($exe in $AllExpectedExecutables) {
     $staged = Join-Path $StageBinDir $exe
@@ -173,6 +208,13 @@ foreach ($exe in $AllExpectedExecutables) {
     $hash = (Get-FileHash -Path $staged -Algorithm SHA256).Hash
     Write-Host ("  {0,-26} {1,10:N0} bytes  SHA256={2}" -f $exe, $item.Length, $hash)
 }
+
+$skillItem = Get-Item $StageSkillPath
+if ($skillItem.Length -le 0) {
+    throw "Staging verification failed: empty skill file $StageSkillPath"
+}
+$skillHash = (Get-FileHash -Path $StageSkillPath -Algorithm SHA256).Hash
+Write-Host ("  {0,-26} {1,10:N0} bytes  SHA256={2}" -f 'skills\SKILL.md', $skillItem.Length, $skillHash)
 
 # 5. Optional WiX v4 MSI packaging
 if ($PackageWix) {
@@ -206,8 +248,9 @@ if ($PackageWix) {
         $WxsPath,
         '-arch', 'x64',
         '-d', "BinDir=$StageBinDir",
+        '-d', "SkillDir=$StageSkillsDir",
         '-d', "IconPath=$IconPath",
-        '-d', 'Version=0.1.0.0',
+        '-d', "Version=$MsiVersion",
         '-o', $MsiOut
     ) -WorkingDirectory $RepoRoot
 
@@ -229,6 +272,8 @@ if ($PackageNsis) {
     $NsisOut = Join-Path $PackageDir "KeeperSetup-$Configuration-x64.exe"
     Invoke-Checked -FilePath $MakensisCmd -Arguments @(
         "/DBIN_DIR=$StageBinDir",
+        "/DSKILL_DIR=$StageSkillsDir",
+        "/DPRODUCT_VERSION=$SemVer",
         "/DOUT_FILE=$NsisOut",
         $NsiPath
     ) -WorkingDirectory $RepoRoot

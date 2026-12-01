@@ -15,7 +15,9 @@ pub mod socks5;
 pub mod wfp;
 mod wire_json;
 
+pub use appcontainer::AppContainerLoopbackExemption;
 pub use keeper_core::WIRE_PROTOCOL_VERSION;
+pub use paths::{current_user_sid, restrict_path_to_owner};
 
 /// Crate identifier used by sandbox helper binaries.
 pub const SANDBOX_CRATE_NAME: &str = "keeper-win-sandbox";

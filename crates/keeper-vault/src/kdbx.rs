@@ -10,6 +10,7 @@
 //! - `outer_iv` (cipher IV size)
 //! - `inner_random_stream_key` (inner stream cipher key size)
 //! - `kdf_seed` (32 bytes via `KdfConfig::get_kdf_and_seed`)
+//!
 //! and recomputes the header SHA-256, header HMAC, master key, inner protected stream,
 //! compressed payload, outer ciphertext, and HMAC block stream from scratch.
 //!
@@ -596,10 +597,7 @@ impl fmt::Debug for StagedEdit {
 impl StagedEdit {
     /// Atomically publish the staged encrypted database to disk and swap live vault state.
     pub fn commit(mut self, vault: &mut KdbxVault) -> VaultResult<EditCommitOutcome> {
-        let staged = self
-            .staged_file
-            .take()
-            .ok_or_else(|| VaultError::Cancelled)?;
+        let staged = self.staged_file.take().ok_or(VaultError::Cancelled)?;
 
         let current_path = vault.path.as_deref().ok_or(VaultError::ReadOnly)?;
         if current_path != self.target_path.as_path() {
@@ -651,6 +649,7 @@ pub struct KdbxVault {
     fingerprint: String,
     key: Option<VaultKeyMaterial>,
     attachments: HashMap<Uuid, Vec<EntryAttachment>>,
+    entry_binary_refs: HashMap<Uuid, Vec<(String, String)>>,
 }
 
 impl fmt::Debug for KdbxVault {
@@ -736,6 +735,7 @@ impl KdbxVault {
             fingerprint: String::new(),
             key: Some(key_material),
             attachments: HashMap::new(),
+            entry_binary_refs: HashMap::new(),
         })
     }
 
@@ -820,15 +820,20 @@ impl KdbxVault {
         };
         verify_unique_uuids(&database)?;
 
-        let attachments = if !database.header_attachments.is_empty()
+        let (attachments, entry_binary_refs) = if !database.header_attachments.is_empty()
             || !database.meta.binaries.binaries.is_empty()
         {
             let xml_key = key_material.to_database_key()?;
             let xml_bytes =
                 Database::get_xml(&mut Cursor::new(raw_bytes), xml_key).map_err(map_open_error)?;
-            extract_entry_attachments(&database, &xml_bytes)
+            let parsed_refs = std::str::from_utf8(&xml_bytes)
+                .map(parse_entry_binary_refs)
+                .unwrap_or_default();
+            let resolved = resolve_entry_attachments(&database, &parsed_refs);
+            let ref_map: HashMap<Uuid, Vec<(String, String)>> = parsed_refs.into_iter().collect();
+            (resolved, ref_map)
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
 
         let fingerprint = bytes_fingerprint(raw_bytes);
@@ -840,6 +845,7 @@ impl KdbxVault {
             fingerprint,
             key: if writable { Some(key_material) } else { None },
             attachments,
+            entry_binary_refs,
         })
     }
 
@@ -1245,15 +1251,13 @@ impl KdbxVault {
             return Err(VaultError::TooLarge);
         }
 
-        let db_key = self
-            .key
-            .as_ref()
-            .ok_or(VaultError::ReadOnly)?
-            .to_database_key()?;
-        let mut encrypted = Zeroizing::new(Vec::new());
-        candidate_db
-            .save(&mut *encrypted, db_key)
-            .map_err(|err| VaultError::SaveFailed(err.to_string()))?;
+        let key_material = self.key.as_ref().ok_or(VaultError::ReadOnly)?;
+        let encrypted = serialize_kdbx4_with_attachments(
+            &candidate_db,
+            key_material,
+            &self.entry_binary_refs,
+            &self.attachments,
+        )?;
 
         let new_fingerprint = bytes_fingerprint(&encrypted);
 
@@ -1281,19 +1285,18 @@ impl KdbxVault {
         })
     }
 
-    /// Encrypt the current database to an in-memory KDBX 4 byte vector.
+    /// Encrypt the current database to an in-memory KDBX 4 byte vector, preserving all
+    /// KDBX4 header attachments and `<Entry><Binary>` references with fail-closed verification.
     pub fn save_to_vec(&self) -> VaultResult<Vec<u8>> {
         self.ensure_writable()?;
-        let db_key = self
-            .key
-            .as_ref()
-            .ok_or(VaultError::ReadOnly)?
-            .to_database_key()?;
-        let mut out = Vec::new();
-        self.database
-            .save(&mut out, db_key)
-            .map_err(|err| VaultError::SaveFailed(err.to_string()))?;
-        Ok(out)
+        let key_material = self.key.as_ref().ok_or(VaultError::ReadOnly)?;
+        let encrypted = serialize_kdbx4_with_attachments(
+            &self.database,
+            key_material,
+            &self.entry_binary_refs,
+            &self.attachments,
+        )?;
+        Ok(encrypted.to_vec())
     }
 
     /// Atomically save the database back to its existing file on disk (checking `FileStamp` first)
@@ -1394,6 +1397,7 @@ impl KdbxVault {
     fn clear_memory(&mut self) {
         self.key = None;
         self.attachments.clear();
+        self.entry_binary_refs.clear();
         clear_group_secrets(&mut self.database.root);
         self.database.header_attachments.clear();
         self.database.meta.binaries.binaries.clear();
@@ -1790,11 +1794,18 @@ fn decode_private_key_bytes(raw: &[u8]) -> Option<Zeroizing<String>> {
 /// Extract `<Entry><UUID>...<Binary><Key>name</Key><Value Ref="id"/></Binary>` from raw KDBX XML
 /// and resolve binary payloads against `db.header_attachments` (KDBX4) or `db.meta.binaries` (KDBX3).
 fn extract_entry_attachments(db: &Database, xml_bytes: &[u8]) -> HashMap<Uuid, Vec<EntryAttachment>> {
-    let mut map: HashMap<Uuid, Vec<EntryAttachment>> = HashMap::new();
     let Ok(xml) = std::str::from_utf8(xml_bytes) else {
-        return map;
+        return HashMap::new();
     };
     let parsed_refs = parse_entry_binary_refs(xml);
+    resolve_entry_attachments(db, &parsed_refs)
+}
+
+fn resolve_entry_attachments(
+    db: &Database,
+    parsed_refs: &[(Uuid, Vec<(String, String)>)],
+) -> HashMap<Uuid, Vec<EntryAttachment>> {
+    let mut map: HashMap<Uuid, Vec<EntryAttachment>> = HashMap::new();
     for (entry_uuid, refs) in parsed_refs {
         let mut resolved = Vec::new();
         for (name, ref_id) in refs {
@@ -1820,16 +1831,134 @@ fn extract_entry_attachments(db: &Database, xml_bytes: &[u8]) -> HashMap<Uuid, V
             };
             if let Some(bytes) = bytes_opt {
                 resolved.push(EntryAttachment {
-                    name,
+                    name: name.clone(),
                     data: SecretBytes::new(bytes.to_vec()),
                 });
             }
         }
         if !resolved.is_empty() {
-            map.insert(entry_uuid, resolved);
+            map.insert(*entry_uuid, resolved);
         }
     }
     map
+}
+
+fn collect_all_entry_uuids(group: &Group, out: &mut HashSet<Uuid>) {
+    for entry in &group.entries {
+        out.insert(entry.uuid);
+    }
+    for child in &group.groups {
+        collect_all_entry_uuids(child, out);
+    }
+}
+
+/// Serializes `db` to KDBX4, re-injecting any `<Entry><Binary>` references that `keepass` 0.8.21
+/// drops, and runs a fail-closed round-trip verification guard whenever any attachment is present.
+fn serialize_kdbx4_with_attachments(
+    db: &Database,
+    key_material: &VaultKeyMaterial,
+    entry_binary_refs: &HashMap<Uuid, Vec<(String, String)>>,
+    expected_attachments: &HashMap<Uuid, Vec<EntryAttachment>>,
+) -> VaultResult<Zeroizing<Vec<u8>>> {
+    let db_key = key_material.to_database_key()?;
+    let mut raw_encrypted = Zeroizing::new(Vec::new());
+    db.save(&mut *raw_encrypted, db_key)
+        .map_err(|err| VaultError::SaveFailed(err.to_string()))?;
+
+    let final_encrypted = if !entry_binary_refs.is_empty() {
+        crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
+            &raw_encrypted,
+            key_material.password.as_deref().map(String::as_str),
+            key_material.keyfile_bytes.as_deref().map(Vec::as_slice),
+            entry_binary_refs,
+        )?
+    } else {
+        raw_encrypted
+    };
+
+    if !expected_attachments.is_empty() || !db.header_attachments.is_empty() {
+        verify_saved_attachments(&final_encrypted, db, key_material, expected_attachments)?;
+    }
+
+    Ok(final_encrypted)
+}
+
+/// Fail-closed safety guard: re-parses freshly-saved KDBX4 bytes and refuses to commit/save if
+/// any previously-present header attachment or entry `<Binary>` attachment would be lost or altered.
+fn verify_saved_attachments(
+    saved_bytes: &[u8],
+    expected_db: &Database,
+    key_material: &VaultKeyMaterial,
+    expected_attachments: &HashMap<Uuid, Vec<EntryAttachment>>,
+) -> VaultResult<()> {
+    let parse_key = key_material.to_database_key()?;
+    let reparsed_db = Database::parse(saved_bytes, parse_key).map_err(|err| {
+        VaultError::SaveFailed(format!(
+            "Attachment safety verification failed to re-parse saved vault: {err}"
+        ))
+    })?;
+
+    if reparsed_db.header_attachments.len() != expected_db.header_attachments.len() {
+        return Err(VaultError::SaveFailed(
+            "Refusing to commit save: KDBX4 header attachment count changed.".to_string(),
+        ));
+    }
+    for (idx, (expected_att, actual_att)) in expected_db
+        .header_attachments
+        .iter()
+        .zip(reparsed_db.header_attachments.iter())
+        .enumerate()
+    {
+        if expected_att.flags != actual_att.flags || expected_att.content != actual_att.content {
+            return Err(VaultError::SaveFailed(format!(
+                "Refusing to commit save: KDBX4 header attachment {idx} integrity mismatch."
+            )));
+        }
+    }
+
+    if expected_attachments.is_empty() {
+        return Ok(());
+    }
+
+    let xml_key = key_material.to_database_key()?;
+    let xml_bytes = Database::get_xml(&mut Cursor::new(saved_bytes), xml_key).map_err(|err| {
+        VaultError::SaveFailed(format!(
+            "Attachment safety verification failed to read saved XML: {err}"
+        ))
+    })?;
+    let reparsed_attachments = extract_entry_attachments(&reparsed_db, &xml_bytes);
+
+    let mut present_entries = HashSet::new();
+    collect_all_entry_uuids(&expected_db.root, &mut present_entries);
+
+    for (entry_id, expected_list) in expected_attachments {
+        if !present_entries.contains(entry_id) {
+            continue;
+        }
+        let actual_list = reparsed_attachments.get(entry_id).ok_or_else(|| {
+            VaultError::SaveFailed(format!(
+                "Refusing to commit save: entry {entry_id} would lose its binary attachments."
+            ))
+        })?;
+        if actual_list.len() < expected_list.len() {
+            return Err(VaultError::SaveFailed(format!(
+                "Refusing to commit save: entry {entry_id} would lose one or more binary attachments."
+            )));
+        }
+        for exp in expected_list {
+            let matched = actual_list
+                .iter()
+                .any(|act| act.name == exp.name && act.data.as_slice() == exp.data.as_slice());
+            if !matched {
+                return Err(VaultError::SaveFailed(format!(
+                    "Refusing to commit save: attachment '{}' on entry {entry_id} would be lost or corrupted.",
+                    exp.name
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Minimal XML tag scanner capturing active `<Entry>` `<UUID>` and `<Binary>` `(Key, Ref)` pairs
@@ -1841,7 +1970,8 @@ pub(crate) fn parse_entry_binary_refs(xml: &str) -> Vec<(Uuid, Vec<(String, Stri
 
     let mut stack: Vec<String> = Vec::new();
     let mut history_depth: usize = 0;
-    let mut entry_stack: Vec<(Option<Uuid>, Vec<(String, String)>)> = Vec::new();
+    type EntryRefFrame = (Option<Uuid>, Vec<(String, String)>);
+    let mut entry_stack: Vec<EntryRefFrame> = Vec::new();
     let mut current_binary_key: Option<String> = None;
     let mut current_binary_ref: Option<String> = None;
 
@@ -2073,11 +2203,11 @@ fn walk_active_entries<F>(
     }
 }
 
-fn find_active_entry<'a>(
-    group: &'a Group,
+fn find_active_entry(
+    group: &Group,
     recycle_id: Option<Uuid>,
     target: Uuid,
-) -> Option<(&'a Entry, Uuid, Vec<String>)> {
+) -> Option<(&Entry, Uuid, Vec<String>)> {
     fn search<'a>(
         group: &'a Group,
         recycle_id: Option<Uuid>,
@@ -2125,12 +2255,12 @@ fn find_active_entry_mut(
     None
 }
 
-fn find_active_group<'a>(
-    group: &'a Group,
+fn find_active_group(
+    group: &Group,
     recycle_id: Option<Uuid>,
     target: Uuid,
     parent: Option<Uuid>,
-) -> Option<(&'a Group, Option<Uuid>)> {
+) -> Option<(&Group, Option<Uuid>)> {
     if recycle_id == Some(group.uuid) {
         return None;
     }
@@ -2852,6 +2982,7 @@ mod internal_tests {
             fingerprint: String::new(),
             key: None,
             attachments: resolved,
+            entry_binary_refs: HashMap::new(),
         };
         let ssh = vault.ssh_credentials(entry_id, None, Some("id_ed25519")).unwrap();
         assert!(ssh.private_key.unwrap().contains("kdbx4-key"));
@@ -2893,5 +3024,194 @@ mod internal_tests {
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0].get_password(), Some("p2"));
         assert_eq!(hist[1].get_password(), Some("p1"));
+    }
+
+    #[test]
+    fn binary_attachments_survive_unrelated_and_same_entry_edits_and_fail_closed_if_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("with_attachments.kdbx");
+        let password = "att-roundtrip-password";
+
+        let mut db = Database::new(KdbxVault::fast_test_config());
+        db.root.name = "Vault".to_string();
+        db.meta.recyclebin_enabled = Some(true);
+        db.meta.history_max_items = Some(10);
+
+        let group_id = create_group_in_db(&mut db, None, "Infra").unwrap();
+        let ssh_entry_id = create_entry_in_db(
+            &mut db,
+            group_id,
+            CreateEntryInput {
+                title: "Bastion SSH".to_string(),
+                username: "ops".to_string(),
+                url: "ssh://bastion.example.test:22".to_string(),
+                notes: Some("primary bastion".to_string()),
+                password: Some(Zeroizing::new("key-passphrase".to_string())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+        let other_entry_id = create_entry_in_db(
+            &mut db,
+            group_id,
+            CreateEntryInput {
+                title: "Web App".to_string(),
+                username: "web".to_string(),
+                url: "https://web.example.test/".to_string(),
+                notes: None,
+                password: Some(Zeroizing::new("web-secret-1".to_string())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+
+        let ssh_key_bytes =
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmV4YW1wbGU=\n-----END OPENSSH PRIVATE KEY-----\n"
+                .to_vec();
+        let xml_special_bytes = vec![0x00, 0x01, 0x7f, 0xff, 0x42, 0x99];
+        db.header_attachments.push(HeaderAttachment {
+            flags: 1,
+            content: ssh_key_bytes.clone(),
+        });
+        db.header_attachments.push(HeaderAttachment {
+            flags: 0,
+            content: xml_special_bytes.clone(),
+        });
+
+        let mut refs = HashMap::new();
+        refs.insert(
+            ssh_entry_id,
+            vec![
+                ("id_ed25519".to_string(), "0".to_string()),
+                ("ca & cert <1>.der".to_string(), "1".to_string()),
+            ],
+        );
+
+        let key_material = VaultKeyMaterial {
+            password: Some(Zeroizing::new(password.to_string())),
+            keyfile_bytes: None,
+        };
+        let mut raw_without_refs = Vec::new();
+        db.save(&mut raw_without_refs, key_material.to_database_key().unwrap())
+            .unwrap();
+
+        // Inject initial <Binary> references to create a realistic KeePassXC-authored KDBX4 file.
+        let initial_bytes = crate::kdbx_attachments::inject_binary_refs_into_kdbx4(
+            &raw_without_refs,
+            Some(password),
+            None,
+            &refs,
+        )
+        .unwrap();
+        fs::write(&path, &*initial_bytes).unwrap();
+
+        // Open vault, verify initial attachments, then perform an UNRELATED edit via stage_edit + commit.
+        let mut vault =
+            KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, true).unwrap();
+        assert_eq!(
+            vault.entry_attachment(ssh_entry_id, "id_ed25519").unwrap().as_slice(),
+            ssh_key_bytes.as_slice()
+        );
+        assert_eq!(
+            vault
+                .entry_attachment(ssh_entry_id, "ca & cert <1>.der")
+                .unwrap()
+                .as_slice(),
+            xml_special_bytes.as_slice()
+        );
+
+        let staged = vault
+            .stage_edit(
+                &VaultEditSpec::UpdateEntry {
+                    entry_id: other_entry_id,
+                    title: Some("Web App Updated".to_string()),
+                    username: None,
+                    url: None,
+                    notes: Some("edited without losing attachments".to_string()),
+                    password: None,
+                    generate_password: false,
+                },
+                true,
+            )
+            .unwrap();
+        let outcome = staged.commit(&mut vault).unwrap();
+        assert_eq!(outcome.id, other_entry_id);
+
+        // Also edit the attached entry itself (generating <History>) and save via `save()`.
+        vault
+            .update_entry(
+                ssh_entry_id,
+                UpdateEntryInput {
+                    notes: Some("updated bastion notes".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault.save().unwrap();
+
+        // Re-open fresh from disk and assert ALL edits, passwords, AND attachments survived intact!
+        let reopened =
+            KdbxVault::open(&path, Zeroizing::new(password.to_string()), None, false).unwrap();
+        let snap = reopened.owner_snapshot();
+        let other_snap = snap.entries.iter().find(|e| e.id == other_entry_id).unwrap();
+        assert_eq!(other_snap.title, "Web App Updated");
+        assert_eq!(other_snap.notes, "edited without losing attachments");
+        assert_eq!(
+            reopened.entry_password(other_entry_id).unwrap().as_str(),
+            "web-secret-1"
+        );
+
+        let ssh_snap = snap.entries.iter().find(|e| e.id == ssh_entry_id).unwrap();
+        assert_eq!(ssh_snap.notes, "updated bastion notes");
+        assert_eq!(reopened.entry_history_count(ssh_entry_id).unwrap(), 1);
+        assert_eq!(
+            ssh_snap.attachments,
+            vec![
+                AttachmentMeta {
+                    name: "ca & cert <1>.der".to_string(),
+                    size: xml_special_bytes.len(),
+                },
+                AttachmentMeta {
+                    name: "id_ed25519".to_string(),
+                    size: ssh_key_bytes.len(),
+                },
+            ]
+        );
+        assert_eq!(
+            reopened
+                .entry_attachment(ssh_entry_id, "id_ed25519")
+                .unwrap()
+                .as_slice(),
+            ssh_key_bytes.as_slice()
+        );
+        assert_eq!(
+            reopened
+                .entry_attachment(ssh_entry_id, "ca & cert <1>.der")
+                .unwrap()
+                .as_slice(),
+            xml_special_bytes.as_slice()
+        );
+        let ssh_creds = reopened
+            .ssh_credentials(ssh_entry_id, None, Some("id_ed25519"))
+            .unwrap();
+        assert_eq!(
+            ssh_creds.private_key.as_ref().unwrap().as_str(),
+            std::str::from_utf8(&ssh_key_bytes).unwrap()
+        );
+        assert_eq!(ssh_creds.password.as_str(), "key-passphrase");
+
+        // Fail-closed guard check: passing raw_without_refs (which lacks <Binary>) must FAIL!
+        let guard_err = verify_saved_attachments(
+            &raw_without_refs,
+            &vault.database,
+            &key_material,
+            &vault.attachments,
+        );
+        assert!(
+            matches!(guard_err, Err(VaultError::SaveFailed(_))),
+            "expected fail-closed SaveFailed when attachments are missing, got {guard_err:?}"
+        );
     }
 }

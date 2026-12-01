@@ -254,6 +254,15 @@ mod tests {
         let https_port = Destination::parse_origin("https://example.com:8443", &[Scheme::Https]).unwrap();
         assert_eq!(https_port.url(), "https://example.com:8443/");
 
+        let github_bare = Destination::parse_origin("https://github.com", &[Scheme::Https]).unwrap();
+        let github_slash = Destination::parse_origin("https://github.com/", &[Scheme::Https]).unwrap();
+        assert_eq!(github_bare, github_slash);
+        assert_eq!(github_bare.url(), "https://github.com:443/");
+        assert_eq!(
+            Destination::parse_https_origin("https://github.com").unwrap(),
+            Destination::parse_https_origin("https://github.com/").unwrap()
+        );
+
         let ipv6 = Destination::parse_origin("https://[2001:0db8::1]/", &[Scheme::Https]).unwrap();
         assert_eq!(ipv6.url(), "https://[2001:db8::1]:443/");
 

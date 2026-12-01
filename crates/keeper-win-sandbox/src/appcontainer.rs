@@ -673,8 +673,8 @@ pub fn derive_synthetic_app_container_sid(profile_name: &str) -> Result<String> 
     }
     let digest = hasher.finalize();
     let mut rids = [0u32; 7];
-    for (idx, chunk) in digest[..28].chunks_exact(4).enumerate() {
-        rids[idx] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (idx, chunk) in digest[..28].as_chunks::<4>().0.iter().enumerate() {
+        rids[idx] = u32::from_le_bytes(*chunk);
     }
     Ok(format!(
         "S-1-15-2-{}-{}-{}-{}-{}-{}-{}",
@@ -682,12 +682,15 @@ pub fn derive_synthetic_app_container_sid(profile_name: &str) -> Result<String> 
     ))
 }
 
+/// Callback invoked when an [`EphemeralAppContainer`] is deleted or dropped.
+type ProfileCleanupFn = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Cross-platform AppContainer profile lifecycle record with RAII deletion tracking.
 pub struct EphemeralAppContainer {
     profile_name: String,
     sid: String,
     deleted: bool,
-    on_cleanup: Option<Box<dyn Fn(&str) + Send + Sync>>,
+    on_cleanup: Option<ProfileCleanupFn>,
 }
 
 impl std::fmt::Debug for EphemeralAppContainer {
@@ -717,7 +720,7 @@ impl EphemeralAppContainer {
     pub fn with_cleanup(
         profile_name: String,
         sid: String,
-        on_cleanup: Box<dyn Fn(&str) + Send + Sync>,
+        on_cleanup: ProfileCleanupFn,
     ) -> Result<Self> {
         validate_profile_name(&profile_name)?;
         validate_app_container_sid(&sid)?;
@@ -908,17 +911,84 @@ pub fn count_pem_certificates(pem: &str) -> Result<usize> {
     Ok(count)
 }
 
+/// RAII guard for a Windows AppContainer loopback exemption (`NetworkIsolationSetAppContainerConfig`).
+///
+/// Required so `Socks5HttpsProxy` AppContainer sandboxes can connect to the broker's
+/// `127.0.0.1:<relay_port>` loopback SOCKS5 relay while WFP blocks all other destinations.
+/// Automatically revokes the exemption when dropped.
+#[derive(Debug)]
+pub struct AppContainerLoopbackExemption {
+    sid: String,
+    active: bool,
+}
+
+impl AppContainerLoopbackExemption {
+    /// Grants a loopback exemption for `appcontainer_sid` (`S-1-15-2-...`).
+    ///
+    /// On Windows, atomically appends `appcontainer_sid` to the system's loopback exemption list
+    /// via `NetworkIsolationGetAppContainerConfig` / `NetworkIsolationSetAppContainerConfig`.
+    /// On non-Windows builds, validates the SID and acts as a tracked no-op guard for tests.
+    pub fn grant(appcontainer_sid: &str) -> Result<Self> {
+        let canonical = validate_app_container_sid(appcontainer_sid)?.to_owned();
+        #[cfg(windows)]
+        {
+            windows_appcontainer::set_loopback_exemption(&canonical, true)?;
+        }
+        Ok(Self {
+            sid: canonical,
+            active: true,
+        })
+    }
+
+    /// Returns the exempted AppContainer SID (`S-1-15-2-...`).
+    pub fn sid(&self) -> &str {
+        &self.sid
+    }
+
+    /// Returns `true` while this guard holds an active exemption.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Explicitly removes the loopback exemption (idempotent; also invoked on `Drop`).
+    pub fn revoke(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        #[cfg(windows)]
+        {
+            windows_appcontainer::set_loopback_exemption(&self.sid, false)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AppContainerLoopbackExemption {
+    fn drop(&mut self) {
+        if let Err(err) = self.revoke() {
+            tracing::warn!(sid = %self.sid, error = %err, "failed to revoke AppContainer loopback exemption on drop");
+        }
+    }
+}
+
 #[cfg(windows)]
 pub mod windows_appcontainer {
     //! Win32 AppContainer (`userenv.dll`), Job Objects (`kernel32.dll`),
-    //! isolated directory ACLs (`advapi32.dll`), and Windows Root CA export (`crypt32.dll`).
+    //! isolated directory ACLs (`advapi32.dll`), loopback exemption (`firewallapi`),
+    //! and Windows Root CA export (`crypt32.dll`).
 
     use std::ffi::c_void;
     use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
 
     use windows::core::{w, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
+        CloseHandle, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+        INVALID_HANDLE_VALUE, WIN32_ERROR,
+    };
+    use windows::Win32::NetworkManagement::WindowsFirewall::{
+        NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW,
@@ -930,7 +1000,7 @@ pub mod windows_appcontainer {
         CertOpenSystemStoreW, CERT_CONTEXT, HCERTSTORE, HCRYPTPROV_LEGACY, X509_ASN_ENCODING,
     };
     use windows::Win32::Security::{
-        CreateWellKnownSid, FreeSid, IsValidSid, WinCapabilityInternetClientSid,
+        CreateWellKnownSid, EqualSid, FreeSid, IsValidSid, WinCapabilityInternetClientSid,
         WinCapabilityPrivateNetworkClientServerSid, ACL, DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
         SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -953,12 +1023,13 @@ pub mod windows_appcontainer {
         JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
         JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapFree, HEAP_FLAGS};
     use windows::Win32::System::SystemServices::SE_GROUP_ENABLED;
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
         ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
@@ -1460,6 +1531,10 @@ pub mod windows_appcontainer {
         }
 
         /// Spawns `command` inside this AppContainer attached to `job` with explicit stdio handles.
+        ///
+        /// Uses `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so ONLY the explicit stdio handles are
+        /// inherited by the child process (preventing handle leaks into the AppContainer).
+        #[allow(clippy::too_many_arguments)]
         pub fn spawn_suspended_in_job(
             &self,
             command: &[String],
@@ -1498,7 +1573,27 @@ pub mod windows_appcontainer {
                 Reserved: 0,
             };
 
-            let mut attr_list = ProcAttrListGuard::allocate(1)?;
+            // Collect unique valid stdio handles and explicitly mark them inheritable so
+            // PROC_THREAD_ATTRIBUTE_HANDLE_LIST restricts inheritance strictly to these handles.
+            let mut handle_list: Vec<HANDLE> = Vec::with_capacity(3);
+            for h in [stdin_handle, stdout_handle, stderr_handle] {
+                if !h.is_invalid()
+                    && h != INVALID_HANDLE_VALUE
+                    && !h.0.is_null()
+                    && !handle_list.contains(&h)
+                {
+                    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                        .map_err(|e| {
+                            SandboxError::AppContainer(format!(
+                                "SetHandleInformation(HANDLE_FLAG_INHERIT) failed: {e}"
+                            ))
+                        })?;
+                    handle_list.push(h);
+                }
+            }
+
+            let attr_count = if handle_list.is_empty() { 1 } else { 2 };
+            let mut attr_list = ProcAttrListGuard::allocate(attr_count)?;
             unsafe {
                 UpdateProcThreadAttribute(
                     attr_list.as_attr_list(),
@@ -1513,6 +1608,25 @@ pub mod windows_appcontainer {
             .map_err(|e| {
                 SandboxError::AppContainer(format!("UpdateProcThreadAttribute failed: {e}"))
             })?;
+
+            if !handle_list.is_empty() {
+                unsafe {
+                    UpdateProcThreadAttribute(
+                        attr_list.as_attr_list(),
+                        0,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                        Some(handle_list.as_mut_ptr().cast::<c_void>()),
+                        handle_list.len() * std::mem::size_of::<HANDLE>(),
+                        None,
+                        None,
+                    )
+                }
+                .map_err(|e| {
+                    SandboxError::AppContainer(format!(
+                        "UpdateProcThreadAttribute(HANDLE_LIST) failed: {e}"
+                    ))
+                })?;
+            }
 
             let mut si = STARTUPINFOEXW::default();
             si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1534,7 +1648,7 @@ pub mod windows_appcontainer {
                     PWSTR(cmdline_w.as_mut_ptr()),
                     None,
                     None,
-                    true,
+                    !handle_list.is_empty(),
                     flags,
                     Some(env_block_utf16.as_ptr().cast::<c_void>()),
                     PCWSTR(cwd_w.as_ptr()),
@@ -1569,6 +1683,102 @@ pub mod windows_appcontainer {
                 let _ = DeleteAppContainerProfile(PCWSTR(name_w.as_ptr()));
             }
         }
+    }
+
+    struct NetIsoSidListGuard {
+        ptr: *mut SID_AND_ATTRIBUTES,
+        count: u32,
+    }
+
+    impl Drop for NetIsoSidListGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    if let Ok(heap) = GetProcessHeap() {
+                        let slice = std::slice::from_raw_parts(self.ptr, self.count as usize);
+                        for entry in slice {
+                            if !entry.Sid.is_invalid() && !entry.Sid.0.is_null() {
+                                let _ = HeapFree(heap, HEAP_FLAGS(0), Some(entry.Sid.0));
+                            }
+                        }
+                        let _ = HeapFree(heap, HEAP_FLAGS(0), Some(self.ptr.cast::<c_void>()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn loopback_config_mutex() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Adds (`add == true`) or removes (`add == false`) `appcontainer_sid` in the Windows
+    /// Network Isolation AppContainer loopback exemption list.
+    pub(super) fn set_loopback_exemption(appcontainer_sid: &str, add: bool) -> Result<()> {
+        validate_app_container_sid(appcontainer_sid)?;
+        let _guard = loopback_config_mutex()
+            .lock()
+            .map_err(|_| SandboxError::AppContainer("loopback exemption mutex poisoned".into()))?;
+
+        let target_w = to_wide_null(appcontainer_sid);
+        let mut target_psid = PSID::default();
+        unsafe { ConvertStringSidToSidW(PCWSTR(target_w.as_ptr()), &mut target_psid) }.map_err(
+            |e| SandboxError::InvalidSid(format!("ConvertStringSidToSidW failed: {e}")),
+        )?;
+        let _target_guard = LocalSidGuard(target_psid);
+
+        let mut count: u32 = 0;
+        let mut existing_ptr: *mut SID_AND_ATTRIBUTES = std::ptr::null_mut();
+        let get_err =
+            unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut existing_ptr) };
+        if get_err != 0 {
+            return Err(SandboxError::AppContainer(format!(
+                "NetworkIsolationGetAppContainerConfig failed with Win32 error {get_err}"
+            )));
+        }
+        let _existing_guard = NetIsoSidListGuard {
+            ptr: existing_ptr,
+            count,
+        };
+
+        let existing = if existing_ptr.is_null() || count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(existing_ptr, count as usize) }
+        };
+
+        let mut updated: Vec<SID_AND_ATTRIBUTES> = Vec::with_capacity(existing.len() + 1);
+        let mut already_present = false;
+        for entry in existing {
+            let matches = !entry.Sid.is_invalid()
+                && unsafe { EqualSid(entry.Sid, target_psid) }.is_ok();
+            if matches {
+                already_present = true;
+                if add {
+                    updated.push(*entry);
+                }
+            } else {
+                updated.push(*entry);
+            }
+        }
+
+        if add && !already_present {
+            updated.push(SID_AND_ATTRIBUTES {
+                Sid: target_psid,
+                Attributes: 0,
+            });
+        } else if !add && !already_present {
+            return Ok(());
+        }
+
+        let set_err = unsafe { NetworkIsolationSetAppContainerConfig(&updated) };
+        if set_err != 0 {
+            return Err(SandboxError::AppContainer(format!(
+                "NetworkIsolationSetAppContainerConfig failed with Win32 error {set_err}"
+            )));
+        }
+        Ok(())
     }
 
     fn build_windows_command_line(args: &[String]) -> String {
@@ -1790,5 +2000,12 @@ mod tests {
         assert_eq!(child_env.get("HTTPS_PROXY").map(String::as_str), Some("socks5h://u:p@127.0.0.1:49152"));
         assert_eq!(child_env.get("LOCALAPPDATA").map(String::as_str), Some(r"C:\Temp\sandbox-1"));
         assert_eq!(child_env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn loopback_exemption_rejects_non_appcontainer_sids() {
+        assert!(AppContainerLoopbackExemption::grant("S-1-5-21-100-200-300-1001").is_err());
+        assert!(AppContainerLoopbackExemption::grant("S-1-5-18").is_err());
+        assert!(AppContainerLoopbackExemption::grant("not-a-sid").is_err());
     }
 }
