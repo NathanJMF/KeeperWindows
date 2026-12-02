@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 use keeper_core::json_guard::parse_strict_json_bytes;
@@ -256,14 +256,109 @@ impl McpRunner {
                     if is_eof_notification(&frame) {
                         break;
                     }
-                    if let Some(reply_bytes) = self.dispatch_frame(&frame).await {
-                        writer.write_all(&reply_bytes).await?;
+                    let (reply_bytes, close_conn) =
+                        self.handle_stream_frame(&frame, &mut reader).await;
+                    if let Some(bytes) = reply_bytes {
+                        writer.write_all(&bytes).await?;
                         writer.flush().await?;
+                    }
+                    if close_conn {
+                        break;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    async fn handle_stream_frame<R: AsyncBufRead + Unpin>(
+        &mut self,
+        frame: &[u8],
+        reader: &mut R,
+    ) -> (Option<Vec<u8>>, bool) {
+        if frame.len() > MAX_MESSAGE {
+            return (
+                Some(encode_jsonrpc_error(
+                    -32600,
+                    "Message exceeds maximum size limit.",
+                    Value::Null,
+                )),
+                false,
+            );
+        }
+        let message = match parse_strict_json_bytes(frame, MCP_JSON_MAX_DEPTH) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    Some(encode_jsonrpc_error(-32700, "Parse error", Value::Null)),
+                    false,
+                );
+            }
+        };
+
+        let identifier = message.get("id").cloned();
+        let sideband_upload = match extract_connect_upload_meta(&message) {
+            Ok(None) => None,
+            Err(msg) => {
+                // Invalid sideband upload metadata: cannot safely resync stream length.
+                return (
+                    Some(encode_jsonrpc_error(
+                        -32602,
+                        msg,
+                        identifier.unwrap_or(Value::Null),
+                    )),
+                    true,
+                );
+            }
+            Ok(Some((size, expected_sha256))) => {
+                let mut upload_bytes = vec![0u8; size];
+                match tokio::time::timeout(
+                    Duration::from_secs(CLIENT_TIMEOUT),
+                    reader.read_exact(&mut upload_bytes),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        let reply = identifier.map(|id| {
+                            let res = tool_result(
+                                "Connection closed or timed out before receiving declared upload payload.",
+                                true,
+                            );
+                            encode_jsonrpc_result(id, res)
+                        });
+                        return (reply, true);
+                    }
+                }
+                if sha256_hex_bytes(&upload_bytes) != expected_sha256 {
+                    let reply = identifier.map(|id| {
+                        let res = tool_result(
+                            "Invalid Keeper tool or arguments. Upload payload checksum mismatch.",
+                            true,
+                        );
+                        encode_jsonrpc_result(id, res)
+                    });
+                    return (reply, false);
+                }
+                Some(upload_bytes)
+            }
+        };
+
+        let Some(response) = self
+            .dispatch_message_with_upload(message, sideband_upload)
+            .await
+        else {
+            return (None, false);
+        };
+        let encoded = match encode_ndjson_frame(&response, MAX_MESSAGE) {
+            Ok(bytes) => bytes,
+            Err(_) => encode_jsonrpc_error(
+                -32603,
+                "Response exceeds maximum size limit.",
+                response.get("id").cloned().unwrap_or(Value::Null),
+            ),
+        };
+        (Some(encoded), false)
     }
 
     /// Parses and dispatches one raw UTF-8 JSON-RPC frame, returning encoded ASCII NDJSON bytes
@@ -281,7 +376,7 @@ impl McpRunner {
             Err(_) => return Some(encode_jsonrpc_error(-32700, "Parse error", Value::Null)),
         };
 
-        let response = self.dispatch_message(message).await?;
+        let response = self.dispatch_message_with_upload(message, None).await?;
         match encode_ndjson_frame(&response, MAX_MESSAGE) {
             Ok(bytes) => Some(bytes),
             Err(_) => Some(encode_jsonrpc_error(
@@ -294,6 +389,14 @@ impl McpRunner {
 
     /// Dispatches a parsed JSON-RPC 2.0 message, returning `None` for notifications.
     pub async fn dispatch_message(&mut self, message: Value) -> Option<Value> {
+        self.dispatch_message_with_upload(message, None).await
+    }
+
+    async fn dispatch_message_with_upload(
+        &mut self,
+        message: Value,
+        sideband_upload: Option<Vec<u8>>,
+    ) -> Option<Value> {
         let Some(obj) = message.as_object() else {
             return Some(jsonrpc_error_value(-32600, "Invalid request", Value::Null));
         };
@@ -365,7 +468,7 @@ impl McpRunner {
             }
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools": all_tools()}),
-            Some("tools/call") => self.call_tool(&params).await,
+            Some("tools/call") => self.call_tool_with_upload(&params, sideband_upload).await,
             Some("resources/list") => json!({
                 "resources": [{
                     "uri": SKILL_MD_URI,
@@ -411,6 +514,16 @@ impl McpRunner {
     /// Executes an MCP `tools/call` request with exact 4-level profile resolution and
     /// schema/argument validation.
     pub async fn call_tool(&self, params: &Value) -> Value {
+        self.call_tool_with_upload(params, None).await
+    }
+
+    /// Executes an MCP `tools/call` request with an optional raw binary upload streamed
+    /// over the connect pipe (`_connect_upload`).
+    pub async fn call_tool_with_upload(
+        &self,
+        params: &Value,
+        sideband_upload: Option<Vec<u8>>,
+    ) -> Value {
         let Some(params_obj) = params.as_object() else {
             return tool_result("Invalid Keeper tool or arguments.", true);
         };
@@ -434,7 +547,7 @@ impl McpRunner {
             arguments.as_object(),
         );
 
-        let built = match build_invocation(tool_name, &arguments, &mut context) {
+        let built = match build_invocation(tool_name, &arguments, &mut context, sideband_upload) {
             Ok(inv) => inv,
             Err(msg) => {
                 let clean = sanitize_validation_error(&msg);
@@ -793,6 +906,61 @@ fn encode_jsonrpc_error(code: i64, message: &str, id: Value) -> Vec<u8> {
         .unwrap_or_else(|_| b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"Internal error\"},\"id\":null}\n".to_vec())
 }
 
+fn encode_jsonrpc_result(id: Value, result: Value) -> Vec<u8> {
+    let val = json!({
+        "jsonrpc": "2.0",
+        "result": result,
+        "id": id
+    });
+    encode_ndjson_frame(&val, MAX_MESSAGE).unwrap_or_else(|_| {
+        encode_jsonrpc_error(-32603, "Response exceeds maximum size limit.", Value::Null)
+    })
+}
+
+fn extract_connect_upload_meta(message: &Value) -> Result<Option<(usize, String)>, &'static str> {
+    let Some(obj) = message.as_object() else {
+        return Ok(None);
+    };
+    if obj.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return Ok(None);
+    }
+    let Some(params) = obj.get("params").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if params.get("name").and_then(Value::as_str) != Some("use_password") {
+        return Ok(None);
+    }
+    let Some(args) = params.get("arguments").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(meta_val) = args.get("_connect_upload") else {
+        return Ok(None);
+    };
+    let Some(meta) = meta_val.as_object() else {
+        return Err("Invalid _connect_upload metadata.");
+    };
+    if meta.len() != 2 || !meta.contains_key("size") || !meta.contains_key("sha256") {
+        return Err("Invalid _connect_upload metadata.");
+    }
+    let Some(size_u64) = meta.get("size").and_then(Value::as_u64) else {
+        return Err("Invalid _connect_upload size.");
+    };
+    if size_u64 == 0 || size_u64 as usize > HTTPS_UPLOAD_LIMIT {
+        return Err("Upload payload exceeds the 100 MiB limit.");
+    }
+    let Some(sha256) = meta.get("sha256").and_then(Value::as_str) else {
+        return Err("Invalid _connect_upload checksum.");
+    };
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("Invalid _connect_upload checksum.");
+    }
+    Ok(Some((size_u64 as usize, sha256.to_owned())))
+}
+
 enum FrameRead {
     Eof,
     TooLarge,
@@ -960,6 +1128,7 @@ fn build_invocation(
     name: &str,
     arguments: &Value,
     _context: &mut Map<String, Value>,
+    sideband_upload: Option<Vec<u8>>,
 ) -> Result<BuiltInvocation, String> {
     if !is_known_tool(name) {
         return Err(format!("Unknown Keeper tool '{name}'."));
@@ -1005,8 +1174,7 @@ fn build_invocation(
         .keys()
         .map(String::as_str)
         .filter(|k| {
-            !schema_props.contains_key(*k)
-                && !(name == "use_password" && *k == "_connect_input_path")
+            !schema_props.contains_key(*k) && !(name == "use_password" && *k == "_connect_upload")
         })
         .collect();
     if !unexpected.is_empty() {
@@ -1526,8 +1694,8 @@ fn build_invocation(
             }
 
             let has_b64 = args.contains_key("input_base64");
-            let has_connect_path = args.contains_key("_connect_input_path");
-            if has_b64 && has_connect_path {
+            let has_connect_upload = args.contains_key("_connect_upload");
+            if has_b64 && has_connect_upload {
                 return Err("Pass only one of input_path or input_base64, not both.".to_owned());
             }
 
@@ -1561,7 +1729,7 @@ fn build_invocation(
                     }),
                 );
                 upload = Some(decoded);
-            } else if let Some(path_val) = args.get("_connect_input_path") {
+            } else if let Some(meta_val) = args.get("_connect_upload") {
                 let is_https_allowed = matches!(
                     parsed_usage,
                     Some(UsageDescriptor::Https { .. } | UsageDescriptor::HttpsResults { .. })
@@ -1574,19 +1742,32 @@ fn build_invocation(
                             .to_owned(),
                     );
                 }
-                let path_str = path_val
-                    .as_str()
-                    .ok_or_else(|| "input_path must be a non-empty file path.".to_owned())?;
-                let data = crate::connect::read_regular_input_file_with_limit(
-                    path_str,
-                    HTTPS_UPLOAD_LIMIT,
-                )
-                .map_err(str::to_owned)?;
+                let Some(meta) = meta_val.as_object() else {
+                    return Err("Invalid _connect_upload metadata.".to_owned());
+                };
+                let expected_size = meta
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "Invalid _connect_upload size.".to_owned())?;
+                let expected_sha = meta
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Invalid _connect_upload checksum.".to_owned())?;
+                let data = sideband_upload.ok_or_else(|| {
+                    "Missing binary upload stream for _connect_upload.".to_owned()
+                })?;
+                if data.is_empty()
+                    || data.len() > HTTPS_UPLOAD_LIMIT
+                    || data.len() as u64 != expected_size
+                    || sha256_hex_bytes(&data) != expected_sha
+                {
+                    return Err("Upload payload size or checksum mismatch.".to_owned());
+                }
                 payload.insert(
                     "upload".to_owned(),
                     json!({
                         "size": data.len(),
-                        "sha256": sha256_hex_bytes(&data)
+                        "sha256": expected_sha
                     }),
                 );
                 upload = Some(data);

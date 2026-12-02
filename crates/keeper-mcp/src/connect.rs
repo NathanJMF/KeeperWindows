@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -24,10 +25,29 @@ use keeper_win_sandbox::ipc::{AsyncTransportStream, LocalTransportClient};
 
 use crate::schemas::{input_path_schema, INPUT_PATH_TOOLS, PROFILE_NAME_PATTERN};
 
-/// Maximum `input_path` file size in bytes (8 MiB, matching `UPLOAD_LIMIT`).
+/// Maximum `input_path` inline base64 size in bytes (8 MiB, matching `UPLOAD_LIMIT`).
 pub const MAX_INPUT_BYTES: usize = UPLOAD_LIMIT;
 /// Maximum stdio JSON-RPC proxy line size in bytes (16 MiB).
 pub const MAX_LINE_BYTES: usize = CORE_MAX_LINE_BYTES;
+
+/// One processed outgoing frame from `keeper-connect` to `keeper-runner`.
+///
+/// For standard requests (`<= 8 MiB`), `binary_upload` is `None`.
+/// For large HTTPS uploads (`8 MiB < size <= 100 MiB`), `json_line` carries
+/// `"_connect_upload": { "size": <bytes>, "sha256": "<hex>" }` and `binary_upload`
+/// holds the exact raw bytes streamed immediately after `json_line` over the
+/// authenticated connect pipe (so `NT SERVICE\KeeperRunner` never touches user paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingFrame {
+    pub json_line: Vec<u8>,
+    pub binary_upload: Option<Vec<u8>>,
+}
+
+fn sha256_hex_bytes(input: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hex::encode(hasher.finalize())
+}
 
 fn profile_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -72,6 +92,14 @@ pub fn read_regular_input_file_with_limit(
     max_bytes: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let (file, file_len) = open_validated_regular_file(path_str, max_bytes)?;
+    read_validated_file(file, file_len, max_bytes)
+}
+
+fn read_validated_file(
+    file: std::fs::File,
+    file_len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
     let mut data = Vec::with_capacity((file_len as usize).min(max_bytes));
     let mut limited = file.take((max_bytes as u64) + 1);
     limited
@@ -161,43 +189,53 @@ fn open_validated_regular_file(
 }
 
 /// Processes one outgoing client->pipe JSON-RPC line, rewriting `input_path` into
-/// `input_base64` on `use_password` and `ssh_upload` or returning a local tool error.
+/// `input_base64` (up to 8 MiB) or a sideband `_connect_upload` binary stream (8..=100 MiB
+/// on `use_password` HTTPS uploads), or returning a local tool error.
 ///
 /// Returns `(outgoing_to_pipe, local_reply_to_stdout)`.
-pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+pub fn process_outgoing_frame(line: &[u8]) -> (Option<OutgoingFrame>, Option<Vec<u8>>) {
+    let pass_through = || {
+        (
+            Some(OutgoingFrame {
+                json_line: line.to_vec(),
+                binary_upload: None,
+            }),
+            None,
+        )
+    };
     let Ok(req_str) = std::str::from_utf8(line) else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     let Ok(mut req) = serde_json::from_str::<Value>(req_str) else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     let Some(req_obj) = req.as_object_mut() else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     if req_obj.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     }
     let req_id = req_obj.get("id").cloned();
     let Some(params_obj) = req_obj.get_mut("params").and_then(Value::as_object_mut) else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     if !INPUT_PATH_TOOLS.contains(&tool_name) {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     }
     let is_use_password = tool_name == "use_password";
     let Some(args_obj) = params_obj
         .get_mut("arguments")
         .and_then(Value::as_object_mut)
     else {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     };
     if !args_obj.contains_key("input_path") {
-        return (Some(line.to_vec()), None);
+        return pass_through();
     }
-    let error_reply = |msg: &str| -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let error_reply = |msg: &str| -> (Option<OutgoingFrame>, Option<Vec<u8>>) {
         match &req_id {
             Some(id) => (None, Some(encode_local_tool_error(id, msg))),
             None => (None, None),
@@ -228,42 +266,67 @@ pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) 
         MAX_INPUT_BYTES
     };
 
-    let (_file, file_len) = match open_validated_regular_file(path_str, max_bytes) {
+    let (file, file_len) = match open_validated_regular_file(path_str, max_bytes) {
         Ok(ok) => ok,
         Err(msg) => return error_reply(msg),
     };
+    let data = match read_validated_file(file, file_len, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(msg) => return error_reply(msg),
+    };
 
-    if is_https_upload && file_len > MAX_INPUT_BYTES as u64 {
-        // Large HTTPS upload (> 8 MiB, <= 100 MiB): hand off the validated absolute path over
-        // the authenticated same-user keeper-connect pipe instead of base64-inflating NDJSON.
-        let canonical = match std::fs::canonicalize(Path::new(path_str)) {
-            Ok(p) => p,
-            Err(_) => return error_reply("Could not resolve input_path."),
-        };
-        let Some(canon_str) = canonical.to_str() else {
-            return error_reply("input_path must be valid UTF-8.");
-        };
+    let binary_upload = if is_https_upload && data.len() > MAX_INPUT_BYTES {
+        // Large HTTPS upload (> 8 MiB, <= 100 MiB): stream raw binary bytes immediately after
+        // the NDJSON frame over the authenticated connect pipe so `NT SERVICE\KeeperRunner`
+        // never needs filesystem read access to user-private folders and never base64-inflates.
         args_obj.remove("input_path");
         args_obj.insert(
-            "_connect_input_path".to_owned(),
-            Value::String(canon_str.to_owned()),
+            "_connect_upload".to_owned(),
+            json!({
+                "size": data.len(),
+                "sha256": sha256_hex_bytes(&data),
+            }),
         );
+        Some(data)
     } else {
-        let data = match read_regular_input_file_with_limit(path_str, max_bytes) {
-            Ok(bytes) => bytes,
-            Err(msg) => return error_reply(msg),
-        };
         args_obj.remove("input_path");
         args_obj.insert(
             "input_base64".to_owned(),
             Value::String(B64_STANDARD.encode(&data)),
         );
-    }
+        None
+    };
 
     match encode_ndjson_frame(&req, MAX_LINE_BYTES) {
-        Ok(encoded) => (Some(encoded), None),
+        Ok(encoded) => (
+            Some(OutgoingFrame {
+                json_line: encoded,
+                binary_upload,
+            }),
+            None,
+        ),
         Err(_) => error_reply("Message exceeds maximum size limit."),
     }
+}
+
+/// Processes one outgoing client->pipe JSON-RPC line, returning only the JSON-RPC line bytes.
+///
+/// For large (`> 8 MiB`) HTTPS uploads, prefer [`process_outgoing_frame`] which also returns
+/// the raw binary payload to stream after the JSON-RPC line.
+pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let (outgoing, local_reply) = process_outgoing_frame(line);
+    (outgoing.map(|frame| frame.json_line), local_reply)
+}
+
+async fn write_outgoing_frame<W: AsyncWrite + Unpin>(
+    pipe_write: &mut W,
+    frame: &OutgoingFrame,
+) -> std::io::Result<()> {
+    pipe_write.write_all(&frame.json_line).await?;
+    if let Some(ref bytes) = frame.binary_upload {
+        pipe_write.write_all(bytes).await?;
+    }
+    pipe_write.flush().await
 }
 
 /// Processes one incoming pipe->client JSON-RPC line, injecting `input_path` into
@@ -419,11 +482,9 @@ where
                     }
                 }
                 Ok(ProxyLineRead::Line(line)) => {
-                    let (outgoing, local_reply) = process_outgoing_line(&line);
-                    if let Some(out_bytes) = outgoing {
-                        if pipe_write.write_all(&out_bytes).await.is_err()
-                            || pipe_write.flush().await.is_err()
-                        {
+                    let (outgoing, local_reply) = process_outgoing_frame(&line);
+                    if let Some(frame) = outgoing {
+                        if write_outgoing_frame(&mut pipe_write, &frame).await.is_err() {
                             break;
                         }
                     }
@@ -598,7 +659,7 @@ where
     let mut stdout_writer = stdout_writer;
     let mut last_initialize_req: Option<Vec<u8>> = None;
     let mut sent_initialized_notif: Option<Vec<u8>> = None;
-    let mut pending_outgoing: Option<Vec<u8>> = None;
+    let mut pending_outgoing: Option<OutgoingFrame> = None;
 
     loop {
         let (pipe_read, mut pipe_write) = tokio::io::split(stream);
@@ -609,10 +670,13 @@ where
 
         // Flush any request that arrived from stdin while we were reconnecting.
         if let Some(queued) = pending_outgoing.take() {
-            if let Some(id) = extract_jsonrpc_id(&queued) {
+            if let Some(id) = extract_jsonrpc_id(&queued.json_line) {
                 in_flight.push(id);
             }
-            if pipe_write.write_all(&queued).await.is_err() || pipe_write.flush().await.is_err() {
+            if write_outgoing_frame(&mut pipe_write, &queued)
+                .await
+                .is_err()
+            {
                 pipe_dropped = true;
             }
         }
@@ -667,14 +731,13 @@ where
                                 }
                                 _ => {}
                             }
-                            let (outgoing, local_reply) = process_outgoing_line(&line);
-                            if let Some(out_bytes) = outgoing {
-                                let req_id = extract_jsonrpc_id(&out_bytes);
-                                if pipe_write.write_all(&out_bytes).await.is_err()
-                                    || pipe_write.flush().await.is_err()
-                                {
-                                    // Preserve this request so it is sent once reconnected.
-                                    pending_outgoing = Some(out_bytes);
+                            let (outgoing, local_reply) = process_outgoing_frame(&line);
+                            if let Some(frame) = outgoing {
+                                let req_id = extract_jsonrpc_id(&frame.json_line);
+                                if write_outgoing_frame(&mut pipe_write, &frame).await.is_err() {
+                                    // Preserve this request (including any binary upload) so it is
+                                    // sent once reconnected.
+                                    pending_outgoing = Some(frame);
                                     pipe_dropped = true;
                                 } else if let Some(id) = req_id {
                                     in_flight.push(id);
@@ -745,9 +808,9 @@ where
                             }
                         }
                         Ok(ProxyLineRead::Line(line)) => {
-                            let (outgoing, local_reply) = process_outgoing_line(&line);
-                            if let Some(out_bytes) = outgoing {
-                                pending_outgoing = Some(out_bytes);
+                            let (outgoing, local_reply) = process_outgoing_frame(&line);
+                            if let Some(frame) = outgoing {
+                                pending_outgoing = Some(frame);
                             }
                             if let Some(reply_bytes) = local_reply {
                                 stdout_writer.write_all(&reply_bytes).await?;

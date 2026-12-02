@@ -842,11 +842,14 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         "got: {ok_https_mp:?}"
     );
 
-    // Large file (> 8 MiB, <= 100 MiB) flows through keeper-connect without base64 inflation
-    // and streams raw binary bytes into the broker!
+    // Large file (> 8 MiB, <= 100 MiB) flows through keeper-connect as an inline binary
+    // sideband stream (_connect_upload + raw bytes) with zero base64 inflation and zero
+    // filesystem access from keeper-runner (so NT SERVICE\KeeperRunner never needs ACLs on
+    // user-private directories).
     let large_len = keeper_core::protocol::UPLOAD_LIMIT + 64;
     let large_file = dir.path().join("dojo_place.rbxlx");
-    std::fs::write(&large_file, vec![b'X'; large_len]).unwrap();
+    let large_payload = vec![b'X'; large_len];
+    std::fs::write(&large_file, &large_payload).unwrap();
     let rpc_line = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
         "id": 99,
@@ -869,27 +872,197 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         }
     }))
     .unwrap();
-    let (outgoing, local_err) = keeper_mcp::connect::process_outgoing_line(&rpc_line);
+    let (outgoing, local_err) = keeper_mcp::connect::process_outgoing_frame(&rpc_line);
     assert!(local_err.is_none(), "expected no connect error");
-    let forwarded_bytes = outgoing.expect("expected forwarded frame");
+    let frame = outgoing.expect("expected forwarded frame");
     assert!(
-        forwarded_bytes.len() < 4096,
+        frame.json_line.len() < 4096,
         "large HTTPS input_path must NOT be base64-inflated in JSON-RPC (got {} bytes)",
-        forwarded_bytes.len()
+        frame.json_line.len()
     );
-    let forwarded: Value = serde_json::from_slice(&forwarded_bytes).unwrap();
-    assert!(forwarded["params"]["arguments"]["_connect_input_path"].is_string());
+    let forwarded: Value = serde_json::from_slice(&frame.json_line).unwrap();
+    assert_eq!(
+        forwarded["params"]["arguments"]["_connect_upload"]["size"].as_u64(),
+        Some(large_len as u64)
+    );
+    assert!(forwarded["params"]["arguments"]["_connect_upload"]["sha256"].is_string());
     assert!(forwarded["params"]["arguments"]
         .get("input_base64")
         .is_none());
+    assert!(forwarded["params"]["arguments"]
+        .get("_connect_input_path")
+        .is_none());
+    let streamed_bytes = frame
+        .binary_upload
+        .expect("expected raw sideband binary upload");
+    assert_eq!(streamed_bytes.len(), large_len);
 
-    let large_ok = runner.call_tool(&forwarded["params"]).await;
-    assert_eq!(large_ok["isError"], Value::Bool(false), "got: {large_ok:?}");
+    // Delete the source file BEFORE feeding the streamed bytes into McpRunner::serve to prove
+    // keeper-runner never touches the user's filesystem (NT SERVICE\KeeperRunner isolation)!
+    std::fs::remove_file(&large_file).unwrap();
+
+    let (client_pipe, server_pipe) = tokio::io::duplex(256 * 1024);
+    let mut runner_for_stream = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+    let serve_task = tokio::spawn(async move {
+        let (srv_read, srv_write) = tokio::io::split(server_pipe);
+        runner_for_stream
+            .serve(tokio::io::BufReader::new(srv_read), srv_write)
+            .await
+    });
+
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (cli_read, mut cli_write) = tokio::io::split(client_pipe);
+        let mut cli_lines = tokio::io::BufReader::new(cli_read);
+
+        // 1. Stream valid > 8 MiB sideband upload + follow-up ping on the same connection.
+        cli_write.write_all(&frame.json_line).await.unwrap();
+        cli_write.write_all(&streamed_bytes).await.unwrap();
+        cli_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        cli_write.flush().await.unwrap();
+
+        let mut line1 = String::new();
+        cli_lines.read_line(&mut line1).await.unwrap();
+        let resp1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(resp1["id"], 99);
+        assert_eq!(
+            resp1["result"]["isError"],
+            Value::Bool(false),
+            "got: {resp1:?}"
+        );
+
+        let mut line2 = String::new();
+        cli_lines.read_line(&mut line2).await.unwrap();
+        let resp2: Value = serde_json::from_str(&line2).unwrap();
+        assert_eq!(resp2["id"], 100);
+        assert!(
+            resp2.get("result").is_some(),
+            "ping after binary upload failed: {resp2:?}"
+        );
+
+        // 2. Corrupted sideband checksum returns a clean tool error AND preserves NDJSON framing.
+        let mut bad_bytes = streamed_bytes.clone();
+        bad_bytes[0] ^= 0xFF;
+        cli_write.write_all(&frame.json_line).await.unwrap();
+        cli_write.write_all(&bad_bytes).await.unwrap();
+        cli_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        cli_write.flush().await.unwrap();
+
+        let mut line3 = String::new();
+        cli_lines.read_line(&mut line3).await.unwrap();
+        let resp3: Value = serde_json::from_str(&line3).unwrap();
+        assert_eq!(resp3["id"], 99);
+        assert_eq!(
+            resp3["result"]["isError"],
+            Value::Bool(true),
+            "got: {resp3:?}"
+        );
+        assert!(resp3["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("checksum"));
+
+        let mut line4 = String::new();
+        cli_lines.read_line(&mut line4).await.unwrap();
+        let resp4: Value = serde_json::from_str(&line4).unwrap();
+        assert_eq!(resp4["id"], 101);
+        assert!(
+            resp4.get("result").is_some(),
+            "ping after bad checksum failed: {resp4:?}"
+        );
+
+        cli_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"keeper/eof\"}\n")
+            .await
+            .unwrap();
+        cli_write.flush().await.unwrap();
+    }
+    serve_task.await.unwrap().unwrap();
+
+    // 3. Full end-to-end keeper_mcp::connect::proxy -> McpRunner::serve with a 14 MiB file!
+    let msi_like_len = 14 * 1024 * 1024;
+    let msi_like_file = dir.path().join("KeeperWindows-0.2.2-x64.msi");
+    std::fs::write(&msi_like_file, vec![0x5Au8; msi_like_len]).unwrap();
+    let proxy_req = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+            "name": "use_password",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "input_path": msi_like_file.to_string_lossy(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://uploads.github.com/",
+                    "request": {
+                        "path": "/repos/NathanJMF/KeeperWindows/releases/1/assets",
+                        "method": "POST",
+                        "auth": "bearer",
+                        "query": { "name": "KeeperWindows-0.2.2-x64.msi" },
+                        "raw_body": { "content_type": "application/octet-stream" }
+                    },
+                    "result": { "path": "", "columns": ["id", "state"] }
+                }
+            }
+        }
+    }))
+    .unwrap()
+        + "\n";
+
+    let (proxy_pipe, runner_pipe) = tokio::io::duplex(256 * 1024);
+    let mut runner_e2e = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+    let runner_e2e_task = tokio::spawn(async move {
+        let (srv_read, srv_write) = tokio::io::split(runner_pipe);
+        runner_e2e
+            .serve(tokio::io::BufReader::new(srv_read), srv_write)
+            .await
+    });
+    let mut stdout_buf = Vec::new();
+    keeper_mcp::connect::proxy(
+        std::io::Cursor::new(proxy_req.into_bytes()),
+        &mut stdout_buf,
+        proxy_pipe,
+        None,
+    )
+    .await
+    .unwrap();
+    runner_e2e_task.await.unwrap().unwrap();
+    let e2e_reply: Value = serde_json::from_slice(&stdout_buf).unwrap();
+    assert_eq!(e2e_reply["id"], 102);
+    assert_eq!(
+        e2e_reply["result"]["isError"],
+        Value::Bool(false),
+        "14 MiB proxy->runner upload failed: {e2e_reply:?}"
+    );
+
     let calls = broker.calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert_eq!(calls[0].upload.as_deref(), Some(b"hello".as_slice()));
     assert_eq!(calls[1].upload.as_deref(), Some(b"hello".as_slice()));
     assert_eq!(calls[2].upload.as_ref().unwrap().len(), large_len);
+    assert_eq!(calls[3].upload.as_ref().unwrap().len(), msi_like_len);
 }
 
 #[tokio::test]
