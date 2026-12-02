@@ -423,8 +423,8 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
     let blocks = extract_json_code_blocks(SKILL_MD_CONTENT);
     assert_eq!(
         blocks.len(),
-        22,
-        "expected 22 JSON code blocks in skills/keeper/SKILL.md; update this test if SKILL.md changed"
+        23,
+        "expected 23 JSON code blocks in skills/keeper/SKILL.md; update this test if SKILL.md changed"
     );
 
     let dir = private_tempdir_with_token();
@@ -487,31 +487,38 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                 "name": "request_access",
                 "arguments": { "request": val }
             }),
-            // 3-8. UsageDescriptor variants (https bearer, https template totp/attr, https_results, local_command, networked_command, browser)
-            3..=8 => {
+            // 3-9. UsageDescriptor variants (https bearer, https template totp/attr, https_results multipart upload, https_results session, local_command, networked_command, browser)
+            3..=9 => {
                 let desc: UsageDescriptor = serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                     panic!("SKILL.md block #{block_num} (line {line}) failed UsageDescriptor parse: {e}")
                 });
                 desc.validate().unwrap_or_else(|e| {
                     panic!("SKILL.md block #{block_num} (line {line}) failed UsageDescriptor::validate: {e}")
                 });
+                let mut args = json!({
+                    "vault": uuid_v4(1),
+                    "entry": uuid_v4(2),
+                    "usage": val
+                });
+                if desc.requires_upload_payload() {
+                    args.as_object_mut().unwrap().insert(
+                        "input_base64".to_owned(),
+                        Value::String("T2dnUw==".to_owned()),
+                    );
+                }
                 json!({
                     "name": "use_password",
-                    "arguments": {
-                        "vault": uuid_v4(1),
-                        "entry": uuid_v4(2),
-                        "usage": val
-                    }
+                    "arguments": args
                 })
             }
-            // 9. ssh_exec
-            9 => json!({ "name": "ssh_exec", "arguments": val }),
-            // 10. ssh_upload
-            10 => json!({ "name": "ssh_upload", "arguments": val }),
-            // 11. ssh_download
-            11 => json!({ "name": "ssh_download", "arguments": val }),
-            // 12. console_open request descriptor
-            12 => {
+            // 10. ssh_exec
+            10 => json!({ "name": "ssh_exec", "arguments": val }),
+            // 11. ssh_upload
+            11 => json!({ "name": "ssh_upload", "arguments": val }),
+            // 12. ssh_download
+            12 => json!({ "name": "ssh_download", "arguments": val }),
+            // 13. console_open request descriptor
+            13 => {
                 let desc: ConsoleOpenDescriptor =
                     serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                         panic!("SKILL.md block #{block_num} (line {line}) failed ConsoleOpenDescriptor parse: {e}")
@@ -528,10 +535,10 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                     }
                 })
             }
-            // 13. console_view MCP arguments
-            13 => json!({ "name": "console_view", "arguments": val }),
-            // 14. console_input events array
-            14 => {
+            // 14. console_view MCP arguments
+            14 => json!({ "name": "console_view", "arguments": val }),
+            // 15. console_input events array
+            15 => {
                 let events: Vec<ConsoleInputEvent> =
                     serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                         panic!("SKILL.md block #{block_num} (line {line}) failed ConsoleInputEvent parse: {e}")
@@ -547,8 +554,8 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                     }
                 })
             }
-            // 15. guest_run MCP arguments (vault + entry + receipt + guest_command + workflow)
-            15 => {
+            // 16. guest_run MCP arguments (vault + entry + receipt + guest_command + workflow)
+            16 => {
                 assert!(
                     val.get("guest_command").and_then(Value::as_str).is_some(),
                     "SKILL.md block #{block_num} (line {line}) must use MCP argument 'guest_command'"
@@ -573,12 +580,12 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                     "arguments": val
                 })
             }
-            // 16. guest_status MCP arguments
-            16 => json!({ "name": "guest_status", "arguments": val }),
-            // 17. guest_wait MCP arguments
-            17 => json!({ "name": "guest_wait", "arguments": val }),
-            // 18. workflow_request manifest
-            18 => {
+            // 17. guest_status MCP arguments
+            17 => json!({ "name": "guest_status", "arguments": val }),
+            // 18. guest_wait MCP arguments
+            18 => json!({ "name": "guest_wait", "arguments": val }),
+            // 19. workflow_request manifest
+            19 => {
                 let manifest: WorkflowManifest =
                     serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                         panic!("SKILL.md block #{block_num} (line {line}) failed WorkflowManifest parse: {e}")
@@ -591,10 +598,10 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                     "arguments": { "request": val }
                 })
             }
-            // 19. workflow_run MCP arguments
-            19 => json!({ "name": "workflow_run", "arguments": val }),
-            // 20. provision_account
-            20 => {
+            // 20. workflow_run MCP arguments
+            20 => json!({ "name": "workflow_run", "arguments": val }),
+            // 21. provision_account
+            21 => {
                 let prov: ProvisionAccountPayload =
                     serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                         panic!("SKILL.md block #{block_num} (line {line}) failed ProvisionAccountPayload parse: {e}")
@@ -604,8 +611,8 @@ async fn every_json_block_in_skill_md_validates_against_mcp_and_core_contracts()
                 });
                 json!({ "name": "provision_account", "arguments": val })
             }
-            // 21-22. request_edit payloads (update_entry, create_entry)
-            21 | 22 => {
+            // 22-23. request_edit payloads (update_entry, create_entry)
+            22 | 23 => {
                 let edit: EditRequest = serde_json::from_value(val.clone()).unwrap_or_else(|e| {
                     panic!(
                         "SKILL.md block #{block_num} (line {line}) failed EditRequest parse: {e}"
@@ -637,7 +644,7 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
     let broker = Arc::new(MockBrokerTransport::with_handler(
         |payload, upload, _timeout| {
             assert_eq!(payload["operation"], "use_password");
-            assert_eq!(upload, Some(b"hello".as_slice()));
+            assert!(upload.is_some_and(|b| !b.is_empty()));
             Ok(json!({"outcome": "succeeded", "exit_code": 0}))
         },
     ));
@@ -744,7 +751,7 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         );
         assert_eq!(
             res["content"][0]["text"].as_str(),
-            Some("Invalid Keeper tool or arguments. input_base64 is only valid with a networked_command usage."),
+            Some("Invalid Keeper tool or arguments. input_base64 / input_path is only valid with networked_command or a write https / https_results usage (without json or form)."),
             "unexpected error for case {label}"
         );
     }
@@ -753,7 +760,35 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         "rejected input_base64 calls must not reach the broker"
     );
 
-    // networked_command + input_base64 must succeed and forward the upload bytes.
+    // raw_body / multipart without an upload payload MUST be rejected cleanly.
+    let missing_upload = runner
+        .call_tool(&json!({
+            "name": "use_password",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://apis.roblox.com/",
+                    "request": {
+                        "path": "/assets/v1/assets",
+                        "auth": "template",
+                        "method": "POST",
+                        "headers": { "X-API-Key": "{{password}}" },
+                        "multipart": { "file_field": "fileContent" }
+                    },
+                    "result": { "path": "", "columns": ["operationId"] }
+                }
+            }
+        }))
+        .await;
+    assert_eq!(missing_upload["isError"], Value::Bool(true));
+    assert!(missing_upload["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("require input_path"));
+
+    // networked_command, POST https (raw_body), and POST https_results (multipart) with input_base64 succeed.
     let ok = runner
         .call_tool(&json!({
             "name": "use_password",
@@ -771,7 +806,90 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         }))
         .await;
     assert_eq!(ok["isError"], Value::Bool(false), "got: {ok:?}");
-    assert_eq!(broker.calls().len(), 1);
+
+    let ok_https_mp = runner
+        .call_tool(&json!({
+            "name": "use_password",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://apis.roblox.com/",
+                    "request": {
+                        "path": "/assets/v1/assets",
+                        "auth": "template",
+                        "method": "POST",
+                        "headers": { "X-API-Key": "{{password}}" },
+                        "multipart": {
+                            "file_field": "fileContent",
+                            "filename": "dojo_hub_theme.ogg",
+                            "content_type": "audio/ogg",
+                            "json_fields": {
+                                "request": { "assetType": "Audio", "displayName": "Dojo Hub Theme" }
+                            }
+                        }
+                    },
+                    "result": { "path": "", "columns": ["operationId"] }
+                },
+                "input_base64": b64
+            }
+        }))
+        .await;
+    assert_eq!(
+        ok_https_mp["isError"],
+        Value::Bool(false),
+        "got: {ok_https_mp:?}"
+    );
+
+    // Large file (> 8 MiB, <= 100 MiB) flows through keeper-connect without base64 inflation
+    // and streams raw binary bytes into the broker!
+    let large_len = keeper_core::protocol::UPLOAD_LIMIT + 64;
+    let large_file = dir.path().join("dojo_place.rbxlx");
+    std::fs::write(&large_file, vec![b'X'; large_len]).unwrap();
+    let rpc_line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "use_password",
+            "arguments": {
+                "vault": uuid_v4(1),
+                "entry": uuid_v4(2),
+                "input_path": large_file.to_string_lossy(),
+                "usage": {
+                    "type": "https",
+                    "url": "https://apis.roblox.com/universes/v1/1/places/2/versions",
+                    "auth": "template",
+                    "method": "POST",
+                    "headers": { "X-API-Key": "{{password}}" },
+                    "raw_body": { "content_type": "application/xml" }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let (outgoing, local_err) = keeper_mcp::connect::process_outgoing_line(&rpc_line);
+    assert!(local_err.is_none(), "expected no connect error");
+    let forwarded_bytes = outgoing.expect("expected forwarded frame");
+    assert!(
+        forwarded_bytes.len() < 4096,
+        "large HTTPS input_path must NOT be base64-inflated in JSON-RPC (got {} bytes)",
+        forwarded_bytes.len()
+    );
+    let forwarded: Value = serde_json::from_slice(&forwarded_bytes).unwrap();
+    assert!(forwarded["params"]["arguments"]["_connect_input_path"].is_string());
+    assert!(forwarded["params"]["arguments"]
+        .get("input_base64")
+        .is_none());
+
+    let large_ok = runner.call_tool(&forwarded["params"]).await;
+    assert_eq!(large_ok["isError"], Value::Bool(false), "got: {large_ok:?}");
+    let calls = broker.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].upload.as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(calls[1].upload.as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(calls[2].upload.as_ref().unwrap().len(), large_len);
 }
 
 #[tokio::test]

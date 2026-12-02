@@ -40,6 +40,9 @@ pub const MAX_HTTPS_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 /// Default HTTPS request timeout in seconds.
 pub const DEFAULT_HTTPS_TIMEOUT_SECS: u64 = 10;
 
+/// Extended HTTPS request timeout in seconds when uploading binary payloads (`raw_body`/`multipart`).
+pub const UPLOAD_HTTPS_TIMEOUT_SECS: u64 = 90;
+
 /// Maximum allowed HTTPS request timeout in seconds.
 pub const MAX_HTTPS_TIMEOUT_SECS: u64 = 120;
 
@@ -887,6 +890,65 @@ pub fn parse_safe_header_value(name: &str, value: &str) -> Result<HeaderValue, T
     HeaderValue::from_str(value).map_err(|_| {
         TransportError::InvalidUsage(format!("header '{name}' contains non-ASCII value"))
     })
+}
+
+/// Builds an RFC 7578 `multipart/form-data` request body for `https` and `https_results`.
+///
+/// Returns `(body_bytes, content_type_header_value)`.
+pub fn build_multipart_body(
+    mp: &keeper_core::usage::MultipartUploadSpec,
+    upload: &[u8],
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, String), TransportError> {
+    if upload.is_empty() || upload.len() > keeper_core::protocol::HTTPS_UPLOAD_LIMIT {
+        return Err(TransportError::TooLarge);
+    }
+    let boundary = format!("----KeeperBoundary{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(upload.len().saturating_add(1024));
+
+    for (name, val) in &mp.fields {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(b"\"\r\n\r\n");
+        body.extend_from_slice(val.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+
+    for (name, val) in &mp.json_fields {
+        let serialized = serde_json::to_vec(val).map_err(|e| {
+            TransportError::InvalidUsage(format!("multipart JSON field '{name}' error: {e}"))
+        })?;
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(b"\"\r\nContent-Type: application/json\r\n\r\n");
+        body.extend_from_slice(&serialized);
+        body.extend_from_slice(b"\r\n");
+    }
+
+    let filename = mp.filename.as_deref().unwrap_or("upload.bin");
+    let part_ct = mp
+        .content_type
+        .as_deref()
+        .unwrap_or("application/octet-stream");
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+    body.extend_from_slice(mp.file_field.as_bytes());
+    body.extend_from_slice(b"\"; filename=\"");
+    body.extend_from_slice(filename.as_bytes());
+    body.extend_from_slice(b"\"\r\nContent-Type: ");
+    body.extend_from_slice(part_ct.as_bytes());
+    body.extend_from_slice(b"\r\n\r\n");
+    body.extend_from_slice(upload);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    Ok((zeroize::Zeroizing::new(body), content_type))
 }
 
 /// Returns `true` for hop-by-hop or framing headers controlled by the HTTP client.

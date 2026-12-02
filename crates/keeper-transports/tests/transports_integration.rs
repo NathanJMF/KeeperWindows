@@ -238,6 +238,9 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
         query: BTreeMap::new(),
         json_body: None,
         form_body: None,
+        raw_body: None,
+        multipart: None,
+        upload_bytes: None,
         browser: None,
         certificate_sha256: None,
         pinned_certificates: Vec::new(),
@@ -322,6 +325,9 @@ async fn tls_pin_required_mismatch_ca_verified_and_zero_redirects() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: None,
             pinned_certificates: Vec::new(),
@@ -405,6 +411,9 @@ async fn https_action_injects_basic_bearer_and_templates() {
                 "otp": "{{totp}}"
             })),
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
@@ -425,6 +434,9 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
@@ -444,6 +456,9 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: Some(cert_fp.clone()),
             pinned_certificates: Vec::new(),
@@ -478,6 +493,9 @@ async fn https_action_injects_basic_bearer_and_templates() {
             query: BTreeMap::new(),
             json_body: Some(json!({"bad": "{{missing}}"})),
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: Some(cert_fp),
             pinned_certificates: Vec::new(),
@@ -1895,6 +1913,9 @@ async fn https_action_timeout_returns_timeout() {
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: None,
             certificate_sha256: Some(cert_fp),
             pinned_certificates: Vec::new(),
@@ -2026,6 +2047,9 @@ async fn browser_sign_in_end_to_end_extracts_csrf_submits_and_verifies_success_i
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: Some(keeper_transports::contract::BrowserSignInSpec {
                 submit_url: format!("https://127.0.0.1:{port}/auth/submit"),
                 form_id: "signin".to_string(),
@@ -3009,6 +3033,9 @@ async fn browser_sign_in_error_returns_status_only_never_leaks_html_cookies_or_c
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: Some(keeper_transports::contract::BrowserSignInSpec {
                 submit_url: format!("https://127.0.0.1:{port}/auth/fail-post"),
                 form_id: "signin".to_string(),
@@ -3042,6 +3069,9 @@ async fn browser_sign_in_error_returns_status_only_never_leaks_html_cookies_or_c
             query: BTreeMap::new(),
             json_body: None,
             form_body: None,
+            raw_body: None,
+            multipart: None,
+            upload_bytes: None,
             browser: Some(keeper_transports::contract::BrowserSignInSpec {
                 submit_url: format!("https://127.0.0.1:{port}/auth/redir"),
                 form_id: "signin".to_string(),
@@ -3064,4 +3094,247 @@ async fn browser_sign_in_error_returns_status_only_never_leaks_html_cookies_or_c
             body: None
         }
     );
+}
+
+#[tokio::test]
+async fn https_and_https_results_support_roblox_multipart_and_raw_body_uploads() {
+    let (cert_der, key_der, cert_fp) = self_signed_cert();
+    let ogg_bytes: Vec<u8> =
+        b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00FAKE_DOJO_THEME_AUDIO".to_vec();
+    let rbxlx_bytes: Vec<u8> =
+        b"<roblox version=\"4\"><Item class=\"Workspace\"/></roblox>".to_vec();
+    let expected_ogg = ogg_bytes.clone();
+    let expected_rbxlx = rbxlx_bytes.clone();
+
+    let (port, _srv) = spawn_tls_http_server(vec![cert_der], key_der, move |req| {
+        let expected_ogg = expected_ogg.clone();
+        let expected_rbxlx = expected_rbxlx.clone();
+        async move {
+            let method = req.method().clone();
+            let path_and_q = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_default();
+            let api_key = req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = req.into_body();
+
+            if api_key != "rblx_secret_key_42" {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+
+            match (method.as_str(), path_and_q.as_str()) {
+                ("POST", "/assets/v1/assets") => {
+                    assert!(
+                        content_type.starts_with("multipart/form-data; boundary=----KeeperBoundary"),
+                        "unexpected multipart content-type: {content_type}"
+                    );
+                    let body_str = String::from_utf8_lossy(&body);
+                    assert!(body_str.contains("name=\"request\""));
+                    assert!(body_str.contains("\"assetType\":\"Audio\""));
+                    assert!(body_str.contains("\"groupId\":\"664938989\""));
+                    assert!(body_str.contains(
+                        "name=\"fileContent\"; filename=\"dojo_hub_theme.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"
+                    ));
+                    assert!(
+                        body.windows(expected_ogg.len()).any(|w| w == expected_ogg.as_slice()),
+                        "raw OGG binary payload missing in multipart body"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(
+                            r#"{"path":"operations/op-dojo-1","operationId":"op-dojo-1","done":false}"#,
+                        )))
+                        .unwrap()
+                }
+                (
+                    "POST",
+                    "/universes/v1/10780503066/places/115186175831587/versions?versionType=Saved",
+                ) => {
+                    assert_eq!(content_type, "application/xml");
+                    assert_eq!(body.as_slice(), expected_rbxlx.as_slice());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from(r#"{"versionNumber":42}"#)))
+                        .unwrap()
+                }
+                _ => Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+
+    let backend = DefaultTransportBackend::new();
+    let secret = SecretMaterial {
+        username: "roblox-bot".to_string(),
+        password: Zeroizing::new("rblx_secret_key_42".to_string()),
+        ..Default::default()
+    };
+
+    // 1. https_results multipart upload (Roblox Open Cloud Assets v1).
+    let mp_res = backend
+        .https_results(HttpsResultRequest {
+            origin: format!("https://127.0.0.1:{port}/"),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": format!("https://127.0.0.1:{port}/"),
+                "request": {
+                    "path": "/assets/v1/assets",
+                    "auth": "template",
+                    "method": "POST",
+                    "headers": { "X-API-Key": "{{password}}" },
+                    "multipart": {
+                        "file_field": "fileContent",
+                        "filename": "dojo_hub_theme.ogg",
+                        "content_type": "audio/ogg",
+                        "json_fields": {
+                            "request": {
+                                "assetType": "Audio",
+                                "displayName": "Dojo Hub Theme",
+                                "creationContext": { "creator": { "groupId": "664938989" } }
+                            }
+                        }
+                    }
+                },
+                "result": {
+                    "path": "",
+                    "columns": ["path", "operationId", "done"]
+                }
+            }),
+            upload: Some(ogg_bytes.clone()),
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .expect("multipart https_results succeeds");
+    assert_eq!(mp_res.status, 200);
+    assert_eq!(mp_res.payload["data"][0]["operationId"], "op-dojo-1");
+    assert_eq!(mp_res.payload["data"][0]["done"], false);
+
+    // 2. https_results raw_body upload (Roblox Place Publishing).
+    let raw_res = backend
+        .https_results(HttpsResultRequest {
+            origin: format!("https://127.0.0.1:{port}/"),
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            descriptor: json!({
+                "type": "https_results",
+                "origin": format!("https://127.0.0.1:{port}/"),
+                "request": {
+                    "path": "/universes/v1/10780503066/places/115186175831587/versions",
+                    "auth": "template",
+                    "method": "POST",
+                    "headers": { "X-API-Key": "{{password}}" },
+                    "query": { "versionType": "Saved" },
+                    "raw_body": { "content_type": "application/xml" }
+                },
+                "result": {
+                    "path": "",
+                    "columns": ["versionNumber"]
+                }
+            }),
+            upload: Some(rbxlx_bytes.clone()),
+            session_cache_key: None,
+            vault_id: None,
+            entry_id: None,
+            use_revision: None,
+            allow_username: false,
+            secret: secret.clone(),
+        })
+        .await
+        .expect("raw_body https_results succeeds");
+    assert_eq!(raw_res.status, 200);
+    assert_eq!(raw_res.payload["data"][0]["versionNumber"], 42);
+
+    // 3. Plain https action with multipart and raw_body.
+    let mut headers = BTreeMap::new();
+    headers.insert("X-API-Key".to_string(), "{{password}}".to_string());
+    let mut json_fields = BTreeMap::new();
+    json_fields.insert(
+        "request".to_string(),
+        json!({
+            "assetType": "Audio",
+            "creationContext": { "creator": { "groupId": "664938989" } }
+        }),
+    );
+    let act_mp = backend
+        .https_action(HttpsActionRequest {
+            usage_type: "https_credential_template".to_string(),
+            url: format!("https://127.0.0.1:{port}/assets/v1/assets"),
+            method: "POST".to_string(),
+            headers: headers.clone(),
+            query: BTreeMap::new(),
+            json_body: None,
+            form_body: None,
+            raw_body: None,
+            multipart: Some(keeper_core::usage::MultipartUploadSpec {
+                file_field: "fileContent".to_string(),
+                filename: Some("dojo_hub_theme.ogg".to_string()),
+                content_type: Some("audio/ogg".to_string()),
+                fields: BTreeMap::new(),
+                json_fields,
+            }),
+            upload_bytes: Some(ogg_bytes),
+            browser: None,
+            certificate_sha256: Some(cert_fp.clone()),
+            pinned_certificates: Vec::new(),
+            timeout_secs: 30,
+            secret: secret.clone(),
+        })
+        .await
+        .expect("https_action multipart succeeds");
+    assert_eq!(act_mp.status, 200);
+
+    let mut q = BTreeMap::new();
+    q.insert("versionType".to_string(), "Saved".to_string());
+    let act_raw = backend
+        .https_action(HttpsActionRequest {
+            usage_type: "https_credential_template".to_string(),
+            url: format!(
+                "https://127.0.0.1:{port}/universes/v1/10780503066/places/115186175831587/versions"
+            ),
+            method: "POST".to_string(),
+            headers,
+            query: q,
+            json_body: None,
+            form_body: None,
+            raw_body: Some(keeper_core::usage::RawBodySpec {
+                content_type: Some("application/xml".to_string()),
+            }),
+            multipart: None,
+            upload_bytes: Some(rbxlx_bytes),
+            browser: None,
+            certificate_sha256: Some(cert_fp),
+            pinned_certificates: Vec::new(),
+            timeout_secs: 30,
+            secret,
+        })
+        .await
+        .expect("https_action raw_body succeeds");
+    assert_eq!(act_raw.status, 200);
 }

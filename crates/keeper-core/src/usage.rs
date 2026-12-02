@@ -107,6 +107,8 @@ pub enum UsageError {
     #[error("{0}")]
     InvalidUsage(&'static str),
     #[error("{0}")]
+    InvalidUsageDetail(String),
+    #[error("{0}")]
     InvalidEdit(&'static str),
     #[error("{0}")]
     InvalidWorkflow(&'static str),
@@ -768,6 +770,27 @@ pub struct ResultsLogin {
     pub capture: BTreeMap<String, String>,
 }
 
+/// Raw binary upload body options for `https` and `https_results`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RawBodySpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+/// `multipart/form-data` binary upload body options for `https` and `https_results`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartUploadSpec {
+    pub file_field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub json_fields: BTreeMap<String, serde_json::Value>,
+}
+
 /// Protected resource request inside an `https_results` descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultsRequest {
@@ -783,6 +806,10 @@ pub struct ResultsRequest {
     pub form: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_body: Option<RawBodySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<MultipartUploadSpec>,
 }
 
 /// Projected scalar/column output specification for `https_results`.
@@ -822,6 +849,10 @@ pub enum UsageDescriptor {
         method: Option<HttpMethod>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         json: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_body: Option<RawBodySpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        multipart: Option<MultipartUploadSpec>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -861,6 +892,37 @@ impl UsageDescriptor {
             Self::Https { .. } => CredentialUse::Https,
             Self::HttpsResults { .. } => CredentialUse::HttpsResults,
             Self::Browser { .. } => CredentialUse::Browser,
+        }
+    }
+
+    /// Returns `true` when this descriptor declares an upload body (`raw_body` or `multipart`).
+    pub fn requires_upload_payload(&self) -> bool {
+        match self {
+            Self::Https {
+                raw_body,
+                multipart,
+                ..
+            } => raw_body.is_some() || multipart.is_some(),
+            Self::HttpsResults { request, .. } => {
+                request.raw_body.is_some() || request.multipart.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `input_path` / `input_base64` binary upload is valid for this descriptor.
+    pub fn allows_upload_payload(&self) -> bool {
+        match self {
+            Self::NetworkedCommand { .. } => true,
+            Self::Https { method, json, .. } => {
+                method.unwrap_or(HttpMethod::Get).is_write() && json.is_none()
+            }
+            Self::HttpsResults { request, .. } => {
+                request.method.unwrap_or(HttpMethod::Get).is_write()
+                    && request.json.is_none()
+                    && request.form.is_none()
+            }
+            _ => false,
         }
     }
 
@@ -904,6 +966,8 @@ impl UsageDescriptor {
                 auth,
                 method,
                 json,
+                raw_body,
+                multipart,
                 headers,
                 query,
                 certificate_sha256,
@@ -920,10 +984,32 @@ impl UsageDescriptor {
                 validate_http_query(query)?;
                 let effective_method = method.unwrap_or(HttpMethod::Get);
                 let canonical_body = validate_optional_json_object(json.as_ref())?;
-                if canonical_body.is_some() && !effective_method.is_write() {
+                let body_kind_count = usize::from(canonical_body.is_some())
+                    + usize::from(raw_body.is_some())
+                    + usize::from(multipart.is_some());
+                if body_kind_count > 1 {
                     return Err(UsageError::InvalidUsage(
-                        "only write HTTPS methods accept a JSON body",
+                        "specify at most one of json, raw_body, or multipart",
                     ));
+                }
+                if body_kind_count > 0 && !effective_method.is_write() {
+                    return Err(UsageError::InvalidUsage(
+                        "only write HTTPS methods (POST, PUT, PATCH, DELETE) accept a request body",
+                    ));
+                }
+                if let Some(raw) = raw_body {
+                    validate_raw_body_spec(raw)?;
+                }
+                if let Some(mp) = multipart {
+                    if headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        return Err(UsageError::InvalidUsage(
+                            "multipart request bodies set Content-Type with boundary automatically",
+                        ));
+                    }
+                    validate_multipart_upload_spec(mp)?;
                 }
                 match auth {
                     HttpsAuth::Basic | HttpsAuth::Bearer => {
@@ -1120,6 +1206,21 @@ fn validate_command_environment(env_map: &BTreeMap<String, String>) -> Result<()
     Ok(())
 }
 
+fn sanitize_diagnostic_label(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().take(max_len) {
+        if ch.is_ascii_graphic() || ch == ' ' {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        }
+    }
+    if raw.chars().count() > max_len {
+        out.push_str("...");
+    }
+    out
+}
+
 pub(crate) fn validate_http_headers(headers: &BTreeMap<String, String>) -> Result<(), UsageError> {
     if headers.len() > 16 {
         return Err(UsageError::InvalidUsage("use at most 16 headers"));
@@ -1128,21 +1229,159 @@ pub(crate) fn validate_http_headers(headers: &BTreeMap<String, String>) -> Resul
     let mut total = 0usize;
     for (name, value) in headers {
         if name.is_empty() || name.len() > 64 || !name.bytes().all(is_http_token_byte) {
-            return Err(UsageError::InvalidUsage("invalid HTTP header name"));
+            let preview = sanitize_diagnostic_label(name, 48);
+            let hint = if name.contains('"') || name.contains('\'') {
+                " (remove literal quotes from the header key name)"
+            } else if name.bytes().any(|b| b.is_ascii_whitespace()) {
+                " (header names cannot contain whitespace)"
+            } else {
+                " (must be 1..=64 RFC 9110 token characters)"
+            };
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "invalid HTTP header name '{preview}'{hint}"
+            )));
         }
         let lowered = name.to_ascii_lowercase();
-        if RESERVED_HTTP_HEADERS.contains(&lowered.as_str()) || !seen_lower.insert(lowered) {
-            return Err(UsageError::InvalidUsage(
-                "reserved or duplicate HTTP header name",
-            ));
+        if RESERVED_HTTP_HEADERS.contains(&lowered.as_str()) {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "reserved HTTP header name '{lowered}' cannot be overridden"
+            )));
+        }
+        if !seen_lower.insert(lowered.clone()) {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "duplicate HTTP header name '{lowered}'"
+            )));
         }
         if value.len() > 2048 || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            return Err(UsageError::InvalidUsage("invalid HTTP header value"));
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "invalid HTTP header value for '{lowered}' (must be printable ASCII, <= 2048 bytes)"
+            )));
         }
         total += name.len() + value.len();
     }
     if total > 4096 {
         return Err(UsageError::InvalidUsage("headers exceed 4096 byte limit"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_content_type_value(ct: &str) -> Result<(), UsageError> {
+    let trimmed = ct.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        || trimmed.contains(['\r', '\n', '\0'])
+        || trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || !trimmed.contains('/')
+    {
+        let preview = sanitize_diagnostic_label(ct, 48);
+        return Err(UsageError::InvalidUsageDetail(format!(
+            "invalid MIME content_type '{preview}' (expected type/subtype without control chars or templates)"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_raw_body_spec(raw: &RawBodySpec) -> Result<(), UsageError> {
+    if let Some(ct) = &raw.content_type {
+        validate_content_type_value(ct)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_multipart_upload_spec(mp: &MultipartUploadSpec) -> Result<(), UsageError> {
+    if mp.file_field.is_empty()
+        || mp.file_field.len() > 64
+        || !mp.file_field.bytes().all(is_http_token_byte)
+    {
+        let preview = sanitize_diagnostic_label(&mp.file_field, 48);
+        return Err(UsageError::InvalidUsageDetail(format!(
+            "invalid multipart.file_field '{preview}' (must be 1..=64 token characters)"
+        )));
+    }
+    if let Some(filename) = &mp.filename {
+        if filename.is_empty()
+            || filename.len() > 160
+            || !filename.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || filename.contains(['/', '\\', '"', '\r', '\n', '\0'])
+            || filename.contains("{{")
+            || filename.contains("}}")
+        {
+            let preview = sanitize_diagnostic_label(filename, 48);
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "invalid multipart.filename '{preview}' (must be printable ASCII without path separators or quotes)"
+            )));
+        }
+    }
+    if let Some(ct) = &mp.content_type {
+        validate_content_type_value(ct)?;
+    }
+    if mp.fields.len() > 16 {
+        return Err(UsageError::InvalidUsage(
+            "multipart.fields accepts at most 16 entries",
+        ));
+    }
+    if mp.json_fields.len() > 8 {
+        return Err(UsageError::InvalidUsage(
+            "multipart.json_fields accepts at most 8 entries",
+        ));
+    }
+    let mut seen_names = BTreeSet::new();
+    seen_names.insert(mp.file_field.as_str());
+    let mut total_meta_bytes = 0usize;
+    for (k, v) in &mp.fields {
+        if k.is_empty() || k.len() > 64 || !k.bytes().all(is_http_token_byte) {
+            let preview = sanitize_diagnostic_label(k, 48);
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "invalid multipart field name '{preview}'"
+            )));
+        }
+        if !seen_names.insert(k.as_str()) {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "duplicate multipart field name '{k}'"
+            )));
+        }
+        if !v.chars().all(is_printable_char) || v.contains("{{") || v.contains("}}") {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "multipart field '{k}' must be printable text without credential templates"
+            )));
+        }
+        total_meta_bytes = total_meta_bytes.saturating_add(k.len() + v.len());
+    }
+    for (k, v) in &mp.json_fields {
+        if k.is_empty() || k.len() > 64 || !k.bytes().all(is_http_token_byte) {
+            let preview = sanitize_diagnostic_label(k, 48);
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "invalid multipart json_field name '{preview}'"
+            )));
+        }
+        if !seen_names.insert(k.as_str()) {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "duplicate multipart field name '{k}'"
+            )));
+        }
+        if !v.is_object() {
+            return Err(UsageError::InvalidUsageDetail(format!(
+                "multipart.json_fields['{k}'] must be a JSON object"
+            )));
+        }
+        validate_json_value(v, REQUEST_MAX_DEPTH).map_err(|_| {
+            UsageError::InvalidUsage("multipart JSON field exceeds depth or number rules")
+        })?;
+        if contains_template_markers(v) {
+            return Err(UsageError::InvalidUsage(
+                "multipart JSON fields cannot embed credential or session placeholders",
+            ));
+        }
+        let serialized = canonical_json_utf8(v)
+            .map_err(|_| UsageError::InvalidUsage("invalid multipart JSON field"))?;
+        total_meta_bytes = total_meta_bytes.saturating_add(k.len() + serialized.len());
+    }
+    if total_meta_bytes > HTTPS_BODY_LIMIT {
+        return Err(UsageError::InvalidUsage(
+            "multipart text/JSON metadata exceeds 65536 byte limit",
+        ));
     }
     Ok(())
 }
@@ -1486,15 +1725,34 @@ pub(crate) fn validate_results_request(
             ));
         }
     }
-    if req.form.is_some() && req.json.is_some() {
+    let body_kind_count = usize::from(req.form.is_some())
+        + usize::from(req.json.is_some())
+        + usize::from(req.raw_body.is_some())
+        + usize::from(req.multipart.is_some());
+    if body_kind_count > 1 {
         return Err(UsageError::InvalidUsage(
-            "request cannot specify both form and json",
+            "request can specify at most one of form, json, raw_body, or multipart",
         ));
     }
-    if (req.form.is_some() || req.json.is_some()) && !method.is_write() {
+    if body_kind_count > 0 && !method.is_write() {
         return Err(UsageError::InvalidUsage(
-            "request body requires a write HTTP method",
+            "request body requires a write HTTP method (POST, PUT, PATCH, DELETE)",
         ));
+    }
+    if let Some(raw) = &req.raw_body {
+        validate_raw_body_spec(raw)?;
+    }
+    if let Some(mp) = &req.multipart {
+        if req
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-type"))
+        {
+            return Err(UsageError::InvalidUsage(
+                "multipart request bodies set Content-Type with boundary automatically",
+            ));
+        }
+        validate_multipart_upload_spec(mp)?;
     }
     if let Some(form) = &req.form {
         for (k, v) in form {
@@ -2168,5 +2426,160 @@ mod tests {
             .iter()
             .any(|r| r.to_ascii_lowercase().ends_with(r"\syswow64")));
         assert!(validate_windows_command_path(&[r"C:\Windows\SysWOW64\cmd.exe"]).is_ok());
+    }
+
+    #[test]
+    fn api_key_header_casings_header_diagnostics_and_multipart_raw_body_validation() {
+        // 1. Standard x-api-key casings pass on both https and https_results with template auth.
+        for key in ["x-api-key", "X-API-Key", "X-Api-Key"] {
+            let https_desc: UsageDescriptor = serde_json::from_value(serde_json::json!({
+                "type": "https",
+                "url": "https://apis.roblox.com/cloud/v2/universes/10780503066",
+                "auth": "template",
+                "method": "GET",
+                "headers": { key: "{{password}}" }
+            }))
+            .unwrap();
+            assert!(https_desc.validate().is_ok(), "https failed for {key}");
+
+            let results_desc: UsageDescriptor = serde_json::from_value(serde_json::json!({
+                "type": "https_results",
+                "origin": "https://apis.roblox.com/",
+                "request": {
+                    "path": "/cloud/v2/universes/10780503066",
+                    "auth": "template",
+                    "method": "GET",
+                    "headers": { key: "{{password}}" }
+                },
+                "result": {
+                    "path": "",
+                    "columns": ["path", "displayName"]
+                }
+            }))
+            .unwrap();
+            assert!(
+                results_desc.validate().is_ok(),
+                "https_results failed for {key}"
+            );
+        }
+
+        // 2. Quoted header name echoes the offending key + quote hint without leaking values.
+        let quoted: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/cloud/v2/universes/10780503066",
+            "auth": "template",
+            "headers": { "\"X-API-Key\"": "{{password}}" }
+        }))
+        .unwrap();
+        let err = quoted.validate().unwrap_err().to_string();
+        assert!(err.contains("\"X-API-Key\""), "got: {err}");
+        assert!(err.contains("remove literal quotes"), "got: {err}");
+        assert!(!err.contains("{{password}}"), "must not echo value: {err}");
+
+        // 3. Reserved and duplicate headers name the offending header.
+        let reserved: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/v1",
+            "auth": "bearer",
+            "headers": { "Host": "evil.example" }
+        }))
+        .unwrap();
+        assert!(reserved
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("'host'"));
+
+        let duplicate: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/v1",
+            "auth": "template",
+            "headers": { "X-API-Key": "{{password}}", "x-api-key": "other" }
+        }))
+        .unwrap();
+        assert!(duplicate
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate HTTP header name 'x-api-key'"));
+
+        // 4. Roblox-style multipart and raw_body descriptors validate on POST and reject GET / bad combinations.
+        let mp_ok: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https_results",
+            "origin": "https://apis.roblox.com/",
+            "request": {
+                "path": "/assets/v1/assets",
+                "auth": "template",
+                "method": "POST",
+                "headers": { "X-API-Key": "{{password}}" },
+                "multipart": {
+                    "file_field": "fileContent",
+                    "filename": "dojo_hub_theme.ogg",
+                    "content_type": "audio/ogg",
+                    "json_fields": {
+                        "request": {
+                            "assetType": "Audio",
+                            "displayName": "Dojo Hub Theme"
+                        }
+                    }
+                }
+            },
+            "result": { "path": "", "columns": ["path", "operationId", "done"] }
+        }))
+        .unwrap();
+        assert!(mp_ok.validate().is_ok());
+        assert!(mp_ok.requires_upload_payload());
+        assert!(mp_ok.allows_upload_payload());
+
+        let raw_ok: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/universes/v1/1/places/2/versions",
+            "auth": "template",
+            "method": "POST",
+            "headers": { "X-API-Key": "{{password}}" },
+            "query": { "versionType": "Saved" },
+            "raw_body": { "content_type": "application/xml" }
+        }))
+        .unwrap();
+        assert!(raw_ok.validate().is_ok());
+        assert!(raw_ok.requires_upload_payload());
+        assert!(raw_ok.allows_upload_payload());
+
+        // Multipart must reject GET, manual Content-Type, and secret templates inside fields.
+        let mp_get: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/assets/v1/assets",
+            "auth": "template",
+            "method": "GET",
+            "headers": { "X-API-Key": "{{password}}" },
+            "multipart": { "file_field": "fileContent" }
+        }))
+        .unwrap();
+        assert!(mp_get.validate().is_err());
+
+        let mp_ct: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/assets/v1/assets",
+            "auth": "template",
+            "method": "POST",
+            "headers": { "X-API-Key": "{{password}}", "Content-Type": "multipart/form-data" },
+            "multipart": { "file_field": "fileContent" }
+        }))
+        .unwrap();
+        assert!(mp_ct.validate().is_err());
+
+        let mp_secret_field: UsageDescriptor = serde_json::from_value(serde_json::json!({
+            "type": "https",
+            "url": "https://apis.roblox.com/assets/v1/assets",
+            "auth": "template",
+            "method": "POST",
+            "headers": { "X-API-Key": "{{password}}" },
+            "multipart": {
+                "file_field": "fileContent",
+                "fields": { "leak": "{{password}}" }
+            }
+        }))
+        .unwrap();
+        assert!(mp_secret_field.validate().is_err());
     }
 }

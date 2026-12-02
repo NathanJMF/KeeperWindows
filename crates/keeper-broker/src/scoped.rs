@@ -2031,6 +2031,9 @@ impl ScopedBroker {
                         query,
                         json_body,
                         form_body: None,
+                        raw_body: None,
+                        multipart: None,
+                        upload_bytes: None,
                         browser: browser_spec,
                         certificate_sha256: cert_pin,
                         pinned_certificates: pinned_certs,
@@ -2139,24 +2142,19 @@ impl ScopedBroker {
         attribution: &Attribution,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Value> {
-        if upload_bytes.is_some() {
-            if matches!(usage, UsageDescriptor::Https { .. }) {
-                return Err(proto_err(
-                    ErrorCode::InvalidRequest,
-                    "input_base64 is only valid with a networked_command usage.",
-                )
-                .into());
-            }
-            if !matches!(
-                usage,
-                UsageDescriptor::NetworkedCommand { .. } | UsageDescriptor::HttpsResults { .. }
-            ) {
-                return Err(proto_err(
-                    ErrorCode::InvalidRequest,
-                    "Binary upload is not supported for this usage type.",
-                )
-                .into());
-            }
+        if upload_bytes.is_some() && !usage.allows_upload_payload() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "Binary upload is only valid with networked_command or a write https / https_results usage (without json or form).",
+            )
+            .into());
+        }
+        if usage.requires_upload_payload() && upload_bytes.is_none() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "raw_body and multipart uploads require input_path (up to 100 MiB) or input_base64 (up to 8 MiB).",
+            )
+            .into());
         }
         let req_use = usage.credential_use();
         let needs_https_body = usage_requests_https_body(&usage, upload_bytes.is_some());
@@ -2219,11 +2217,48 @@ impl ScopedBroker {
                     && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
             });
             if !has_use_row {
-                return Err(proto_err(
-                    ErrorCode::Ineligible,
-                    "Token does not approve this credential usage.",
-                )
-                .into());
+                let entry_rows: Vec<&Scope> = grant
+                    .scope
+                    .iter()
+                    .filter(|s| s.vault == vault_id && s.entry == Some(entry_id))
+                    .collect();
+                let detail = if entry_rows.is_empty() {
+                    "Token does not grant access to this entry.".to_owned()
+                } else {
+                    let mut approved_uses: BTreeSet<&'static str> = BTreeSet::new();
+                    for row in &entry_rows {
+                        for u in &row.uses {
+                            approved_uses.insert(u.as_str());
+                        }
+                    }
+                    let mut missing_uses: Vec<&'static str> = Vec::new();
+                    if !approved_uses.contains(req_use.as_str()) {
+                        missing_uses.push(req_use.as_str());
+                    }
+                    if needs_https_body
+                        && !approved_uses.contains(CredentialUse::HttpsBody.as_str())
+                    {
+                        missing_uses.push(CredentialUse::HttpsBody.as_str());
+                    }
+                    let approved_list: Vec<&str> = approved_uses.into_iter().collect();
+                    if missing_uses.is_empty() {
+                        format!(
+                            "Token must approve required uses ({}) on the same scope row for this entry.",
+                            if needs_https_body {
+                                format!("{}, https_body", req_use.as_str())
+                            } else {
+                                req_use.as_str().to_owned()
+                            }
+                        )
+                    } else {
+                        format!(
+                            "Token is missing required use(s) [{}] for this entry (approved uses: [{}]).",
+                            missing_uses.join(", "),
+                            approved_list.join(", ")
+                        )
+                    }
+                };
+                return Err(proto_err(ErrorCode::Ineligible, detail).into());
             }
 
             let row_matches_use_and_origin = |s: &Scope| -> bool {
@@ -2236,11 +2271,30 @@ impl ScopedBroker {
                         .is_none_or(|o| s.origins.iter().any(|so| so == o))
             };
             if !grant.scope.iter().any(row_matches_use_and_origin) {
-                return Err(proto_err(
-                    ErrorCode::Ineligible,
-                    "Destination origin is outside approved token scope.",
-                )
-                .into());
+                let mut approved_origins: BTreeSet<&str> = BTreeSet::new();
+                for row in grant.scope.iter().filter(|s| {
+                    s.vault == vault_id
+                        && s.entry == Some(entry_id)
+                        && s.uses.contains(&req_use)
+                        && (!needs_https_body || s.uses.contains(&CredentialUse::HttpsBody))
+                }) {
+                    for o in &row.origins {
+                        approved_origins.insert(o.as_str());
+                    }
+                }
+                let approved_list: Vec<&str> = approved_origins.into_iter().take(6).collect();
+                let req_origin = usage_origin.as_deref().unwrap_or("<none>");
+                let detail = if approved_list.is_empty() {
+                    format!(
+                        "Destination origin '{req_origin}' is outside approved token scope (no origins approved for this use)."
+                    )
+                } else {
+                    format!(
+                        "Destination origin '{req_origin}' is outside approved token scope (approved origins: {}).",
+                        approved_list.join(", ")
+                    )
+                };
+                return Err(proto_err(ErrorCode::Ineligible, detail).into());
             }
 
             if let Some(ref rev) = current_rev {
@@ -2731,6 +2785,8 @@ impl ScopedBroker {
                 auth,
                 method,
                 json,
+                raw_body,
+                multipart,
                 headers,
                 query,
                 certificate_sha256,
@@ -2745,6 +2801,7 @@ impl ScopedBroker {
                     let state = self.inner.state.lock();
                     state.activity.dispatched(event_id)?;
                 }
+                let timeout_secs = if upload_bytes.is_some() { 90 } else { 30 };
                 let resp = self
                     .inner
                     .transport
@@ -2758,10 +2815,13 @@ impl ScopedBroker {
                         query,
                         json_body: json,
                         form_body: None,
+                        raw_body,
+                        multipart,
+                        upload_bytes,
                         browser: None,
                         certificate_sha256,
                         pinned_certificates: active_pins,
-                        timeout_secs: 30,
+                        timeout_secs,
                         secret,
                     })
                     .await;
@@ -2797,6 +2857,9 @@ impl ScopedBroker {
                         query: BTreeMap::new(),
                         json_body: None,
                         form_body: None,
+                        raw_body: None,
+                        multipart: None,
+                        upload_bytes: None,
                         browser: Some(BrowserSignInSpec {
                             submit_url,
                             form_id,
@@ -4267,30 +4330,24 @@ pub(crate) fn value_uses_secret_template(val: &Value) -> bool {
     }
 }
 
-pub(crate) fn usage_requests_https_body(usage: &UsageDescriptor, has_upload: bool) -> bool {
+/// Returns `true` when the request carries credentials inside a request body, private login
+/// exchange, or URL query parameter (which require the `https_body` permission).
+///
+/// Header-only API-key authentication (such as `X-API-Key: {{password}}`) and nonsecret binary
+/// uploads (`raw_body` / `multipart`) do NOT require `https_body`; the standard `https` /
+/// `https_results` permission on the approved entry and origin is sufficient.
+pub(crate) fn usage_requests_https_body(usage: &UsageDescriptor, _has_upload: bool) -> bool {
     match usage {
-        UsageDescriptor::Https {
-            json,
-            headers,
-            query,
-            ..
-        } => {
-            has_upload
-                || json.as_ref().is_some_and(value_uses_secret_template)
-                || headers.values().any(|v| str_uses_secret_template(v))
+        UsageDescriptor::Https { json, query, .. } => {
+            json.as_ref().is_some_and(value_uses_secret_template)
                 || query.values().any(|v| str_uses_secret_template(v))
         }
         UsageDescriptor::HttpsResults { login, request, .. } => {
-            has_upload
-                || login.is_some()
+            login.is_some()
                 || request
                     .json
                     .as_ref()
                     .is_some_and(value_uses_secret_template)
-                || request
-                    .headers
-                    .values()
-                    .any(|v| str_uses_secret_template(v))
                 || request.query.values().any(|v| str_uses_secret_template(v))
         }
         _ => false,

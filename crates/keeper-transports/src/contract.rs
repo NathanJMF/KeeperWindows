@@ -5,6 +5,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use keeper_core::protocol::ErrorCode;
+use keeper_core::usage::{MultipartUploadSpec, RawBodySpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -150,6 +151,9 @@ pub struct HttpsActionRequest {
     pub query: BTreeMap<String, String>,
     pub json_body: Option<Value>,
     pub form_body: Option<BTreeMap<String, String>>,
+    pub raw_body: Option<RawBodySpec>,
+    pub multipart: Option<MultipartUploadSpec>,
+    pub upload_bytes: Option<Vec<u8>>,
     pub browser: Option<BrowserSignInSpec>,
     pub certificate_sha256: Option<String>,
     pub pinned_certificates: Vec<(String, String)>,

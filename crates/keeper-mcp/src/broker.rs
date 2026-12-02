@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use keeper_core::json_guard::{parse_strict_json_bytes, RESULT_MAX_DEPTH};
 use keeper_core::protocol::{
-    encode_ndjson_frame, ErrorCode, FrameError, ProtocolError, REQUEST_LIMIT,
+    encode_ndjson_frame, ErrorCode, FrameError, ProtocolError, HTTPS_UPLOAD_LIMIT, REQUEST_LIMIT,
     REQUEST_TIMEOUT_DURATION, RESPONSE_LIMIT, UPLOAD_LIMIT,
 };
 use keeper_win_sandbox::ipc::{AsyncTransportStream, LocalTransportClient};
@@ -77,7 +77,21 @@ impl BrokerTransport for LocalPipeBrokerClient {
             };
 
             if let Some(bytes) = upload {
-                if bytes.is_empty() || bytes.len() > UPLOAD_LIMIT {
+                let is_https_upload = payload.get("operation").and_then(Value::as_str)
+                    == Some("use_password")
+                    && matches!(
+                        payload
+                            .get("usage")
+                            .and_then(|u| u.get("type"))
+                            .and_then(Value::as_str),
+                        Some("https" | "https_results")
+                    );
+                let max_bytes = if is_https_upload {
+                    HTTPS_UPLOAD_LIMIT
+                } else {
+                    UPLOAD_LIMIT
+                };
+                if bytes.is_empty() || bytes.len() > max_bytes {
                     return Err(ProtocolError::new(ErrorCode::TooLarge, None));
                 }
             }
@@ -315,7 +329,21 @@ impl BrokerTransport for MockBrokerTransport {
                     .map_err(|_| ProtocolError::new(ErrorCode::InvalidRequest, None))?;
 
             if let Some(bytes) = upload {
-                if bytes.is_empty() || bytes.len() > UPLOAD_LIMIT {
+                let is_https_upload = normalized.get("operation").and_then(Value::as_str)
+                    == Some("use_password")
+                    && matches!(
+                        normalized
+                            .get("usage")
+                            .and_then(|u| u.get("type"))
+                            .and_then(Value::as_str),
+                        Some("https" | "https_results")
+                    );
+                let max_bytes = if is_https_upload {
+                    HTTPS_UPLOAD_LIMIT
+                } else {
+                    UPLOAD_LIMIT
+                };
+                if bytes.is_empty() || bytes.len() > max_bytes {
                     return Err(ProtocolError::new(ErrorCode::TooLarge, None));
                 }
             }

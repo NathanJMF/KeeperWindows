@@ -9,6 +9,7 @@ use base64::Engine as _;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::{HeaderMap, HeaderValue, Method};
 use keeper_core::origin::{Destination, Scheme};
+use keeper_core::protocol::HTTPS_UPLOAD_LIMIT;
 use keeper_core::scrub::{scrub_error_text, DEFAULT_SCRUB_MAX_LEN};
 use keeper_core::totp::validate_custom_attr_name;
 use keeper_core::usage::HTTPS_BODY_LIMIT;
@@ -22,9 +23,10 @@ use crate::contract::{
 };
 use crate::html_worker::{count_elements_with_id, extract_forms_from_html, inspect_html_forms};
 use crate::tls::{
-    execute_pinned_https, execute_pinned_https_raw_status, method_allows_body, parse_http_method,
-    parse_safe_header_name, parse_safe_header_value, resolve_pin_for_origin, validate_http_query,
-    TlsTrustOptions, DEFAULT_HTTPS_TIMEOUT_SECS, MAX_HTTPS_TIMEOUT_SECS,
+    build_multipart_body, execute_pinned_https, execute_pinned_https_raw_status,
+    method_allows_body, parse_http_method, parse_safe_header_name, parse_safe_header_value,
+    resolve_pin_for_origin, validate_http_query, TlsTrustOptions, DEFAULT_HTTPS_TIMEOUT_SECS,
+    MAX_HTTPS_TIMEOUT_SECS,
 };
 
 const USER_AGENT_STR: &str = "keeper-agent/1";
@@ -75,21 +77,21 @@ pub async fn execute_https_action_with_worker(
         &request.pinned_certificates,
     )?;
 
-    if request.json_body.is_some() && request.form_body.is_some() {
+    let body_kind_count = usize::from(request.json_body.is_some())
+        + usize::from(request.form_body.is_some())
+        + usize::from(request.raw_body.is_some())
+        + usize::from(request.multipart.is_some());
+    if body_kind_count > 1 {
         return Err(TransportError::InvalidUsage(
-            "specify either json_body or form_body, not both".to_string(),
+            "specify at most one of json_body, form_body, raw_body, or multipart".to_string(),
         ));
     }
+    let has_body = body_kind_count > 0 || request.upload_bytes.is_some();
 
-    let default_method = if request.json_body.is_some() || request.form_body.is_some() {
-        Method::POST
-    } else {
-        Method::GET
-    };
+    let default_method = if has_body { Method::POST } else { Method::GET };
     let method = parse_http_method(&request.method, default_method)?;
 
-    if (request.json_body.is_some() || request.form_body.is_some()) && !method_allows_body(&method)
-    {
+    if has_body && !method_allows_body(&method) {
         return Err(TransportError::InvalidUsage(format!(
             "HTTP method {method} does not allow a request body"
         )));
@@ -103,8 +105,16 @@ pub async fn execute_https_action_with_worker(
 
     let mut final_headers = headers;
     if let Some(ct) = default_content_type {
-        if !final_headers.contains_key(CONTENT_TYPE) {
-            final_headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+        let hv = parse_safe_header_value("Content-Type", &ct)?;
+        if request.multipart.is_some()
+            || request
+                .raw_body
+                .as_ref()
+                .and_then(|r| r.content_type.as_ref())
+                .is_some()
+            || !final_headers.contains_key(CONTENT_TYPE)
+        {
+            final_headers.insert(CONTENT_TYPE, hv);
         }
     }
     if !final_headers.contains_key(USER_AGENT) {
@@ -665,7 +675,48 @@ fn build_action_headers(
 fn build_action_body(
     request: &HttpsActionRequest,
     mode: ActionAuthMode,
-) -> Result<(Zeroizing<Vec<u8>>, Option<&'static str>), TransportError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<String>), TransportError> {
+    if let Some(mp) = &request.multipart {
+        let upload = request.upload_bytes.as_deref().ok_or_else(|| {
+            TransportError::InvalidUsage(
+                "multipart upload requires input_path or input_base64 file bytes".to_string(),
+            )
+        })?;
+        let (body, ct) = build_multipart_body(mp, upload)?;
+        return Ok((body, Some(ct)));
+    }
+
+    if let Some(raw) = &request.raw_body {
+        let upload = request.upload_bytes.as_deref().ok_or_else(|| {
+            TransportError::InvalidUsage(
+                "raw_body upload requires input_path or input_base64 file bytes".to_string(),
+            )
+        })?;
+        if upload.is_empty() || upload.len() > HTTPS_UPLOAD_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        let ct = raw
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        return Ok((Zeroizing::new(upload.to_vec()), Some(ct)));
+    }
+
+    if let Some(upload) = request.upload_bytes.as_deref() {
+        if request.json_body.is_some() || request.form_body.is_some() {
+            return Err(TransportError::InvalidUsage(
+                "cannot combine binary upload with json_body or form_body".to_string(),
+            ));
+        }
+        if upload.is_empty() || upload.len() > HTTPS_UPLOAD_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        return Ok((
+            Zeroizing::new(upload.to_vec()),
+            Some("application/octet-stream".to_string()),
+        ));
+    }
+
     if let Some(json_val) = &request.json_body {
         let rendered_val = if mode == ActionAuthMode::Template {
             render_json_value(json_val, &request.secret)?
@@ -684,7 +735,7 @@ fn build_action_body(
         if serialized.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }
-        return Ok((serialized, Some("application/json")));
+        return Ok((serialized, Some("application/json".to_string())));
     }
 
     if let Some(form) = &request.form_body {
@@ -714,7 +765,7 @@ fn build_action_body(
         }
         return Ok((
             Zeroizing::new(body_str.as_bytes().to_vec()),
-            Some("application/x-www-form-urlencoded"),
+            Some("application/x-www-form-urlencoded".to_string()),
         ));
     }
 

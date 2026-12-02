@@ -127,7 +127,7 @@ Supported `auth` modes are `basic` (stored username and password), `bearer` (pas
 }
 ```
 
-For custom headers, TOTP codes, or entry custom string attributes, use `auth: "template"` with placeholders `{{password}}`, `{{username}}`, `{{totp}}`, and `{{attr.<name>}}` (matching `[A-Za-z0-9_.-]{1,64}`). Templates using only `{{totp}}` or `{{attr.<name>}}` are supported without requiring `{{password}}`. A JSON body containing a credential placeholder additionally requires the `https_body` permission.
+For custom headers, TOTP codes, or entry custom string attributes, use `auth: "template"` with placeholders `{{password}}`, `{{username}}`, `{{totp}}`, and `{{attr.<name>}}` (matching `[A-Za-z0-9_.-]{1,64}`). Templates using only `{{totp}}` or `{{attr.<name>}}` are supported without requiring `{{password}}`. Header-only authentication (such as `X-API-Key: {{password}}`) works with standard `https` / `https_results` permission; putting credential placeholders in a JSON body, URL query, or private `login` additionally requires `https_body`.
 
 ```json
 {
@@ -145,9 +145,46 @@ For custom headers, TOTP codes, or entry custom string attributes, use `auth: "t
 }
 ```
 
+### Binary file uploads (`multipart` and `raw_body`) on `https` / `https_results`
+
+For write (`POST`, `PUT`, `PATCH`) HTTPS requests that upload a local file (up to **100 MiB** via top-level `input_path`, or up to 8 MiB via `input_base64`), include either `multipart` or `raw_body` on `https` or inside `https_results.request` (mutually exclusive with `json` and `form`):
+
+- **`multipart`**: Sends RFC 7578 `multipart/form-data` with a generated boundary and `Content-Type` header. Pass `file_field` (required), optional `filename`, optional `content_type`, optional string `fields`, and optional `json_fields` (JSON objects serialized with `Content-Type: application/json`).
+- **`raw_body`**: Sends the raw uploaded bytes directly with optional `content_type` (defaults to `application/octet-stream`).
+
+```json
+{
+  "type": "https_results",
+  "origin": "https://apis.example.invalid/",
+  "request": {
+    "path": "/assets/v1/assets",
+    "auth": "template",
+    "method": "POST",
+    "headers": {
+      "X-API-Key": "{{password}}"
+    },
+    "multipart": {
+      "file_field": "fileContent",
+      "filename": "theme.ogg",
+      "content_type": "audio/ogg",
+      "json_fields": {
+        "request": {
+          "assetType": "Audio",
+          "displayName": "Theme"
+        }
+      }
+    }
+  },
+  "result": {
+    "path": "",
+    "columns": ["path", "operationId", "done"]
+  }
+}
+```
+
 ### Protected HTTPS results and private sessions (`type: "https_results"`)
 
-Request `uses: ["https_results"]` for reads, add `"https"` for standing writes, and add `"https_body"` whenever a private `login` or request body carries credentials. Keeper executes the login and resource request inside the trusted broker, discards captured session values, decompresses `gzip`/`deflate` up to 2 MiB, and returns only the selected scalar columns (up to 32 columns, 512 rows, 256 KiB total) plus optional non-credential response `headers` (up to 8).
+Request `uses: ["https_results"]` for reads, add `"https"` for standing writes, and add `"https_body"` whenever a private `login`, JSON body, or query parameter carries credentials (header-only `X-API-Key: {{password}}` and nonsecret binary uploads do not require `https_body`). Keeper executes the login and resource request inside the trusted broker, discards captured session values, decompresses `gzip`/`deflate` up to 2 MiB, and returns only the selected scalar columns (up to 32 columns, 512 rows, 256 KiB total) plus optional non-credential response `headers` (up to 8).
 
 ```json
 {

@@ -14,8 +14,10 @@ use crate::{escape_json_to_ascii, is_printable_char};
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum single JSON broker/CLI request frame size in bytes (128 KiB).
 pub const REQUEST_LIMIT: usize = 131_072;
-/// Maximum upload artifact size in bytes (8 MiB).
+/// Maximum upload artifact size in bytes for commands and SSH SFTP (8 MiB).
 pub const UPLOAD_LIMIT: usize = 8_388_608;
+/// Maximum binary upload artifact size in bytes for `https` and `https_results` (100 MiB).
+pub const HTTPS_UPLOAD_LIMIT: usize = 104_857_600;
 /// Maximum single JSON broker reply frame size in bytes (1 MiB).
 pub const RESPONSE_LIMIT: usize = 1_048_576;
 /// Maximum stdio JSON-RPC proxy line size in bytes for `keeper-connect` (16 MiB).

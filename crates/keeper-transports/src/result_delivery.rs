@@ -10,7 +10,7 @@ use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use http::{HeaderMap, HeaderValue, Method};
 use keeper_core::json_guard::{parse_strict_json_bytes, validate_json_value, RESULT_MAX_DEPTH};
 use keeper_core::origin::{Destination, Scheme};
-use keeper_core::protocol::UPLOAD_LIMIT;
+use keeper_core::protocol::HTTPS_UPLOAD_LIMIT;
 use keeper_core::scrub::{forbidden_variants, scrub_error_text, DEFAULT_SCRUB_MAX_LEN};
 use keeper_core::usage::{
     HttpMethod, HttpsAuth, ResultProjection, ResultsLogin, ResultsRequest, HTTPS_BODY_LIMIT,
@@ -26,9 +26,10 @@ use zeroize::Zeroizing;
 use crate::contract::{HttpsResultRequest, HttpsResultResponse, SecretMaterial, TransportError};
 use crate::https::{append_query_to_path, resolve_secret_token};
 use crate::tls::{
-    execute_pinned_https, method_allows_body, parse_safe_header_name, parse_safe_header_value,
-    resolve_pin_for_origin, validate_http_query, HttpRequestSpec, TlsTrustOptions,
-    DEFAULT_HTTPS_TIMEOUT_SECS, MAX_HTTPS_RESPONSE_BYTES,
+    build_multipart_body, execute_pinned_https, method_allows_body, parse_safe_header_name,
+    parse_safe_header_value, resolve_pin_for_origin, validate_http_query, HttpRequestSpec,
+    TlsTrustOptions, DEFAULT_HTTPS_TIMEOUT_SECS, MAX_HTTPS_RESPONSE_BYTES,
+    UPLOAD_HTTPS_TIMEOUT_SECS,
 };
 
 const USER_AGENT_STR: &str = "keeper-agent/1";
@@ -1117,8 +1118,16 @@ fn build_resource_request_spec(
     let (body, default_ct) =
         build_resource_body(req_desc, upload, body_override, secret, captured, &method)?;
     if let Some(ct) = default_ct {
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+        let hv = parse_safe_header_value("Content-Type", &ct)?;
+        if req_desc.multipart.is_some()
+            || req_desc
+                .raw_body
+                .as_ref()
+                .and_then(|r| r.content_type.as_ref())
+                .is_some()
+            || !headers.contains_key(CONTENT_TYPE)
+        {
+            headers.insert(CONTENT_TYPE, hv);
         }
     }
 
@@ -1129,6 +1138,11 @@ fn build_resource_request_spec(
         port: origin.port,
         path: req_desc.path.clone(),
     };
+    let timeout_secs = if upload.is_some() {
+        UPLOAD_HTTPS_TIMEOUT_SECS
+    } else {
+        DEFAULT_HTTPS_TIMEOUT_SECS
+    };
 
     Ok((
         HttpRequestSpec {
@@ -1138,7 +1152,7 @@ fn build_resource_request_spec(
             headers,
             body: body.to_vec(),
             expected_pin,
-            timeout_duration: Duration::from_secs(DEFAULT_HTTPS_TIMEOUT_SECS),
+            timeout_duration: Duration::from_secs(timeout_secs),
             max_response_bytes: MAX_HTTPS_RESPONSE_BYTES,
             discard_body: false,
         },
@@ -1153,7 +1167,7 @@ fn build_resource_body(
     secret: &SecretMaterial,
     captured: &BTreeMap<String, Zeroizing<String>>,
     method: &Method,
-) -> Result<(Zeroizing<Vec<u8>>, Option<&'static str>), TransportError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<String>), TransportError> {
     if let Some(over) = body_override {
         if !method_allows_body(method) {
             return Err(TransportError::InvalidUsage(format!(
@@ -1168,7 +1182,7 @@ fn build_resource_body(
                 if bytes.len() > HTTPS_BODY_LIMIT {
                     return Err(TransportError::TooLarge);
                 }
-                Ok((bytes, Some("application/json")))
+                Ok((bytes, Some("application/json".to_string())))
             }
             BodyOverride::Form(fields) => {
                 if fields.len() > MAX_FORM_OR_HEADER_KEYS {
@@ -1186,10 +1200,56 @@ fn build_resource_body(
                 }
                 Ok((
                     Zeroizing::new(encoded.as_bytes().to_vec()),
-                    Some("application/x-www-form-urlencoded"),
+                    Some("application/x-www-form-urlencoded".to_string()),
                 ))
             }
         };
+    }
+
+    let body_kind_count = usize::from(req_desc.form.is_some())
+        + usize::from(req_desc.json.is_some())
+        + usize::from(req_desc.raw_body.is_some())
+        + usize::from(req_desc.multipart.is_some());
+    if body_kind_count > 1 {
+        return Err(TransportError::InvalidUsage(
+            "request can specify at most one of form, json, raw_body, or multipart".to_string(),
+        ));
+    }
+
+    if let Some(mp) = &req_desc.multipart {
+        if !method_allows_body(method) {
+            return Err(TransportError::InvalidUsage(format!(
+                "HTTP method {method} does not allow a multipart upload body"
+            )));
+        }
+        let raw_upload = upload.ok_or_else(|| {
+            TransportError::InvalidUsage(
+                "multipart upload requires input_path or input_base64 file bytes".to_string(),
+            )
+        })?;
+        let (body, ct) = build_multipart_body(mp, raw_upload)?;
+        return Ok((body, Some(ct)));
+    }
+
+    if let Some(raw) = &req_desc.raw_body {
+        if !method_allows_body(method) {
+            return Err(TransportError::InvalidUsage(format!(
+                "HTTP method {method} does not allow a raw_body upload"
+            )));
+        }
+        let raw_upload = upload.ok_or_else(|| {
+            TransportError::InvalidUsage(
+                "raw_body upload requires input_path or input_base64 file bytes".to_string(),
+            )
+        })?;
+        if raw_upload.is_empty() || raw_upload.len() > HTTPS_UPLOAD_LIMIT {
+            return Err(TransportError::TooLarge);
+        }
+        let ct = raw
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        return Ok((Zeroizing::new(raw_upload.to_vec()), Some(ct)));
     }
 
     if let Some(raw_upload) = upload {
@@ -1198,20 +1258,20 @@ fn build_resource_body(
                 "HTTP method {method} does not allow an upload body"
             )));
         }
-        if raw_upload.len() > UPLOAD_LIMIT {
+        if req_desc.form.is_some() || req_desc.json.is_some() {
+            return Err(TransportError::InvalidUsage(
+                "cannot combine binary upload with form or json body".to_string(),
+            ));
+        }
+        if raw_upload.is_empty() || raw_upload.len() > HTTPS_UPLOAD_LIMIT {
             return Err(TransportError::TooLarge);
         }
         return Ok((
             Zeroizing::new(raw_upload.to_vec()),
-            Some("application/octet-stream"),
+            Some("application/octet-stream".to_string()),
         ));
     }
 
-    if req_desc.form.is_some() && req_desc.json.is_some() {
-        return Err(TransportError::InvalidUsage(
-            "request cannot specify both form and json".to_string(),
-        ));
-    }
     if (req_desc.form.is_some() || req_desc.json.is_some()) && !method_allows_body(method) {
         return Err(TransportError::InvalidUsage(format!(
             "HTTP method {method} does not allow a request body"
@@ -1228,7 +1288,7 @@ fn build_resource_body(
         if bytes.len() > HTTPS_BODY_LIMIT {
             return Err(TransportError::TooLarge);
         }
-        return Ok((bytes, Some("application/json")));
+        return Ok((bytes, Some("application/json".to_string())));
     }
 
     if let Some(form) = &req_desc.form {
@@ -1248,7 +1308,7 @@ fn build_resource_body(
         }
         return Ok((
             Zeroizing::new(encoded.as_bytes().to_vec()),
-            Some("application/x-www-form-urlencoded"),
+            Some("application/x-www-form-urlencoded".to_string()),
         ));
     }
 

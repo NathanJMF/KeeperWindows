@@ -82,7 +82,7 @@ request_access, check approval with access_status, and use approved secrets with
 pub fn input_path_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional local file path read and base64-encoded by keeper-connect (mutually exclusive with input_base64 and content_base64)."
+        "description": "Optional local file path read by keeper-connect (up to 100 MiB for write https/https_results raw_body/multipart uploads; up to 8 MiB for networked_command and ssh_upload; mutually exclusive with input_base64 and content_base64)."
     })
 }
 
@@ -381,6 +381,27 @@ fn usage_schema() -> Value {
                     "auth": {"enum": ["basic", "bearer", "template"]},
                     "method": {"enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]},
                     "json": {"type": ["object", "string"]},
+                    "raw_body": {
+                        "type": "object",
+                        "description": "Send input_path/input_base64 bytes as raw request body (write methods only; up to 100 MiB via input_path).",
+                        "properties": {
+                            "content_type": {"type": "string"}
+                        },
+                        "additionalProperties": false
+                    },
+                    "multipart": {
+                        "type": "object",
+                        "description": "Send input_path/input_base64 bytes as a multipart/form-data file part alongside text/JSON fields (write methods only; up to 100 MiB via input_path).",
+                        "properties": {
+                            "file_field": {"type": "string"},
+                            "filename": {"type": "string"},
+                            "content_type": {"type": "string"},
+                            "fields": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "json_fields": {"type": "object", "additionalProperties": {"type": "object"}}
+                        },
+                        "required": ["file_field"],
+                        "additionalProperties": false
+                    },
                     "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                     "query": {"type": "object", "additionalProperties": {"type": "string"}},
                     "certificate_sha256": {
@@ -431,7 +452,28 @@ fn usage_schema() -> Value {
                             "headers": {"type": "object", "additionalProperties": {"type": "string"}},
                             "query": {"type": "object", "additionalProperties": {"type": "string"}},
                             "json": {"type": ["object", "string"]},
-                            "form": {"type": "object", "additionalProperties": {"type": "string"}}
+                            "form": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "raw_body": {
+                                "type": "object",
+                                "description": "Send input_path/input_base64 bytes as raw request body (write methods only; up to 100 MiB via input_path).",
+                                "properties": {
+                                    "content_type": {"type": "string"}
+                                },
+                                "additionalProperties": false
+                            },
+                            "multipart": {
+                                "type": "object",
+                                "description": "Send input_path/input_base64 bytes as a multipart/form-data file part alongside text/JSON fields (write methods only; up to 100 MiB via input_path).",
+                                "properties": {
+                                    "file_field": {"type": "string"},
+                                    "filename": {"type": "string"},
+                                    "content_type": {"type": "string"},
+                                    "fields": {"type": "object", "additionalProperties": {"type": "string"}},
+                                    "json_fields": {"type": "object", "additionalProperties": {"type": "object"}}
+                                },
+                                "required": ["file_field"],
+                                "additionalProperties": false
+                            }
                         },
                         "required": ["path", "auth"],
                         "additionalProperties": false
@@ -1014,7 +1056,7 @@ fn build_all_tools() -> Vec<Value> {
                     "input_base64",
                     json!({
                         "type": "string",
-                        "description": "Optional base64 input file for a command that permits it."
+                        "description": "Optional base64 file content (up to 8 MiB decoded) for networked_command or write https/https_results uploads."
                     }),
                 ),
             ]),

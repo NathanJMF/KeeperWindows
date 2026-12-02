@@ -22,8 +22,8 @@ use keeper_core::json_guard::parse_strict_json_bytes;
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{
     encode_ndjson_frame, ErrorCode, ProtocolError, CLIENT_TIMEOUT, ENTRY_FIELDS,
-    MAX_CONSOLE_REUSE_MINUTES, MAX_GUEST_REUSE_MINUTES, MAX_GUEST_TEXT, MAX_MESSAGE,
-    MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, MAX_TOKEN_LIFESPAN_DAYS, MAX_WAIT_SECONDS,
+    HTTPS_UPLOAD_LIMIT, MAX_CONSOLE_REUSE_MINUTES, MAX_GUEST_REUSE_MINUTES, MAX_GUEST_TEXT,
+    MAX_MESSAGE, MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, MAX_TOKEN_LIFESPAN_DAYS, MAX_WAIT_SECONDS,
     MCP_PROTOCOLS, PROTOCOL_VERSION, REQUEST_LIMIT, SSH_OPERATIONS, UPLOAD_LIMIT,
 };
 use keeper_core::usage::{
@@ -1004,7 +1004,10 @@ fn build_invocation(
     let mut unexpected: Vec<&str> = args
         .keys()
         .map(String::as_str)
-        .filter(|k| !schema_props.contains_key(*k))
+        .filter(|k| {
+            !schema_props.contains_key(*k)
+                && !(name == "use_password" && *k == "_connect_input_path")
+        })
         .collect();
     if !unexpected.is_empty() {
         unexpected.sort_unstable();
@@ -1522,20 +1525,33 @@ fn build_invocation(
                 );
             }
 
+            let has_b64 = args.contains_key("input_base64");
+            let has_connect_path = args.contains_key("_connect_input_path");
+            if has_b64 && has_connect_path {
+                return Err("Pass only one of input_path or input_base64, not both.".to_owned());
+            }
+
             if let Some(b64_val) = args.get("input_base64") {
-                if !matches!(parsed_usage, Some(UsageDescriptor::NetworkedCommand { .. })) {
+                let allowed = parsed_usage
+                    .as_ref()
+                    .is_some_and(UsageDescriptor::allows_upload_payload);
+                if !allowed {
                     return Err(
-                        "input_base64 is only valid with a networked_command usage.".to_owned()
+                        "input_base64 / input_path is only valid with networked_command or a write https / https_results usage (without json or form)."
+                            .to_owned(),
                     );
                 }
-                let b64_str = b64_val.as_str().ok_or_else(|| {
-                    "input_base64 must be a base64 string for a networked command.".to_owned()
-                })?;
+                let b64_str = b64_val
+                    .as_str()
+                    .ok_or_else(|| "input_base64 must be a base64 string.".to_owned())?;
                 let decoded = B64_STANDARD
                     .decode(b64_str)
                     .map_err(|_| "input_base64 must be valid base64.".to_owned())?;
                 if decoded.is_empty() || decoded.len() > UPLOAD_LIMIT {
-                    return Err("Decoded input_base64 must be between 1 byte and 8 MiB.".to_owned());
+                    return Err(
+                        "Decoded input_base64 must be between 1 byte and 8 MiB (use input_path for up to 100 MiB on https/https_results)."
+                            .to_owned(),
+                    );
                 }
                 payload.insert(
                     "upload".to_owned(),
@@ -1545,6 +1561,46 @@ fn build_invocation(
                     }),
                 );
                 upload = Some(decoded);
+            } else if let Some(path_val) = args.get("_connect_input_path") {
+                let is_https_allowed = matches!(
+                    parsed_usage,
+                    Some(UsageDescriptor::Https { .. } | UsageDescriptor::HttpsResults { .. })
+                ) && parsed_usage
+                    .as_ref()
+                    .is_some_and(UsageDescriptor::allows_upload_payload);
+                if !is_https_allowed {
+                    return Err(
+                        "Large input_path (> 8 MiB) is only valid with a write https / https_results usage (without json or form)."
+                            .to_owned(),
+                    );
+                }
+                let path_str = path_val
+                    .as_str()
+                    .ok_or_else(|| "input_path must be a non-empty file path.".to_owned())?;
+                let data = crate::connect::read_regular_input_file_with_limit(
+                    path_str,
+                    HTTPS_UPLOAD_LIMIT,
+                )
+                .map_err(str::to_owned)?;
+                payload.insert(
+                    "upload".to_owned(),
+                    json!({
+                        "size": data.len(),
+                        "sha256": sha256_hex_bytes(&data)
+                    }),
+                );
+                upload = Some(data);
+            }
+
+            if parsed_usage
+                .as_ref()
+                .is_some_and(UsageDescriptor::requires_upload_payload)
+                && upload.is_none()
+            {
+                return Err(
+                    "raw_body and multipart uploads require input_path (up to 100 MiB) or input_base64 (up to 8 MiB)."
+                        .to_owned(),
+                );
             }
         }
         op if SSH_OPERATIONS.contains(&op) => {
@@ -1956,6 +2012,8 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
             "auth",
             "method",
             "json",
+            "raw_body",
+            "multipart",
             "headers",
             "query",
             "certificate_sha256",
@@ -1992,6 +2050,9 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
             unexpected.join(", ")
         ));
     }
+    if kind == "https" {
+        validate_upload_body_keys(obj, "https")?;
+    }
     if kind == "https_results" {
         if let Some(login) = obj.get("login").and_then(Value::as_object) {
             const LOGIN_KEYS: &[&str] = &["path", "method", "headers", "form", "json", "capture"];
@@ -2004,8 +2065,17 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
             }
         }
         if let Some(req) = obj.get("request").and_then(Value::as_object) {
-            const REQ_KEYS: &[&str] =
-                &["path", "auth", "method", "headers", "query", "json", "form"];
+            const REQ_KEYS: &[&str] = &[
+                "path",
+                "auth",
+                "method",
+                "headers",
+                "query",
+                "json",
+                "form",
+                "raw_body",
+                "multipart",
+            ];
             let extra = find_unexpected_keys(req, REQ_KEYS);
             if !extra.is_empty() {
                 return Err(format!(
@@ -2013,6 +2083,7 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
                     extra.join(", ")
                 ));
             }
+            validate_upload_body_keys(req, "https_results.request")?;
         }
         if let Some(res) = obj.get("result").and_then(Value::as_object) {
             const RES_KEYS: &[&str] = &["path", "columns", "scalar", "headers"];
@@ -2031,6 +2102,42 @@ fn validate_usage_descriptor(val: &Value) -> Result<UsageDescriptor, String> {
         .validate()
         .map_err(|e| format!("Invalid {kind} usage descriptor: {e}"))?;
     Ok(descriptor)
+}
+
+fn validate_upload_body_keys(parent: &Map<String, Value>, prefix: &str) -> Result<(), String> {
+    if let Some(raw_val) = parent.get("raw_body") {
+        let Some(raw) = raw_val.as_object() else {
+            return Err(format!("{prefix}.raw_body must be a JSON object."));
+        };
+        const RAW_KEYS: &[&str] = &["content_type"];
+        let extra = find_unexpected_keys(raw, RAW_KEYS);
+        if !extra.is_empty() {
+            return Err(format!(
+                "Unexpected field(s) in {prefix}.raw_body: {}.",
+                extra.join(", ")
+            ));
+        }
+    }
+    if let Some(mp_val) = parent.get("multipart") {
+        let Some(mp) = mp_val.as_object() else {
+            return Err(format!("{prefix}.multipart must be a JSON object."));
+        };
+        const MP_KEYS: &[&str] = &[
+            "file_field",
+            "filename",
+            "content_type",
+            "fields",
+            "json_fields",
+        ];
+        let extra = find_unexpected_keys(mp, MP_KEYS);
+        if !extra.is_empty() {
+            return Err(format!(
+                "Unexpected field(s) in {prefix}.multipart: {}.",
+                extra.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_workflow_request_json(val: &Value) -> Result<Value, String> {

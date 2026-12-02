@@ -342,6 +342,8 @@ impl ConsoleConnectRequest {
             query: self.query.clone(),
             form: self.form.clone(),
             json: self.json.clone(),
+            raw_body: None,
+            multipart: None,
         }
     }
 }

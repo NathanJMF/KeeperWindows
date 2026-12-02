@@ -5,8 +5,8 @@
 use keeper_core::json_guard::{parse_strict_json_bytes, validate_json_value, REQUEST_MAX_DEPTH};
 use keeper_core::protocol::{
     encode_ndjson_frame, ErrorCode, FrameError, CLIENT_TIMEOUT, CONSOLE_OPERATIONS,
-    GUEST_OPERATIONS, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT, SSH_OPERATIONS,
-    UPLOAD_LIMIT, WORKFLOW_OPERATIONS,
+    GUEST_OPERATIONS, HTTPS_UPLOAD_LIMIT, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT,
+    SSH_OPERATIONS, UPLOAD_LIMIT, WORKFLOW_OPERATIONS,
 };
 use keeper_policy::{ActivityStore, ApprovalQueue, GrantStore, Workspace};
 use keeper_transports::contract::TransportBackend;
@@ -494,11 +494,23 @@ fn inspect_declared_upload(req_val: &Value) -> BrokerResult<Option<(usize, Strin
         .as_object()
         .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "upload must be an object."))?;
     reject_unknown_keys(meta, &["size", "sha256"])?;
+    let is_https_upload = obj.get("operation").and_then(Value::as_str) == Some("use_password")
+        && matches!(
+            obj.get("usage")
+                .and_then(|u| u.get("type"))
+                .and_then(Value::as_str),
+            Some("https" | "https_results")
+        );
+    let max_bytes = if is_https_upload {
+        HTTPS_UPLOAD_LIMIT
+    } else {
+        UPLOAD_LIMIT
+    };
     let size = req_u64_field(meta, "size")?;
-    if size == 0 || size as usize > UPLOAD_LIMIT {
+    if size == 0 || size as usize > max_bytes {
         return Err(proto_err(
             ErrorCode::TooLarge,
-            format!("upload.size must be between 1 and {UPLOAD_LIMIT} bytes."),
+            format!("upload.size must be between 1 and {max_bytes} bytes."),
         )
         .into());
     }

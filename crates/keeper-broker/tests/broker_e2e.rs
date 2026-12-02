@@ -1768,7 +1768,13 @@ async fn ipc_server_two_phase_binary_upload_handshake_over_mock_pipe() {
         "usage": {
             "type": "https_results",
             "origin": "https://api.example.com",
-            "request": { "path": "/upload", "auth": "bearer", "method": "GET" },
+            "approve_write_once": true,
+            "request": {
+                "path": "/upload",
+                "auth": "bearer",
+                "method": "POST",
+                "raw_body": { "content_type": "application/octet-stream" }
+            },
             "result": { "path": "", "columns": ["id"] }
         }
     });
@@ -2327,13 +2333,14 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         json!([{
             "vault": h.vault_id.to_string(),
             "entry": h.entry_id.to_string(),
-            "uses": ["https_results", "networked_command", "local_command"],
+            "uses": ["https", "https_results", "networked_command", "local_command"],
             "origins": ["https://api.example.com"]
         }]),
     )
     .await;
 
-    // 1. https_results with `login` or `{{...}}` template MUST require `https_body`.
+    // 1. https_results with `login` or secret `query` template MUST require `https_body`
+    //    and report the missing `https_body` use explicitly.
     let denied_login = h
         .service
         .dispatch(
@@ -2348,7 +2355,7 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
                     "login": {
                         "path": "/login",
                         "method": "POST",
-                        "json": { "u": "user", "p": "pass" },
+                        "json": { "u": "{{username}}", "p": "{{password}}" },
                         "capture": { "sid": "/token" }
                     },
                     "request": {
@@ -2366,8 +2373,48 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         denied_login["error"], "ineligible",
         "denied_login: {denied_login}"
     );
+    assert!(
+        denied_login["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https_body"),
+        "denied_login detail should name missing https_body: {denied_login}"
+    );
 
-    let denied_tmpl = h
+    let denied_body_tmpl = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https",
+                    "url": "https://api.example.com/tmpl",
+                    "auth": "template",
+                    "method": "POST",
+                    "json": { "secret": "{{password}}" }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(
+        denied_body_tmpl["error"], "ineligible",
+        "denied_body_tmpl: {denied_body_tmpl}"
+    );
+    assert!(
+        denied_body_tmpl["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("https_body"),
+        "denied_body_tmpl detail should name missing https_body: {denied_body_tmpl}"
+    );
+
+    // Header-only `X-API-Key: {{password}}` on `https_results` succeeds WITHOUT `https_body`!
+    let header_only_approver = h.spawn_auto_approver(true);
+    let allowed_header_tmpl = h
         .service
         .dispatch(
             json!({
@@ -2382,7 +2429,7 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
                         "path": "/tmpl",
                         "auth": "template",
                         "method": "GET",
-                        "headers": { "X-Secret": "{{password}}" }
+                        "headers": { "X-API-Key": "{{password}}" }
                     },
                     "result": { "path": "", "columns": ["id"] }
                 }
@@ -2390,9 +2437,37 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
             h.ctx(),
         )
         .await;
+    header_only_approver.await.unwrap();
     assert_eq!(
-        denied_tmpl["error"], "ineligible",
-        "denied_tmpl: {denied_tmpl}"
+        allowed_header_tmpl["outcome"], "succeeded",
+        "header-only template should work without https_body: {allowed_header_tmpl}"
+    );
+
+    // Origin mismatch diagnostic explicitly names requested and approved origins.
+    let denied_origin = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok,
+                "entry": h.entry_id.to_string(),
+                "usage": {
+                    "type": "https_results",
+                    "origin": "https://other.example.com",
+                    "request": { "path": "/me", "auth": "bearer", "method": "GET" },
+                    "result": { "path": "", "columns": ["id"] }
+                }
+            }),
+            h.ctx(),
+        )
+        .await;
+    assert_eq!(denied_origin["error"], "ineligible");
+    let origin_detail = denied_origin["detail"].as_str().unwrap_or("");
+    assert!(
+        origin_detail.contains("https://other.example.com:443/")
+            && origin_detail.contains("https://api.example.com:443/"),
+        "origin mismatch detail should name requested & approved origins: {denied_origin}"
     );
 
     let denied_guest = h
@@ -2407,15 +2482,21 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
                 "command": "uname",
                 "workflow": {
                     "origin": "https://api.example.com",
+                    "login": {
+                        "path": "/login",
+                        "method": "POST",
+                        "json": { "u": "{{username}}", "p": "{{password}}" },
+                        "capture": { "sid": "/token" }
+                    },
                     "body_type": "json",
                     "command_field": "command",
                     "job_query": "pid",
                     "submit": {
                         "request": {
                             "path": "/guest/exec",
-                            "auth": "template",
+                            "auth": "session",
                             "method": "POST",
-                            "headers": { "X-Otp": "{{totp}}" }
+                            "headers": { "Authorization": "Bearer {{session.sid}}" }
                         },
                         "job_path": "/data/pid"
                     },
@@ -2531,7 +2612,7 @@ async fn https_body_templates_networked_command_upload_and_sandbox_fail_closed()
         bad_local["detail"]
             .as_str()
             .unwrap()
-            .contains("Binary upload is not supported"),
+            .contains("Binary upload is only valid with"),
         "bad_local: {bad_local}"
     );
 
@@ -3143,11 +3224,12 @@ async fn council_r2_hardening_regressions() {
         "auto_write_once: {auto_write_once}"
     );
 
-    // 4. Item 5: Binary upload on plain `type: "https"` is rejected with exact Linux message.
+    // 4. Item 5: Binary upload succeeds on write `type: "https"` (raw_body/multipart),
+    //    and is rejected on read-only GET `type: "https"`.
     let raw_upload = b"raw-upload-bytes";
     let mut upload_ctx = h.ctx();
     upload_ctx.upload = Some(raw_upload.to_vec());
-    let https_upload_err = h
+    let https_upload_ok = h
         .service
         .dispatch(
             json!({
@@ -3160,19 +3242,42 @@ async fn council_r2_hardening_regressions() {
                     "type": "https",
                     "url": "https://api.example.com/upload",
                     "auth": "bearer",
-                    "method": "POST"
+                    "method": "POST",
+                    "raw_body": { "content_type": "application/octet-stream" }
                 }
             }),
             upload_ctx,
         )
         .await;
     assert_eq!(
-        https_upload_err["error"], "invalid_request",
-        "https_upload_err: {https_upload_err}"
+        https_upload_ok["outcome"], "succeeded",
+        "https_upload_ok: {https_upload_ok}"
     );
+
+    let mut get_upload_ctx = h.ctx();
+    get_upload_ctx.upload = Some(raw_upload.to_vec());
+    let https_get_upload_err = h
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "use_password",
+                "token": tok_write,
+                "entry": h.entry_id.to_string(),
+                "upload": { "size": raw_upload.len(), "sha256": sha256_hex(raw_upload) },
+                "usage": {
+                    "type": "https",
+                    "url": "https://api.example.com/upload",
+                    "auth": "bearer",
+                    "method": "GET"
+                }
+            }),
+            get_upload_ctx,
+        )
+        .await;
     assert_eq!(
-        https_upload_err["detail"],
-        "input_base64 is only valid with a networked_command usage."
+        https_get_upload_err["error"], "invalid_request",
+        "https_get_upload_err: {https_get_upload_err}"
     );
 
     // 5. Item 6 (broker): Saved `ActionType::Results` runs `UsageDescriptor::validate()`.

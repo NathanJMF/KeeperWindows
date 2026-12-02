@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWrite
 use tokio::sync::Mutex;
 
 use keeper_core::protocol::{
-    encode_ndjson_frame, MAX_LINE_BYTES as CORE_MAX_LINE_BYTES, UPLOAD_LIMIT,
+    encode_ndjson_frame, HTTPS_UPLOAD_LIMIT, MAX_LINE_BYTES as CORE_MAX_LINE_BYTES, UPLOAD_LIMIT,
 };
 use keeper_win_sandbox::ipc::{AsyncTransportStream, LocalTransportClient};
 
@@ -63,6 +63,38 @@ pub fn encode_local_tool_error(request_id: &Value, text: &str) -> Vec<u8> {
 /// Validates `path` is a real regular file (rejecting symlinks, reparse points,
 /// special files, empty files, and files exceeding `MAX_INPUT_BYTES`) and reads its bytes.
 pub fn read_regular_input_file(path_str: &str) -> Result<Vec<u8>, &'static str> {
+    read_regular_input_file_with_limit(path_str, MAX_INPUT_BYTES)
+}
+
+/// Validates `path` is a real regular non-symlink file and reads up to `max_bytes`.
+pub fn read_regular_input_file_with_limit(
+    path_str: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let (file, file_len) = open_validated_regular_file(path_str, max_bytes)?;
+    let mut data = Vec::with_capacity((file_len as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64) + 1);
+    limited
+        .read_to_end(&mut data)
+        .map_err(|_| "Could not read input_path.")?;
+
+    if data.is_empty() {
+        return Err("input_path file must not be empty.");
+    }
+    if data.len() > max_bytes {
+        return Err(if max_bytes > UPLOAD_LIMIT {
+            "input_path file exceeds the 100 MiB limit."
+        } else {
+            "input_path file exceeds the 8 MiB limit."
+        });
+    }
+    Ok(data)
+}
+
+fn open_validated_regular_file(
+    path_str: &str,
+    max_bytes: usize,
+) -> Result<(std::fs::File, u64), &'static str> {
     if path_str.is_empty() || path_str.contains('\0') {
         return Err("input_path must be a non-empty file path.");
     }
@@ -115,23 +147,17 @@ pub fn read_regular_input_file(path_str: &str) -> Result<Vec<u8>, &'static str> 
     if !fmeta.file_type().is_file() {
         return Err("input_path must refer to a regular file.");
     }
-    if fmeta.len() > MAX_INPUT_BYTES as u64 {
-        return Err("input_path file exceeds the 8 MiB limit.");
-    }
-
-    let mut data = Vec::with_capacity((fmeta.len() as usize).min(MAX_INPUT_BYTES));
-    let mut limited = file.take((MAX_INPUT_BYTES as u64) + 1);
-    limited
-        .read_to_end(&mut data)
-        .map_err(|_| "Could not read input_path.")?;
-
-    if data.is_empty() {
+    if fmeta.len() == 0 {
         return Err("input_path file must not be empty.");
     }
-    if data.len() > MAX_INPUT_BYTES {
-        return Err("input_path file exceeds the 8 MiB limit.");
+    if fmeta.len() > max_bytes as u64 {
+        return Err(if max_bytes > UPLOAD_LIMIT {
+            "input_path file exceeds the 100 MiB limit."
+        } else {
+            "input_path file exceeds the 8 MiB limit."
+        });
     }
-    Ok(data)
+    Ok((file, fmeta.len()))
 }
 
 /// Processes one outgoing client->pipe JSON-RPC line, rewriting `input_path` into
@@ -161,6 +187,7 @@ pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) 
     if !INPUT_PATH_TOOLS.contains(&tool_name) {
         return (Some(line.to_vec()), None);
     }
+    let is_use_password = tool_name == "use_password";
     let Some(args_obj) = params_obj
         .get_mut("arguments")
         .and_then(Value::as_object_mut)
@@ -187,16 +214,51 @@ pub fn process_outgoing_line(line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) 
         return error_reply("input_path must be a non-empty file path.");
     };
 
-    let data = match read_regular_input_file(path_str) {
-        Ok(bytes) => bytes,
+    let is_https_upload = is_use_password
+        && matches!(
+            args_obj
+                .get("usage")
+                .and_then(|u| u.get("type"))
+                .and_then(Value::as_str),
+            Some("https" | "https_results")
+        );
+    let max_bytes = if is_https_upload {
+        HTTPS_UPLOAD_LIMIT
+    } else {
+        MAX_INPUT_BYTES
+    };
+
+    let (_file, file_len) = match open_validated_regular_file(path_str, max_bytes) {
+        Ok(ok) => ok,
         Err(msg) => return error_reply(msg),
     };
 
-    args_obj.remove("input_path");
-    args_obj.insert(
-        "input_base64".to_owned(),
-        Value::String(B64_STANDARD.encode(&data)),
-    );
+    if is_https_upload && file_len > MAX_INPUT_BYTES as u64 {
+        // Large HTTPS upload (> 8 MiB, <= 100 MiB): hand off the validated absolute path over
+        // the authenticated same-user keeper-connect pipe instead of base64-inflating NDJSON.
+        let canonical = match std::fs::canonicalize(Path::new(path_str)) {
+            Ok(p) => p,
+            Err(_) => return error_reply("Could not resolve input_path."),
+        };
+        let Some(canon_str) = canonical.to_str() else {
+            return error_reply("input_path must be valid UTF-8.");
+        };
+        args_obj.remove("input_path");
+        args_obj.insert(
+            "_connect_input_path".to_owned(),
+            Value::String(canon_str.to_owned()),
+        );
+    } else {
+        let data = match read_regular_input_file_with_limit(path_str, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(msg) => return error_reply(msg),
+        };
+        args_obj.remove("input_path");
+        args_obj.insert(
+            "input_base64".to_owned(),
+            Value::String(B64_STANDARD.encode(&data)),
+        );
+    }
 
     match encode_ndjson_frame(&req, MAX_LINE_BYTES) {
         Ok(encoded) => (Some(encoded), None),
