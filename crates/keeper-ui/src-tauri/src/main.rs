@@ -859,69 +859,113 @@ fn next_popup_review_id(
         .cloned()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspacePollSnapshot {
+    pending_count: usize,
+    desktop_locked: bool,
+    agent_paused: bool,
+    active_token_count: usize,
+    unlocked_vault_count: usize,
+    total_vault_count: usize,
+    state_revision: u64,
+    review_ids: Vec<String>,
+}
+
+impl WorkspacePollSnapshot {
+    fn from_state(
+        status: &AgentStatusDto,
+        state_revision: u64,
+        review_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            pending_count: status.pending_count,
+            desktop_locked: status.desktop_locked,
+            agent_paused: status.agent_paused,
+            active_token_count: status.active_token_count,
+            unlocked_vault_count: status.unlocked_vault_count,
+            total_vault_count: status.total_vault_count,
+            state_revision,
+            review_ids,
+        }
+    }
+}
+
 fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
         let mut seen_reviews: HashSet<String> = HashSet::new();
-        let mut last_snapshot: Option<(usize, bool, bool, usize, Vec<String>)> = None;
+        let mut last_snapshot: Option<WorkspacePollSnapshot> = None;
+        let mut change_rx = app.state::<AppState>().service.subscribe_state_changes();
 
         loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            // Mark the watch receiver seen before reading state so any mutation arriving while
+            // we collect the snapshot triggers another immediate wakeup on the next loop pass.
+            if let Some(rx) = change_rx.as_mut() {
+                let _ = *rx.borrow_and_update();
+            }
+
+            let state = app.state::<AppState>();
+            if let Ok(status) = state.service.get_status().await {
+                let reviews_opt = if status.pending_count == 0 {
+                    Some(Vec::new())
+                } else {
+                    state.service.list_pending_reviews().await.ok()
+                };
+                if let Some(reviews) = reviews_opt {
+                    let review_ids: Vec<String> =
+                        reviews.iter().map(|r| r.request_id.clone()).collect();
+                    let current_ids: HashSet<String> = review_ids.iter().cloned().collect();
+                    seen_reviews.retain(|id| current_ids.contains(id));
+
+                    let state_revision = state.service.state_revision();
+                    let snapshot = WorkspacePollSnapshot::from_state(
+                        &status,
+                        state_revision,
+                        review_ids.clone(),
+                    );
+                    if last_snapshot.as_ref() != Some(&snapshot) {
+                        sync_tray_from_status(&app, &state, &status);
+                        if last_snapshot.is_some() {
+                            let _ = app.emit("workspace:refresh", &());
+                        }
+                        last_snapshot = Some(snapshot);
+                    }
+
+                    let popups_enabled = state.service.request_popups_enabled();
+                    let modal_active = state.service.has_active_review_modal();
+                    if let Some(request_id) = next_popup_review_id(
+                        &review_ids,
+                        &mut seen_reviews,
+                        popups_enabled,
+                        status.desktop_locked,
+                        modal_active,
+                    ) {
+                        if let Ok(opened) = state.service.open_review_modal(&request_id).await {
+                            seen_reviews.insert(request_id);
+                            push_review_window(&app, &opened);
+                        }
+                    }
+                }
+            }
+
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         break;
                     }
                 }
+                _ = async {
+                    if let Some(rx) = change_rx.as_mut() {
+                        let _ = rx.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-            if *stop_rx.borrow() {
-                break;
-            }
-
-            let state = app.state::<AppState>();
-            let Ok(status) = state.service.get_status().await else {
-                continue;
-            };
-            let reviews = if status.pending_count == 0 {
-                Vec::new()
-            } else {
-                let Ok(items) = state.service.list_pending_reviews().await else {
-                    continue;
-                };
-                items
-            };
-            let review_ids: Vec<String> = reviews.iter().map(|r| r.request_id.clone()).collect();
-            let current_ids: HashSet<String> = review_ids.iter().cloned().collect();
-            seen_reviews.retain(|id| current_ids.contains(id));
-
-            let snapshot = (
-                status.pending_count,
-                status.desktop_locked,
-                status.agent_paused,
-                status.active_token_count,
-                review_ids.clone(),
-            );
-            if last_snapshot.as_ref() != Some(&snapshot) {
-                sync_tray_from_status(&app, &state, &status);
-                if last_snapshot.is_some() {
-                    let _ = app.emit("workspace:refresh", &());
-                }
-                last_snapshot = Some(snapshot);
-            }
-
-            let popups_enabled = state.service.request_popups_enabled();
-            let modal_active = state.service.has_active_review_modal();
-            if let Some(request_id) = next_popup_review_id(
-                &review_ids,
-                &mut seen_reviews,
-                popups_enabled,
-                status.desktop_locked,
-                modal_active,
-            ) {
-                if let Ok(opened) = state.service.open_review_modal(&request_id).await {
-                    seen_reviews.insert(request_id);
-                    push_review_window(&app, &opened);
-                }
             }
         }
     });
@@ -1192,5 +1236,28 @@ mod tests {
         );
         assert!(seen.contains("grant:1"));
         assert!(seen.contains("grant:2"));
+    }
+
+    #[test]
+    fn poller_snapshot_detects_broker_state_revision_changes_without_pending_reviews() {
+        let status = AgentStatusDto {
+            agent_paused: false,
+            broker_enabled: true,
+            desktop_locked: false,
+            auto_approve_enabled: true,
+            pending_count: 0,
+            active_token_count: 1,
+            unlocked_vault_count: 1,
+            total_vault_count: 1,
+            clipboard_clear_in_secs: None,
+            notice: None,
+            tray_tooltip: "Keeper — Agent access active".to_owned(),
+        };
+        let before = WorkspacePollSnapshot::from_state(&status, 4, Vec::new());
+        let after = WorkspacePollSnapshot::from_state(&status, 5, Vec::new());
+        assert_ne!(
+            before, after,
+            "broker vault edits must change poll snapshot even when status counters are unchanged"
+        );
     }
 }

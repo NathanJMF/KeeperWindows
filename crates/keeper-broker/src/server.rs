@@ -111,9 +111,11 @@ impl BrokerService {
         let op = req_val
             .as_object()
             .and_then(|o| o.get("operation"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::to_owned);
 
-        match op {
+        let rev_before = self.scoped.state_revision();
+        let response = match op.as_deref() {
             Some(name) if GUEST_OPERATIONS.contains(&name) => {
                 self.guest.handle_request(req_val, ctx).await
             }
@@ -127,8 +129,32 @@ impl BrokerService {
                 self.workflow.handle_request(req_val, ctx).await
             }
             _ => self.scoped.handle_request(req_val, ctx).await,
+        };
+
+        if is_state_mutating_operation(op.as_deref()) && self.scoped.state_revision() == rev_before
+        {
+            self.scoped.notify_state_changed();
         }
+        response
     }
+}
+
+fn is_state_mutating_operation(op: Option<&str>) -> bool {
+    !matches!(
+        op,
+        None | Some(
+            "discover"
+                | "access_status"
+                | "edit_status"
+                | "write_status"
+                | "list_vaults"
+                | "list_entries"
+                | "guest_status"
+                | "console_view"
+                | "console_wait"
+                | "workflow_status"
+        )
+    )
 }
 
 /// Strategy mapping authenticated IPC [`PeerIdentity`] into policy [`CallerIdentity`].

@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-broker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "clap",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "data-encoding",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-policy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "keeper-core",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-transports"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-vault"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "argon2",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-win-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64",

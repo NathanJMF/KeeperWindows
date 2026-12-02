@@ -606,6 +606,14 @@ pub trait WorkspaceService: Send + Sync {
     fn request_popups_enabled(&self) -> bool {
         true
     }
+    /// Monotonic revision bumped whenever vaults, grants, edits, or activity mutate in the broker.
+    fn state_revision(&self) -> u64 {
+        0
+    }
+    /// Optional watch channel that notifies immediately when broker/workspace state changes.
+    fn subscribe_state_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
 }
 
 #[derive(Clone)]

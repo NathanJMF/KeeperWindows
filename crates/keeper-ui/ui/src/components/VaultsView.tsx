@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ClipboardCopyReceipt,
   CreateEntryInput,
@@ -29,6 +29,7 @@ interface VaultsViewProps {
   groups?: GroupNode[];
   selectedGroup: GroupNode | null;
   entries: EntryRow[];
+  refreshVersion?: number;
   searchQuery: string;
   searchInputRef: React.RefObject<HTMLInputElement>;
   onSearchChange: (value: string) => void;
@@ -62,6 +63,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   groups = [],
   selectedGroup,
   entries,
+  refreshVersion = 0,
   searchQuery,
   searchInputRef,
   onSearchChange,
@@ -95,6 +97,36 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupError, setNewGroupError] = useState<string | null>(null);
+  const drawerRefreshRef = useRef<number>(refreshVersion);
+
+  useEffect(() => {
+    if (!drawerDetail) return;
+    if (!vault || vault.locked || vault.id !== drawerDetail.vault_id) {
+      setDrawerDetail(null);
+      setSelectedEntryId(null);
+      return;
+    }
+    if (refreshVersion === drawerRefreshRef.current) {
+      return;
+    }
+    drawerRefreshRef.current = refreshVersion;
+    let cancelled = false;
+    void onLoadDetail(drawerDetail.vault_id, drawerDetail.id)
+      .then((fresh) => {
+        if (!cancelled) {
+          setDrawerDetail(fresh);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDrawerDetail(null);
+          setSelectedEntryId(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshVersion, vault?.id, vault?.locked, drawerDetail?.id, drawerDetail?.vault_id, onLoadDetail]);
 
   const handleSort = (col: SortColumn) => {
     if (sortCol !== col) {
@@ -130,6 +162,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const openEntry = async (row: EntryRow) => {
     setSelectedEntryId(row.id);
     setDrawerFeedback(null);
+    drawerRefreshRef.current = refreshVersion;
     const detail = await onLoadDetail(row.vault_id, row.id);
     setDrawerDetail(detail);
   };
@@ -651,12 +684,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           }}
           onCreate={async (input) => {
             const created = await onCreateEntry(input);
+            drawerRefreshRef.current = refreshVersion;
             setSelectedEntryId(created.id);
             setDrawerDetail(created);
             setDrawerFeedback("Entry created and saved to KDBX4.");
           }}
           onUpdate={async (input) => {
             const updated = await onUpdateEntry(input);
+            drawerRefreshRef.current = refreshVersion;
             setDrawerDetail(updated);
             setDrawerFeedback("Entry updated and saved to KDBX4.");
           }}

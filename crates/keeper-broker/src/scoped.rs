@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -279,6 +279,7 @@ struct ScopedBrokerInner {
     command_slots: Arc<Semaphore>,
     rate_limiter: Mutex<RateLimiter>,
     next_approval_id: AtomicI64,
+    change_tx: watch::Sender<u64>,
 }
 
 /// Thread-safe scoped credential broker coordinating policy, vault access, transport actions,
@@ -299,6 +300,7 @@ impl ScopedBroker {
         transport: Arc<dyn TransportBackend>,
         command_runner: Arc<dyn CommandRunner>,
     ) -> Self {
+        let (change_tx, _) = watch::channel(0u64);
         Self {
             inner: Arc::new(ScopedBrokerInner {
                 state: Mutex::new(BrokerState {
@@ -313,6 +315,7 @@ impl ScopedBroker {
                 command_slots: Arc::new(Semaphore::new(COMMAND_SEMAPHORE_LIMIT)),
                 rate_limiter: Mutex::new(RateLimiter::default()),
                 next_approval_id: AtomicI64::new(1),
+                change_tx,
             }),
         }
     }
@@ -361,25 +364,52 @@ impl ScopedBroker {
         self.inner.next_approval_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Returns the monotonic workspace/vault/grant/activity change revision.
+    pub fn state_revision(&self) -> u64 {
+        *self.inner.change_tx.borrow()
+    }
+
+    /// Subscribes to immediate broker state-change notifications (edits, vault syncs, grants,
+    /// activity).
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.inner.change_tx.subscribe()
+    }
+
+    /// Advances the state-change revision and wakes all subscribers (such as the desktop UI).
+    pub fn notify_state_changed(&self) {
+        self.inner.change_tx.send_modify(|rev| {
+            *rev = rev.wrapping_add(1);
+        });
+    }
+
     /// Syncs an unlocked vault's [`OwnerSnapshot`] into [`Workspace::sessions`].
     pub fn sync_unlocked_vault(&self, vault_id: Uuid, snapshot: OwnerSnapshot) {
         let converted = convert_owner_snapshot(snapshot);
-        let mut state = self.inner.state.lock();
-        state.workspace.set_unlocked_session(vault_id, converted);
+        {
+            let mut state = self.inner.state.lock();
+            state.workspace.set_unlocked_session(vault_id, converted);
+        }
+        self.notify_state_changed();
     }
 
     /// Marks `vault_id` as locked in [`Workspace`] and inside the vault provider.
     pub async fn lock_vault(&self, vault_id: Uuid) -> BrokerResult<()> {
         self.inner.vault.lock_vault(vault_id).await?;
-        let mut state = self.inner.state.lock();
-        state.workspace.lock(vault_id);
+        {
+            let mut state = self.inner.state.lock();
+            state.workspace.lock(vault_id);
+        }
+        self.notify_state_changed();
         Ok(())
     }
 
     /// Pauses or resumes agent access across all vaults.
     pub fn set_paused(&self, paused: bool, persist: bool) -> BrokerResult<()> {
-        let mut state = self.inner.state.lock();
-        state.workspace.pause(paused, persist)?;
+        {
+            let mut state = self.inner.state.lock();
+            state.workspace.pause(paused, persist)?;
+        }
+        self.notify_state_changed();
         Ok(())
     }
 
@@ -435,10 +465,13 @@ impl ScopedBroker {
             change_id,
             now,
         )?;
-        Ok(grants
+        let grant = grants
             .get(token_id)
             .cloned()
-            .ok_or_else(|| proto_err(ErrorCode::Unavailable, "Grant missing after approval."))?)
+            .ok_or_else(|| proto_err(ErrorCode::Unavailable, "Grant missing after approval."))?;
+        drop(state);
+        self.notify_state_changed();
+        Ok(grant)
     }
 
     /// Owner-side helper to deny a pending enrollment or permission-change grant.
@@ -451,10 +484,13 @@ impl ScopedBroker {
             activity,
         } = &mut *state;
         grants.decide(workspace, activity, token_id, None, change_id, now)?;
-        Ok(grants
+        let grant = grants
             .get(token_id)
             .cloned()
-            .ok_or_else(|| proto_err(ErrorCode::Unavailable, "Grant missing after denial."))?)
+            .ok_or_else(|| proto_err(ErrorCode::Unavailable, "Grant missing after denial."))?;
+        drop(state);
+        self.notify_state_changed();
+        Ok(grant)
     }
 
     /// Owner-side helper to approve and apply a pending [`EditRequest`].
@@ -568,13 +604,16 @@ impl ScopedBroker {
     /// Owner-side helper to deny a pending [`EditRequest`].
     pub fn deny_edit(&self, token_id: Uuid, request_id: Uuid) -> BrokerResult<()> {
         let now = now_unix_secs();
-        let state = self.inner.state.lock();
-        let BrokerState {
-            workspace,
-            grants,
-            activity,
-        } = &*state;
-        EditPolicy::deny(workspace, grants, activity, token_id, request_id, None, now)?;
+        {
+            let state = self.inner.state.lock();
+            let BrokerState {
+                workspace,
+                grants,
+                activity,
+            } = &*state;
+            EditPolicy::deny(workspace, grants, activity, token_id, request_id, None, now)?;
+        }
+        self.notify_state_changed();
         Ok(())
     }
 
@@ -584,17 +623,20 @@ impl ScopedBroker {
         outcome: EditCommitOutcome,
     ) -> BrokerResult<()> {
         let converted = convert_owner_snapshot(outcome.snapshot);
-        let mut state = self.inner.state.lock();
-        state.workspace.set_unlocked_session(vault_id, converted);
-        if let Some(existing) = state.workspace.registry.get(vault_id).cloned() {
-            if !outcome.fingerprint.is_empty()
-                && existing.fingerprint.as_deref() != Some(outcome.fingerprint.as_str())
-            {
-                let mut updated = existing;
-                updated.fingerprint = Some(outcome.fingerprint);
-                let _ = state.workspace.registry.upsert(updated);
+        {
+            let mut state = self.inner.state.lock();
+            state.workspace.set_unlocked_session(vault_id, converted);
+            if let Some(existing) = state.workspace.registry.get(vault_id).cloned() {
+                if !outcome.fingerprint.is_empty()
+                    && existing.fingerprint.as_deref() != Some(outcome.fingerprint.as_str())
+                {
+                    let mut updated = existing;
+                    updated.fingerprint = Some(outcome.fingerprint);
+                    let _ = state.workspace.registry.upsert(updated);
+                }
             }
         }
+        self.notify_state_changed();
         Ok(())
     }
 

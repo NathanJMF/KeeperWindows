@@ -1640,3 +1640,286 @@ async fn all_auto_approve_settings_enabled_produces_zero_popups() {
         .expect("pending")
         .is_empty());
 }
+
+#[tokio::test]
+async fn live_agent_vault_edits_notify_ui_subscribers_and_update_views_immediately() {
+    let fixture = create_temp_kdbx4_fixture();
+    let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
+    let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live");
+    let vid = fixture.vault_id.to_string();
+
+    svc.register_vault(
+        Some(fixture.vault_id),
+        "Passwords",
+        fixture.vault_path.clone(),
+        None,
+    )
+    .expect("register");
+    svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
+        .await
+        .expect("unlock");
+    svc.set_agent_paused(false).await.expect("unpause");
+
+    // Enable auto-approve for tokens and unscoped/scoped edits (matching the reported workflow
+    // where approved agent edits apply immediately without queueing a review modal).
+    svc.update_settings(SettingsUpdateDto {
+        review_usage: Some(false),
+        token_auto_approval_acknowledged: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable auto-approve");
+    for key in ["auto_approve_tokens", "auto_approve_unscoped_edits"] {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_token_danger: Some((key.to_owned(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable token danger auto-approve");
+    }
+    let current_settings = svc.get_settings().await.expect("get settings");
+    for opt in &current_settings.scoped_options {
+        svc.update_settings(SettingsUpdateDto {
+            toggle_scoped_action: Some((opt.key.clone(), true)),
+            ..Default::default()
+        })
+        .await
+        .expect("enable scoped auto-approve");
+    }
+
+    let caller = test_caller();
+    let bearer = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let enroll = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_access",
+                "token": bearer,
+                "request": {
+                    "identity": "builder-agent",
+                    "project": "BuilderHubDojo",
+                    "items": [{
+                        "vault": vid,
+                        "entry": fixture.entry_id.to_string(),
+                        "metadata": true,
+                        "edits": ["update_entry", "move_entry", "recycle_entry", "replace_password"]
+                    }]
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(enroll["status"], "active", "enroll={enroll}");
+
+    let mut change_rx = svc
+        .subscribe_state_changes()
+        .expect("LiveWorkspaceService exposes change receiver");
+    let _ = *change_rx.borrow_and_update();
+
+    let status_before = svc.get_status().await.expect("status before");
+    let rev_before = svc.state_revision();
+
+    // Read-only discover must NOT spuriously bump state_revision.
+    let discover_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "discover",
+                "token": bearer
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        discover_resp.get("error").is_none(),
+        "discover={discover_resp}"
+    );
+    assert_eq!(svc.state_revision(), rev_before);
+    assert!(!change_rx.has_changed().expect("watch open"));
+
+    // 1. Agent creates group "Ronin Games" under Root.
+    let create_group_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_edit",
+                "token": bearer,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "operation": "create_group",
+                    "vault": vid,
+                    "parent": fixture.vault_id.to_string(),
+                    "fields": {
+                        "name": "Ronin Games"
+                    }
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        create_group_resp["status"], "applied",
+        "create_group_resp={create_group_resp}"
+    );
+    let ronin_group_id = create_group_resp["result"]
+        .as_str()
+        .expect("new group id")
+        .to_owned();
+
+    // Status counters did NOT change (still 0 pending, same active token count), yet
+    // state_revision MUST advance and wake subscribe_state_changes() immediately!
+    let status_after_group = svc.get_status().await.expect("status after group");
+    assert_eq!(
+        status_after_group.pending_count,
+        status_before.pending_count
+    );
+    assert_eq!(
+        status_after_group.active_token_count,
+        status_before.active_token_count
+    );
+    assert!(change_rx
+        .has_changed()
+        .expect("watch changed after create_group"));
+    let rev_after_group = *change_rx.borrow_and_update();
+    assert!(rev_after_group > rev_before);
+
+    let groups = svc.list_groups(&vid).await.expect("list groups");
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == ronin_group_id && g.name == "Ronin Games"),
+        "list_groups should immediately show Ronin Games: {groups:?}"
+    );
+
+    // 2. Agent moves entry into "Ronin Games".
+    let move_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_edit",
+                "token": bearer,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "operation": "move_entry",
+                    "vault": vid,
+                    "entry": fixture.entry_id.to_string(),
+                    "parent": ronin_group_id
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(move_resp["status"], "applied", "move_resp={move_resp}");
+    assert!(change_rx
+        .has_changed()
+        .expect("watch changed after move_entry"));
+    let rev_after_move = *change_rx.borrow_and_update();
+    assert!(rev_after_move > rev_after_group);
+
+    let moved_entries = svc
+        .list_entries(&vid, Some(&ronin_group_id), None)
+        .await
+        .expect("list entries in Ronin Games");
+    assert_eq!(moved_entries.len(), 1);
+    assert_eq!(moved_entries[0].id, fixture.entry_id.to_string());
+    assert_eq!(moved_entries[0].group_path, vec!["Ronin Games".to_owned()]);
+
+    // 3. Agent renames entry title via update_entry.
+    let update_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_edit",
+                "token": bearer,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "operation": "update_entry",
+                    "vault": vid,
+                    "entry": fixture.entry_id.to_string(),
+                    "fields": {
+                        "title": "Ronin Studio Cloud Key"
+                    }
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        update_resp["status"], "applied",
+        "update_resp={update_resp}"
+    );
+    assert!(change_rx
+        .has_changed()
+        .expect("watch changed after update_entry"));
+    let rev_after_update = *change_rx.borrow_and_update();
+    assert!(rev_after_update > rev_after_move);
+
+    let detail = svc
+        .get_entry_detail(&vid, &fixture.entry_id.to_string())
+        .await
+        .expect("get updated detail");
+    assert_eq!(detail.title, "Ronin Studio Cloud Key");
+    assert_eq!(detail.group_path, vec!["Ronin Games".to_owned()]);
+
+    // 4. Agent renames group via rename_group.
+    let rename_resp = svc
+        .broker_service()
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "request_edit",
+                "token": bearer,
+                "request": {
+                    "id": Uuid::new_v4().to_string(),
+                    "operation": "rename_group",
+                    "vault": vid,
+                    "group": ronin_group_id,
+                    "fields": {
+                        "name": "Ronin Studios"
+                    }
+                }
+            }),
+            BrokerRequestContext {
+                caller: caller.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        rename_resp["status"], "applied",
+        "rename_resp={rename_resp}"
+    );
+    assert!(change_rx
+        .has_changed()
+        .expect("watch changed after rename_group"));
+    let rev_after_rename = *change_rx.borrow_and_update();
+    assert!(rev_after_rename > rev_after_update);
+
+    let renamed_groups = svc.list_groups(&vid).await.expect("list renamed groups");
+    assert!(
+        renamed_groups
+            .iter()
+            .any(|g| g.id == ronin_group_id && g.name == "Ronin Studios"),
+        "list_groups should reflect renamed folder: {renamed_groups:?}"
+    );
+}

@@ -173,4 +173,86 @@ describe("VaultsView owner vault CRUD", () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete Entry" }));
     await waitFor(() => expect(onDeleteEntry).toHaveBeenCalledWith("vault-1", "ent-1"));
   });
+
+  it("refreshes open entry detail drawer live and closes it if the entry was recycled", async () => {
+    const updatedDetail: EntryDetail = {
+      ...sampleDetail,
+      title: "Ronin Studio Cloud Key",
+      group_id: "grp-ronin",
+      group_path: ["Ronin Games"],
+    };
+    const onLoadDetail = vi
+      .fn()
+      .mockResolvedValueOnce(sampleDetail)
+      .mockResolvedValueOnce(updatedDetail)
+      .mockRejectedValueOnce(new Error("Entry ent-1 not found."));
+
+    const baseProps = {
+      vault: sampleVault,
+      groups: sampleGroups,
+      selectedGroup: null,
+      entries: sampleEntries,
+      searchQuery: "",
+      searchInputRef: React.createRef<HTMLInputElement>(),
+      onSearchChange: vi.fn(),
+      onUnlockVault: vi.fn().mockResolvedValue(undefined),
+      onLockVault: vi.fn().mockResolvedValue(undefined),
+      onOpenAddVault: vi.fn(),
+      onRemoveVault: vi.fn().mockResolvedValue(undefined),
+      onLoadDetail,
+      onCopyPassword: vi.fn().mockResolvedValue({
+        vault_id: "vault-1",
+        entry_id: "ent-1",
+        kind: "password" as const,
+        ttl_seconds: 30,
+        message: "Copied",
+      }),
+      onCopyTotp: vi.fn().mockResolvedValue({
+        vault_id: "vault-1",
+        entry_id: "ent-1",
+        kind: "totp" as const,
+        ttl_seconds: 30,
+        message: "Copied",
+      }),
+    };
+
+    const { rerender } = render(<VaultsView {...baseProps} refreshVersion={1} />);
+
+    // Open the entry detail drawer.
+    fireEvent.click(screen.getByText("API Key"));
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Entry Details" })).toBeTruthy(),
+    );
+    expect(onLoadDetail).toHaveBeenCalledTimes(1);
+
+    // Live broker edit updates title & folder and bumps refreshVersion -> drawer refreshes live!
+    rerender(
+      <VaultsView
+        {...baseProps}
+        entries={[
+          {
+            ...sampleEntries[0],
+            title: "Ronin Studio Cloud Key",
+            group_id: "grp-ronin",
+            group_path: ["Ronin Games"],
+          },
+        ]}
+        refreshVersion={2}
+      />,
+    );
+
+    await waitFor(() => expect(onLoadDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Ronin Studio Cloud Key" })).toBeTruthy(),
+    );
+    expect(screen.getByText(/Work Vault · Ronin Games/)).toBeTruthy();
+
+    // Live broker recycle removes the entry -> drawer closes cleanly instead of showing stale data.
+    rerender(<VaultsView {...baseProps} entries={[]} refreshVersion={3} />);
+
+    await waitFor(() => expect(onLoadDetail).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Entry Details" })).toBeNull(),
+    );
+  });
 });

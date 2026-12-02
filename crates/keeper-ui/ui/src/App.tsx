@@ -81,38 +81,72 @@ export const App: React.FC = () => {
   const [addVaultCreatedId, setAddVaultCreatedId] = useState<string | null>(null);
   const [addVaultBusy, setAddVaultBusy] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const [refreshSeq, setRefreshSeq] = useState(0);
 
   const entrySearchRef = useRef<HTMLInputElement>(null);
+  const selectedVaultIdRef = useRef<string | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshQueuedRef = useRef(false);
+
+  useEffect(() => {
+    selectedVaultIdRef.current = selectedVaultId;
+  }, [selectedVaultId]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
   const refreshAll = useCallback(async () => {
-    const [nextStatus, nextVaults, nextPending, nextSettings] = await Promise.all([
-      workspaceApi.getStatus(),
-      workspaceApi.listVaults(),
-      workspaceApi.listPendingReviews(),
-      workspaceApi.getSettings(),
-    ]);
-    setStatus(nextStatus);
-    setVaults(nextVaults);
-    setPendingReviews(nextPending);
-    setSettings(nextSettings);
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      await refreshInFlightRef.current;
+      return;
+    }
 
-    const groupMap: Record<string, GroupNode[]> = {};
-    await Promise.all(
-      nextVaults.map(async (v) => {
-        groupMap[v.id] = v.locked ? [] : await workspaceApi.listGroups(v.id);
-      }),
-    );
-    setGroupsByVault(groupMap);
+    const run = (async () => {
+      try {
+        do {
+          refreshQueuedRef.current = false;
+          const [nextStatus, nextVaults, nextPending, nextSettings] = await Promise.all([
+            workspaceApi.getStatus(),
+            workspaceApi.listVaults(),
+            workspaceApi.listPendingReviews(),
+            workspaceApi.getSettings(),
+          ]);
+          const groupMap: Record<string, GroupNode[]> = {};
+          await Promise.all(
+            nextVaults.map(async (v) => {
+              groupMap[v.id] = v.locked ? [] : await workspaceApi.listGroups(v.id);
+            }),
+          );
 
-    setSelectedVaultId((curr) => {
-      if (curr && nextVaults.some((v) => v.id === curr)) return curr;
-      const unlockedFirst = nextVaults.find((v) => !v.locked) ?? nextVaults[0] ?? null;
-      return unlockedFirst ? unlockedFirst.id : null;
-    });
+          const currVaultId = selectedVaultIdRef.current;
+          const resolvedVaultId =
+            currVaultId && nextVaults.some((v) => v.id === currVaultId)
+              ? currVaultId
+              : (nextVaults.find((v) => !v.locked) ?? nextVaults[0] ?? null)?.id ?? null;
+
+          setStatus(nextStatus);
+          setVaults(nextVaults);
+          setPendingReviews(nextPending);
+          setSettings(nextSettings);
+          setGroupsByVault(groupMap);
+          setSelectedVaultId(resolvedVaultId);
+          setSelectedGroupId((currGroupId) => {
+            if (!currGroupId || !resolvedVaultId) return null;
+            const targetVault = nextVaults.find((v) => v.id === resolvedVaultId);
+            if (!targetVault || targetVault.locked) return null;
+            return findGroup(groupMap[resolvedVaultId] ?? [], currGroupId) ? currGroupId : null;
+          });
+          setRefreshSeq((n) => n + 1);
+        } while (refreshQueuedRef.current);
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+
+    refreshInFlightRef.current = run;
+    await run;
   }, []);
 
   useEffect(() => {
@@ -167,18 +201,36 @@ export const App: React.FC = () => {
       setEntries([]);
       return;
     }
+    let cancelled = false;
     void workspaceApi
       .listEntries(selectedVaultId, selectedGroupId ?? undefined, entrySearch)
-      .then(setEntries);
-  }, [selectedVaultId, selectedGroupId, entrySearch, vaults]);
+      .then((rows) => {
+        if (!cancelled) setEntries(rows);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVaultId, selectedGroupId, entrySearch, vaults, refreshSeq]);
 
   useEffect(() => {
-    void workspaceApi.listGrants(grantSearch).then(setGrants);
-  }, [grantSearch, pendingReviews, status]);
+    let cancelled = false;
+    void workspaceApi.listGrants(grantSearch).then((rows) => {
+      if (!cancelled) setGrants(rows);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [grantSearch, pendingReviews, status, refreshSeq]);
 
   useEffect(() => {
-    void workspaceApi.listActivity(activityFilter).then(setActivity);
-  }, [activityFilter, pendingReviews, status]);
+    let cancelled = false;
+    void workspaceApi.listActivity(activityFilter).then((rows) => {
+      if (!cancelled) setActivity(rows);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activityFilter, pendingReviews, status, refreshSeq]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -515,6 +567,7 @@ export const App: React.FC = () => {
               groups={selectedVaultGroups}
               selectedGroup={selectedGroup}
               entries={entries}
+              refreshVersion={refreshSeq}
               searchQuery={entrySearch}
               searchInputRef={entrySearchRef}
               onSearchChange={setEntrySearch}

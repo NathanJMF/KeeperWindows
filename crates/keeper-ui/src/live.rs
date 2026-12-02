@@ -1610,6 +1610,7 @@ impl WorkspaceService for LiveWorkspaceService {
             let _ = provider.lock_vault(vid).await;
         }
         self.broker.scoped().lock_state().workspace.lock_all();
+        self.broker.scoped().notify_state_changed();
         self.clipboard.clear();
         Ok(())
     }
@@ -2620,6 +2621,14 @@ impl WorkspaceService for LiveWorkspaceService {
 
     fn request_popups_enabled(&self) -> bool {
         self.request_popups.load(Ordering::SeqCst)
+    }
+
+    fn state_revision(&self) -> u64 {
+        self.broker.scoped().state_revision()
+    }
+
+    fn subscribe_state_changes(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.broker.scoped().subscribe_changes())
     }
 }
 
